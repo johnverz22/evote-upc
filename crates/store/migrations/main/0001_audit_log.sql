@@ -1,7 +1,9 @@
 -- Hash-chained, append-only audit log (docs/software-plan.md sections 8 and 9).
 CREATE TABLE audit_log (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
-    actor     TEXT NOT NULL,
+    -- UTC time of the entry, ISO 8601 with milliseconds. Covered by the hash.
+    at        TEXT NOT NULL CHECK (length(at) = 24),
+    actor    TEXT NOT NULL,
     action    TEXT NOT NULL,
     detail    TEXT NOT NULL,
     prev_hash TEXT NOT NULL CHECK (length(prev_hash) = 64),

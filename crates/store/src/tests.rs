@@ -178,3 +178,161 @@ async fn the_two_databases_do_not_reference_each_other() {
         assert!(references.is_empty());
     }
 }
+
+#[tokio::test]
+async fn audit_entries_carry_a_time() {
+    let (_dir, store) = open_temp().await;
+    let entry = store
+        .append_audit("system", "app_start", "one")
+        .await
+        .unwrap();
+    assert_eq!(entry.at.len(), 24);
+    assert!(entry.at.ends_with('Z'));
+    assert_eq!(store.audit_entries().await.unwrap()[0].at, entry.at);
+}
+
+#[tokio::test]
+async fn editing_the_time_is_detected() {
+    let (dir, store) = open_temp().await;
+    store
+        .append_audit("system", "app_start", "one")
+        .await
+        .unwrap();
+    let mut conn = raw(dir.path(), MAIN_DB).await;
+    conn.execute("DROP TRIGGER audit_log_no_update")
+        .await
+        .unwrap();
+    conn.execute("UPDATE audit_log SET at = '2000-01-01T00:00:00.000Z'")
+        .await
+        .unwrap();
+    let error = store.verify_audit_chain().await.unwrap_err();
+    assert!(matches!(
+        error,
+        StoreError::AuditChain(ChainError::BadHash { id: 1 })
+    ));
+}
+
+#[tokio::test]
+async fn main_db_has_every_planned_table() {
+    let (dir, _store) = open_temp().await;
+    let mut conn = raw(dir.path(), MAIN_DB).await;
+    let tables: Vec<(String,)> = sqlx::query_as(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_sqlx_%' ORDER BY name",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    let tables: Vec<_> = tables.into_iter().map(|(name,)| name).collect();
+    assert_eq!(
+        tables,
+        [
+            "approvals",
+            "audit_log",
+            "departments",
+            "devices",
+            "districts",
+            "elections",
+            "license_levels",
+            "nominees",
+            "operator",
+            "participation",
+            "position_sessions",
+            "positions",
+            "sections",
+            "settings",
+            "tallies",
+            "vacancies",
+            "voter_corrections",
+            "voters",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn participation_has_no_time_and_is_append_only() {
+    let (dir, _store) = open_temp().await;
+    let mut conn = raw(dir.path(), MAIN_DB).await;
+    let columns: Vec<(String,)> =
+        sqlx::query_as("SELECT name FROM pragma_table_info('participation') ORDER BY cid")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    let columns: Vec<_> = columns.into_iter().map(|(name,)| name).collect();
+    assert_eq!(columns, ["voter_id", "position_session_id", "receipt_stamp"]);
+    assert!(conn.execute("SELECT rowid FROM participation").await.is_err());
+
+    // The raw connection has foreign keys off, so no parent rows are needed.
+    conn.execute("INSERT INTO participation VALUES (1, 1, 'r1')")
+        .await
+        .unwrap();
+    let duplicate = conn
+        .execute("INSERT INTO participation VALUES (1, 1, 'r2')")
+        .await;
+    assert!(duplicate.unwrap_err().to_string().contains("UNIQUE"));
+    let update = conn
+        .execute("UPDATE participation SET receipt_stamp = 'x'")
+        .await;
+    assert!(update.unwrap_err().to_string().contains("append-only"));
+    let delete = conn.execute("DELETE FROM participation").await;
+    assert!(delete.unwrap_err().to_string().contains("append-only"));
+}
+
+#[tokio::test]
+async fn corrections_are_decided_once_and_never_deleted() {
+    let (dir, _store) = open_temp().await;
+    let mut conn = raw(dir.path(), MAIN_DB).await;
+    conn.execute(
+        "INSERT INTO voter_corrections (voter_id, field, old_value, new_value) VALUES (1, 'last_name', 'Cruz', 'Dela Cruz')",
+    )
+    .await
+    .unwrap();
+
+    let rewrite = conn
+        .execute("UPDATE voter_corrections SET new_value = 'Other'")
+        .await;
+    assert!(rewrite.unwrap_err().to_string().contains("append-only"));
+    conn.execute(
+        "UPDATE voter_corrections SET status = 'approved', decided_at = '2026-01-01T00:00:00.000Z'",
+    )
+    .await
+    .unwrap();
+    let redecide = conn
+        .execute("UPDATE voter_corrections SET status = 'rejected'")
+        .await;
+    assert!(redecide.unwrap_err().to_string().contains("append-only"));
+    let delete = conn.execute("DELETE FROM voter_corrections").await;
+    assert!(delete.unwrap_err().to_string().contains("append-only"));
+}
+
+#[tokio::test]
+async fn only_one_position_session_is_open() {
+    let (dir, _store) = open_temp().await;
+    let mut conn = raw(dir.path(), MAIN_DB).await;
+    let open = "INSERT INTO position_sessions (position_id, stage, opened_at, deadline, duration_seconds) VALUES (1, 1, 'a', 'b', 60)";
+    conn.execute(open).await.unwrap();
+    let second = conn.execute(open).await;
+    assert!(second.unwrap_err().to_string().contains("UNIQUE"));
+    conn.execute("UPDATE position_sessions SET closed_at = 'c'")
+        .await
+        .unwrap();
+    conn.execute(open).await.unwrap();
+}
+
+#[tokio::test]
+async fn settings_have_defaults() {
+    let (dir, _store) = open_temp().await;
+    let mut conn = raw(dir.path(), MAIN_DB).await;
+    let settings: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM settings ORDER BY key")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        settings,
+        [
+            ("approve_enrollments".to_owned(), "false".to_owned()),
+            ("s1_default_seconds".to_owned(), "60".to_owned()),
+            ("s2_default_seconds".to_owned(), "60".to_owned()),
+        ]
+    );
+}

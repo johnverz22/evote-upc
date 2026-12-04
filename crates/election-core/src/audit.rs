@@ -1,6 +1,6 @@
 //! The audit log's hash chain.
 //!
-//! Each entry's hash is `SHA-256(prev_hash || canonical(actor, action, detail))`
+//! Each entry's hash is `SHA-256(prev_hash || canonical(at, actor, action, detail))`
 //! (`docs/software-plan.md` section 8). The first entry links to [`GENESIS_HASH`].
 //! Everything here is pure: reading and writing rows is the `store` crate's job.
 
@@ -18,6 +18,8 @@ pub const GENESIS_HASH: &str = "000000000000000000000000000000000000000000000000
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditRecord {
     pub id: i64,
+    /// UTC time of the entry (ISO 8601). Covered by the hash.
+    pub at: String,
     pub actor: String,
     pub action: String,
     pub detail: String,
@@ -56,9 +58,9 @@ pub fn sha256_hex(data: &[u8]) -> String {
 /// Hash of one entry. Each field is length-prefixed so that, for example,
 /// `("ab", "c")` and `("a", "bc")` cannot collide.
 #[must_use]
-pub fn entry_hash(prev_hash: &str, actor: &str, action: &str, detail: &str) -> String {
+pub fn entry_hash(prev_hash: &str, at: &str, actor: &str, action: &str, detail: &str) -> String {
     let mut hasher = Sha256::new();
-    for field in [prev_hash, actor, action, detail] {
+    for field in [prev_hash, at, actor, action, detail] {
         hasher.update((field.len() as u64).to_be_bytes());
         hasher.update(field.as_bytes());
     }
@@ -81,6 +83,7 @@ pub fn verify_chain<'a>(
         }
         let recomputed = entry_hash(
             &record.prev_hash,
+            &record.at,
             &record.actor,
             &record.action,
             &record.detail,
@@ -113,9 +116,11 @@ mod tests {
         let mut records = Vec::new();
         let mut prev = GENESIS_HASH.to_owned();
         for (index, (actor, action, detail)) in entries.iter().enumerate() {
-            let hash = entry_hash(&prev, actor, action, detail);
+            let at = format!("2026-01-01T00:00:{:02}.000Z", index % 60);
+            let hash = entry_hash(&prev, &at, actor, action, detail);
             records.push(AuditRecord {
                 id: i64::try_from(index).unwrap() + 1,
+                at,
                 actor: actor.clone(),
                 action: action.clone(),
                 detail: detail.clone(),
@@ -130,6 +135,8 @@ mod tests {
     fn entries_strategy() -> impl Strategy<Value = Vec<(String, String, String)>> {
         prop::collection::vec((".{0,12}", ".{0,12}", ".{0,24}"), 1..12)
     }
+
+    const AT: &str = "2026-01-01T00:00:00.000Z";
 
     #[test]
     fn sha256_matches_known_vector() {
@@ -152,8 +159,8 @@ mod tests {
     #[test]
     fn field_boundaries_cannot_be_shifted() {
         assert_ne!(
-            entry_hash(GENESIS_HASH, "ab", "c", "d"),
-            entry_hash(GENESIS_HASH, "a", "bc", "d")
+            entry_hash(GENESIS_HASH, AT, "ab", "c", "d"),
+            entry_hash(GENESIS_HASH, AT, "a", "bc", "d")
         );
     }
 
@@ -186,7 +193,7 @@ mod tests {
         fn editing_any_field_is_detected(
             entries in entries_strategy(),
             pick in any::<prop::sample::Index>(),
-            field in 0usize..3,
+            field in 0usize..4,
         ) {
             let mut chain = build_chain(&entries);
             let index = pick.index(chain.len());
@@ -194,7 +201,8 @@ mod tests {
             match field {
                 0 => record.actor.push('x'),
                 1 => record.action.push('x'),
-                _ => record.detail.push('x'),
+                2 => record.detail.push('x'),
+                _ => record.at.push('x'),
             }
             prop_assert_eq!(
                 verify_chain(&chain),

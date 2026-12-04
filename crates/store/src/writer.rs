@@ -82,10 +82,16 @@ async fn append_audit(
             .fetch_optional(&mut *tx)
             .await?;
     let prev_hash = prev_hash.map_or_else(|| GENESIS_HASH.to_owned(), |(hash,)| hash);
-    let hash = audit::entry_hash(&prev_hash, actor, action, detail);
+    // The time comes from SQLite inside the same transaction, so entries are
+    // stamped in chain order with one clock.
+    let (at,): (String,) = sqlx::query_as("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')")
+        .fetch_one(&mut *tx)
+        .await?;
+    let hash = audit::entry_hash(&prev_hash, &at, actor, action, detail);
     let (id,): (i64,) = sqlx::query_as(
-        "INSERT INTO audit_log (actor, action, detail, prev_hash, hash) VALUES (?, ?, ?, ?, ?) RETURNING id",
+        "INSERT INTO audit_log (at, actor, action, detail, prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
     )
+    .bind(&at)
     .bind(actor)
     .bind(action)
     .bind(detail)
@@ -96,6 +102,7 @@ async fn append_audit(
     tx.commit().await?;
     Ok(AuditRecord {
         id,
+        at,
         actor: actor.to_owned(),
         action: action.to_owned(),
         detail: detail.to_owned(),

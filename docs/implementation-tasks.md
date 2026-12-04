@@ -8,11 +8,11 @@ Already in place from the scaffold: Cargo workspace, crate skeletons, CI, releas
 
 ## M0 Foundation
 
-- [ ] M0.1 `store`: open `main.db` and `ballots.db` in WAL mode with `synchronous=FULL` (S12)
-- [ ] M0.2 Migrations for all tables in P9, including `operator`, `settings` and the audit time column, with keys, constraints and unique participation
-- [ ] M0.3 Triggers rejecting UPDATE and DELETE on participation, ballots and audit log; add append-only protection for corrections (P8, P9)
-- [ ] M0.4 Single writer task over a bounded channel
-- [ ] M0.5 `election-core`: hash chain; `store`: audit append and verify; entries carry a hashed time; no per-voter voting events
+- [x] M0.1 `store`: open `main.db` and `ballots.db` in WAL mode with `synchronous=FULL` (S12)
+- [x] M0.2 Migrations for all tables in P9, including `operator`, `settings` and the audit time column, with keys, constraints and unique participation
+- [x] M0.3 Triggers rejecting UPDATE and DELETE on participation, ballots and audit log; add append-only protection for corrections (P8, P9)
+- [x] M0.4 Single writer task over a bounded channel
+- [x] M0.5 `election-core`: hash chain; `store`: audit append and verify; entries carry a hashed time; no per-voter voting events
 - [ ] M0.6 Embed assets, templates and migrations in the binary; record the binary hash in the audit log at start (P8, P11)
 - [ ] M0.7 CI: add `cargo-deny` and `cargo-audit` (S12)
 

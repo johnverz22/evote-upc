@@ -88,15 +88,16 @@ impl Store {
     ///
     /// Fails on a database error.
     pub async fn audit_entries(&self) -> Result<Vec<AuditRecord>, StoreError> {
-        let rows: Vec<(i64, String, String, String, String, String)> = sqlx::query_as(
-            "SELECT id, actor, action, detail, prev_hash, hash FROM audit_log ORDER BY id",
+        let rows: Vec<(i64, String, String, String, String, String, String)> = sqlx::query_as(
+            "SELECT id, at, actor, action, detail, prev_hash, hash FROM audit_log ORDER BY id",
         )
         .fetch_all(&self.main_read)
         .await?;
         Ok(rows
             .into_iter()
-            .map(|(id, actor, action, detail, prev_hash, hash)| AuditRecord {
+            .map(|(id, at, actor, action, detail, prev_hash, hash)| AuditRecord {
                 id,
+                at,
                 actor,
                 action,
                 detail,
