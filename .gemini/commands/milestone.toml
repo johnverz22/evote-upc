@@ -1,0 +1,6 @@
+description = "Plan and build a milestone"
+prompt = """
+@{docs/ai/prompts/milestone.md}
+
+{{args}}
+"""

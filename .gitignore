@@ -1,0 +1,23 @@
+/target/
+
+# Election data: never commit
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.spool
+
+# Secrets and keys: never commit
+.env
+.env.*
+*.key
+*.pem
+*.age
+
+# Voter rolls contain personal data
+*.xlsx
+*.csv
+
+# Local AI tool settings
+.claude/settings.local.json
+CLAUDE.local.md

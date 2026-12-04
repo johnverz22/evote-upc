@@ -1,0 +1,6 @@
+description = "Run all quality gates"
+prompt = """
+@{docs/ai/prompts/check.md}
+
+{{args}}
+"""

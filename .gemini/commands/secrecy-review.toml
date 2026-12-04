@@ -1,0 +1,6 @@
+description = "Review changes for secrecy and integrity"
+prompt = """
+@{docs/ai/prompts/secrecy-review.md}
+
+{{args}}
+"""

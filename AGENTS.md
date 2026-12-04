@@ -1,0 +1,53 @@
+# Agent instructions
+
+Shared by Claude Code, Gemini CLI and opencode. Edit rules here, not in tool-specific files.
+
+## Project
+
+Portable, offline-first election system for one venue (50 to 1,000 voters on their own phones). One Rust binary (`axum`, `sqlx`/SQLite, server-rendered pages with `htmx`). Only a scaffold exists so far.
+
+## Source of truth
+
+- `docs/software-plan.md`: software rules, data model, build order. **Wins over the spec.**
+- `docs/design-specification.md`: wider system, security, network, acceptance tests.
+
+Read the relevant sections before changing behavior. If the documents are unclear or conflict in a way the precedence rule does not settle, ask; do not invent a rule.
+
+## Commands
+
+- `./scripts/check.sh`: format check, clippy with warnings denied, tests. Run before saying work is done.
+- `cargo run -p server`: serves on `127.0.0.1:8080` (override with `EVOTE_ADDR`).
+- `./scripts/build-release.sh`: protected release build.
+
+## Architecture boundaries
+
+- `election-core`: pure rules, no I/O, no async. Property-test with `proptest`.
+- `evidence-format`: data types only.
+- `verifier`: depends only on `evidence-format`.
+- `roll`: import, export, validation, preview.
+- `store`: the only crate that touches SQLite. All writes go through one writer task.
+- `server`: HTTP, auth, sessions. Rules belong in `election-core`, not in handlers or JavaScript.
+- `web-assets`: everything is embedded; no CDNs or external fonts.
+
+## Invariants (never break these)
+
+- Never store or log a link between a voter and a ballot. `ballots.db` has no voter ID, timestamp or sequence; participation rows have no timestamp.
+- Never log ballot payloads or per-voter submit timing.
+- Participation, ballots and the audit log are append-only, enforced by triggers. The audit log is hash-chained.
+- Participation is unique per `(voter_id, position_session_id)`. Submit is idempotent by inclusion code.
+- Issue a receipt only after the spool entry and participation row are durable.
+- Stage 1 win: `3 * N >= 2 * R` in integer arithmetic, with `R` fixed at election opening.
+- Only one position session is open at a time. Deadlines use the server's monotonic clock.
+- Sensitive operator actions need fresh TOTP, a typed reason and an audit entry.
+- The tally private key and signing key never live on the server or in this repository.
+- Use established crates for all cryptography. Write none by hand.
+- The system must work fully offline.
+
+## Working style
+
+- Follow the milestone order M0 to M8 (plan section 12). A milestone is done only when its checkpoint passes.
+- Add tests with every behavior change.
+- Add shared dependency versions to `[workspace.dependencies]`. Explain any new dependency.
+- `unsafe` is forbidden.
+- Never commit secrets, keys, databases or real voter data. Use invented data in tests.
+- Do not commit or push unless asked.
