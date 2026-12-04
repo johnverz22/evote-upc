@@ -22,9 +22,21 @@ pub fn asset(path: &str) -> Option<Asset> {
     }
 }
 
+/// Looks up an embedded page template by name.
+///
+/// Templates are compiled into the binary like the assets, so nothing
+/// readable sits beside it on disk.
+#[must_use]
+pub fn template(name: &str) -> Option<&'static str> {
+    match name {
+        "base.html" => Some(include_str!("../templates/base.html")),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::asset;
+    use super::{asset, template};
 
     #[test]
     fn known_asset_is_embedded() {
@@ -37,5 +49,13 @@ mod tests {
     fn unknown_and_traversal_paths_are_absent() {
         assert!(asset("missing.js").is_none());
         assert!(asset("../Cargo.toml").is_none());
+    }
+
+    #[test]
+    fn base_template_is_embedded_and_loads_only_local_files() {
+        let base = template("base.html").unwrap();
+        assert!(base.contains("/assets/app.css"));
+        assert!(!base.contains("http://") && !base.contains("https://"));
+        assert!(template("../Cargo.toml").is_none());
     }
 }

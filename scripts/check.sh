@@ -2,6 +2,16 @@
 # The same gates CI runs.
 set -eu
 cd "$(dirname "$0")/.."
+
+for tool in cargo-deny cargo-audit; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "missing $tool: install it with 'cargo install --locked $tool'" >&2
+        exit 1
+    fi
+done
+
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+cargo deny check
+cargo audit
