@@ -8,6 +8,12 @@ publish.workspace = true
 [dependencies]
 election-core.workspace = true
 evidence-format.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

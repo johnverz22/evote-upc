@@ -2,3 +2,5 @@
 //! scope filtering, top-3, vacancy and the hash chain.
 //!
 //! See `docs/software-plan.md` sections 6 and 7.4. Built in milestones M0 and M1.
+
+pub mod audit;

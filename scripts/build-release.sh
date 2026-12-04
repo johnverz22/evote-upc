@@ -4,3 +4,7 @@ set -eu
 cd "$(dirname "$0")/.."
 export RUSTFLAGS="--remap-path-prefix=$(pwd)=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo --remap-path-prefix=$HOME=home"
 cargo build --release --locked -p server
+
+binary=target/release/server
+echo "binary: $binary"
+sha256sum "$binary"

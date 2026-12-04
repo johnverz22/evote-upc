@@ -2,7 +2,7 @@
 
 Portable, offline-first election system: voters use their own phones over venue Wi-Fi, and one local server runs the application and its SQLite databases.
 
-**Status:** scaffold only. The server exposes `/health`; no election features are built yet.
+**Status:** milestone M0 (foundation). The server verifies the audit hash chain, records its binary hash at start and serves embedded assets; no election features are built yet.
 
 ## Documents
 
@@ -14,7 +14,7 @@ Portable, offline-first election system: voters use their own phones over venue 
 Requires [rustup](https://rustup.rs); the toolchain version is pinned in `rust-toolchain.toml`.
 
 ```sh
-cargo run -p server          # http://127.0.0.1:8080/health
+cargo run -p server          # http://127.0.0.1:8080/health (data in ./data, override with EVOTE_DATA_DIR)
 ./scripts/check.sh           # format, lint, test
 ./scripts/build-release.sh   # stripped release binary
 ```
