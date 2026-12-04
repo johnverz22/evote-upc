@@ -1,0 +1,336 @@
+# Election App – Software Implementation Plan
+
+Sub-plan of the Portable Election System design specification. It covers only the software: modules, rules, data model, build order and protection of the deployed code. Network, venue and hardware are in the main spec. Where the two disagree, this plan wins. Nothing is built yet.
+
+## 1. Decisions
+
+| Topic | Decision |
+| --- | --- |
+| Mode | Local and offline first. No hosted deployment yet |
+| Operator | One person does everything: setup, roll, session control, approvals, publishing |
+| Stack | Rust workspace: `axum`, `sqlx` (SQLite), server-rendered pages with `htmx`. One binary |
+| Event scope | National (all districts), district (all its sections) or section (one section) |
+| Position scope | Each position is national, district or section, within the event's scope. Only voters inside the position's scope vote on it |
+| Roll | The reception's reference list, loaded from an Excel/CSV template or entered through a form. A voter cannot register a phone without a roll entry |
+| Voter fields | First name, middle name (optional), last name, license number, birthdate, sex, district, section, license level (optional) |
+| Voter registration | Voters do not self-register. They match against the roll, confirm their record, set a PIN, and receive a phone credential |
+| Credential | Bound to one voter and one election event. Valid for all sessions of that event and useless for any other |
+| Departments | Groups of positions only (Youth, Men's, Women's and so on). They are not a voter attribute |
+| Nominees | A roll voter or an outside person entered by name. The operator may nominate anyone, with a typed reason when rules are not met |
+| Stage 1 rule | Elected when the top nominee has 2/3 of all registered voters in the position's scope. Abstentions and non-voters stay in the base |
+| Vacancy | A vacated position becomes a new position that is voted on again |
+| License levels | Managed on a page by the operator |
+| Code protection | Release binary is stripped, assets are embedded, no secrets inside (section 11) |
+
+## 2. The operator
+
+One signed-in person holds all duties. The app compensates for the missing separation:
+
+- **Second factor for sensitive actions.** Voiding a session, vacating a position, extending a session, approving the top 3, breaking a tie, publishing results and approving roll corrections each ask for a fresh TOTP code.
+- **Everything is audited.** Each of those actions needs a typed reason and is written to the hash-chained audit log.
+- **Keys stay off the server.** The tally private key and signing key live on the operator's USB stick and are loaded into memory only to sign or tally.
+- **No voter self-service.** Voters cannot revoke or re-enroll a phone. Only the operator can.
+
+## 3. Domain model
+
+### 3.1 Reference data
+
+- **Districts** and **sections** (a section belongs to one district). They come from the roll import or are added by hand.
+- **License levels**: an ordered list (lowest to highest) kept on a management page. The operator adds, renames, reorders and removes levels. A level in use by a voter or position cannot be removed.
+- **Departments**: named groups of positions, kept on their own page.
+
+### 3.2 Election event
+
+- Fields: name, date, scope (`national`, `district` plus the district, or `section` plus the section), status.
+- Status: `draft` → `registration` → `open` → `closed`.
+- During `draft` and `registration` the roll can be changed freely and phones are credentialed. Opening the election freezes the roll and records its hash. After that the roll changes only through approved corrections (section 4.4), and phones can still be re-enrolled.
+- When the election opens, each position's **registered voters** are counted once and stored: the roll voters inside the position's scope. That count is `R` for the position.
+
+### 3.3 Position and scope
+
+- Belongs to a department. Fields: title, scope, order, default duration for each stage, and nominee rules.
+- **Scope** is `national`, `district` plus a district, or `section` plus a section. It must lie inside the event's scope. A section position such as "Section 4 Presbyter" is voted on only by roll voters whose section is Section 4, and `R` counts only them. A district position is voted on by that district's voters.
+- **Nominee rules** (all optional, advisory): minimum license level (empty means a license is not required), minimum and maximum age as of the election date, and sex (any, female only or male only). A position may be for ladies only, for example.
+- One seat. A second seat is a second position.
+
+### 3.4 Nominees
+
+- A nominee is either a **roll voter** or an **outside person** entered by name, for example a non-licensed minister standing for a department office. Outside nominees have a name, an optional note and no roll record.
+- For a roll voter, the app computes qualification from the rules and shows the reason. For an outside person, the rules are not computed.
+- The operator can nominate anyone. If a roll voter does not meet the rules, or the nominee is an outside person, the operator types a reason and the app stores it as an exception in the audit log.
+- Nominees do not have to belong to the position's scope.
+- Only roll voters inside the position's scope vote. Outside nominees never vote.
+
+### 3.5 Vacancy
+
+During an open election the operator can vacate an elected position.
+
+- The original keeps its result, marked `vacated`, with who held it, the date and the reason.
+- The app creates a **new position** linked to the original: same department, scope and rules, title with a round number ("Youth President, round 2"), status `ready`.
+- The previous holder is excluded from the new nominee list by default, and the operator can allow them.
+- The new position runs like any other and uses `R` from the frozen roll.
+- A position can be vacated more than once. Each round is a new linked position.
+
+## 4. Voter roll (reception reference)
+
+### 4.1 Excel template
+
+The app generates the template. Columns:
+
+| Column | Required | Notes |
+| --- | --- | --- |
+| first_name | yes | |
+| middle_name | no | |
+| last_name | yes | |
+| license_number | yes | Unique across the roll |
+| birth_date | yes | ISO date, `YYYY-MM-DD` |
+| sex | yes | `M` or `F` |
+| district | yes | Must exist, or is created on import after confirmation |
+| section | yes | Must belong to the district |
+| license_level | no | Must be in the managed list; empty means unlicensed |
+
+CSV with the same columns is accepted. Reading uses `calamine`, and the template is written with `rust_xlsxwriter`.
+
+### 4.2 Import flow
+
+1. Upload the file.
+2. The app validates every row and shows a preview of new, changed, unchanged and rejected rows, with a reason for each rejection.
+3. The operator commits. The import is one atomic transaction, so a failed commit changes nothing.
+4. A repeated license number updates the existing voter only if the operator chose "update matches"; otherwise the row is rejected.
+5. The roll exports back to the same template.
+
+### 4.3 Reception form
+
+A form with the same fields and the same validation adds or edits one voter. The reception uses it for people missing from the file. It works during `draft` and `registration` only. A voter added here can register a phone immediately.
+
+### 4.4 Voter-reported corrections
+
+- A voter who finds an error in their record can edit it while confirming it during enrollment.
+- The edit is saved as a **pending correction** beside the roll value and changes nothing until the operator approves it, with TOTP. The operator sees a queue with old value, new value and voter.
+- Until approved, qualification, scope and counts use the roll value.
+- Corrections to license number and birthdate are marked high risk, since they are the identity pair.
+- After the election opens, an approved correction to district or section does not change who may vote or any position's `R`. Those were fixed at opening. The queue warns the operator.
+- Corrections are kept as an append-only history.
+
+## 5. Enrollment and credential
+
+### 5.1 Flow
+
+1. The voter opens the voting site on their phone.
+2. **Match.** The voter enters license number and birthdate. The server compares them against the roll. Any mismatch gives one generic message.
+3. **Confirm.** The app shows the preloaded record (name, district, section). The voter confirms it or edits it, which creates a pending correction.
+4. **PIN.** The voter chooses a 4 to 6 digit PIN. Obvious PINs are rejected.
+5. **Credential.** The server creates a device record and gives the phone its credential. It works for every session of this election.
+
+### 5.2 Protections
+
+- The match step is rate limited per IP, per license number and globally. Repeated failures lock that license number for a cool-off.
+- The PIN is stored as an Argon2id hash on the device record. Five wrong PINs lock the device until the operator clears it.
+- One active device per voter. A second attempt for an enrolled voter is refused with "see the operator". The operator can revoke the old device so the voter can enroll again.
+- **Weak spot, stated:** anyone who knows another voter's license number and birthdate could enroll first. The operator sees an enrollment list (time, device label, status) and can revoke any entry. An optional setting, "approve enrollments", keeps a new credential inactive until the operator approves it. It is off by default.
+- Voters unlock with the PIN at every session. The credential alone is never enough.
+
+### 5.3 Credential design
+
+The credential is a record of `(election_id, voter_id, device_key)`.
+
+- **Now (local):** a random 256-bit device secret in a server-set cookie. Only its hash is stored.
+- **Abstraction:** a `CredentialStore` trait hides where the secret lives, so another carrier can be added without changing enrollment or voting.
+- **Why storage cannot be shared between hosts:** cookies, localStorage and IndexedDB are tied to the site address, so a phone enrolled on an online host would not carry its credential to a local one.
+- **Later options (not built now):**
+  1. Use one hostname online and at the venue, with the venue DNS pointing the name at the local server. The phone then sees one site and the cookie works in both. This needs a domain and HTTPS.
+  2. A portable signed token that any server holding the election public key can verify, which the voter scans or pastes on a new host. It is more work, and the PIN check must then be verifiable anywhere.
+- Either way the `election_id` is part of the credential, and the server rejects it for any other event.
+
+## 6. Election rules
+
+### 6.1 Stage 1 (nomination vote)
+
+- A voter in the position's scope chooses one nominee or abstains. Voters outside the scope see "not eligible for this position" and cannot submit.
+- `R` is the position's registered voters, including those who abstain or do not vote.
+- A nominee is elected at stage 1 when `3 × N ≥ 2 × R`, with `N` the nominee's votes, in integer arithmetic.
+- Abstentions and invalid ballots appear in the result and stay in `R`.
+- **Consequence:** a stage 1 win needs high turnout. If turnout is below 2/3, no nominee can reach it, and the position goes to stage 2.
+
+### 6.2 Top-3 review (manual)
+
+- The app ranks nominees by stage 1 votes and proposes the top 3.
+- A tie for 3rd place is decided by the operator. The operator may disqualify a candidate with a written reason and choose a replacement from the next rank.
+- The list is signed and frozen. With fewer than 3 nominees, all advance.
+- If no nominee received a vote, the app cannot rank, and the operator voids and re-runs.
+
+### 6.3 Stage 2 (election)
+
+- Voters in scope choose one approved candidate or abstain. The most votes wins. A tie for first is decided by the operator with a recorded reason.
+- If every ballot abstains, the operator voids and re-runs.
+
+### 6.4 Unopposed and empty positions
+
+- Exactly one nominee: that person wins by default, no session runs, and the audit log records it.
+- No nominee: the position cannot run until one is added.
+
+### 6.5 Pure rules crate
+
+All of section 6, plus nominee qualification and vacancy, lives in `election-core` with no I/O. It is tested with `proptest` (the 2/3 boundary with abstainers in `R`, ties, scope filtering, vacancy chains).
+
+## 7. Session controller
+
+One operator console controls everything.
+
+### 7.1 Position order
+
+The operator orders the positions before the election opens, and may reorder or add positions while it runs. Vacancies add positions automatically. The console shows each position's state, scope and `R`.
+
+### 7.2 Running a session
+
+1. The operator selects the next position and presses **Start**.
+2. The start dialog shows the stage and the duration pre-filled from the position's default (60 seconds unless changed). The operator can edit it for this session.
+3. The session opens. Phones are notified by push (SSE), and eligible voters get the ballot.
+4. A countdown runs on the server's monotonic clock. At zero the session closes by itself. The operator can also **Close now** or **Extend** (TOTP and a reason).
+5. At close, reconciliation runs and the tally is prepared. The operator reviews and publishes it.
+6. A stage 2 session follows the same loop after top-3 review.
+
+### 7.3 Sequential rule, enforced by the server
+
+- Only one session is open at a time.
+- **Start** is disabled for a position while another has an unfinished session: open, awaiting top-3 review, or awaiting stage 2. A position is finished when it is `elected` or `voided`.
+- A voided position returns to `ready` and may be started again later.
+
+### 7.4 Position states
+
+`draft` → `ready` → `s1_open` → `s1_closed` → (`elected`, or `top3_review` → `s2_ready` → `s2_open` → `s2_closed` → `elected`). From any state the operator can void (reason, TOTP), which returns the position to `ready`. From `elected` the operator can vacate (section 3.5). The states are an enum in `election-core`, so illegal transitions do not compile.
+
+### 7.5 Interruptions
+
+If the server restarts mid-session, it replays the spool and marks the session `suspended`. The operator resumes it with a new deadline or voids it. A receipt is issued only after the data is durable, so no receipted ballot is lost.
+
+## 8. Voting and secrecy
+
+- The browser seals each choice to the election public key before it leaves the phone, using a vendored library that works over plain HTTP. The server never sees a choice in the clear.
+- Submit is idempotent: the browser sends a random 128-bit inclusion code, and a retry with the same code returns the same receipt.
+- `participation` is unique per `(voter_id, position_session_id)`. Eligibility is checked server-side: the voter is a roll voter inside the position's scope, with an active device.
+- Participation and ballots live in two separate SQLite files that never reference each other. Ballot rows have a random ID, no timestamp and no voter reference. Participation rows carry no timestamp.
+- Writes go through one writer: the sealed ballot is appended to a durable spool, then the participation row and receipt are committed, and a batch writer moves ballots into the ballots file in shuffled order once at least 20 are waiting and always at close.
+- At close the ballot list is sorted by hash before decryption. Payloads that do not decrypt to a valid choice are counted as invalid.
+- The tally private key is loaded from the operator's USB stick only to tally.
+- Triggers reject UPDATE and DELETE on participation, ballots and the audit log. The audit log is hash-chained, and every session produces a signed evidence package (sorted ballot hashes, Merkle root, counts, anonymous tally, `R`, the approved list, the audit slice, the signature).
+- Reconciliation at every close: participation count equals ballots committed and receipts issued, the spool is empty, the Merkle root and hash chain verify, and every participant is a roll voter inside the position's scope with an active device. A failure blocks publishing.
+- The app records its own binary hash in the audit log at start.
+
+## 9. Data model
+
+SQLite, in `main.db` unless noted.
+
+| Table | Columns |
+| --- | --- |
+| `districts` | id, name |
+| `sections` | id, district_id, name |
+| `license_levels` | id, name, rank |
+| `departments` | id, name, sort_order |
+| `elections` | id, name, date, public_key, status, scope_kind, scope_district_id, scope_section_id, roll_hash |
+| `voters` | id, election_id, first_name, middle_name, last_name, license_number (unique per election), birth_date, sex, district_id, section_id, license_level_id (nullable) |
+| `voter_corrections` | id, voter_id, field, old_value, new_value, status, decided_at. Append-only |
+| `positions` | id, election_id, department_id, title, sort_order, scope_kind, scope_district_id, scope_section_id, min_license_rank (nullable), min_age, max_age, sex_rule, s1_seconds, s2_seconds, state, registered_count (R), vacated_from_id, round |
+| `vacancies` | id, position_id, holder_nominee_id, reason, created_at |
+| `nominees` | id, position_id, voter_id (nullable), display_name, outside_person, qualified, qualification_reason, exception_reason |
+| `devices` | id, election_id, voter_id, token_hash, pin_hash, failed_attempts, locked_at, enrolled_at, status (`active`, `pending_approval`, `revoked`), revoked_reason |
+| `position_sessions` | id, position_id, stage, opened_at, deadline, closed_at, duration_seconds, extended_seconds, voided_at, void_reason |
+| `participation` | voter_id, position_session_id, receipt_stamp. UNIQUE(voter_id, position_session_id). No timestamp |
+| `approvals` | position_session_id, approved_list, tie_decisions, reasons, signature |
+| `tallies` | position_session_id, counts, invalid_count, merkle_root, signature, published_at |
+| `audit_log` | id, actor, action, detail, prev_hash, hash |
+| `ballots` (in `ballots.db`) | id (random), position_session_id, sealed_payload, inclusion_hash. No timestamp, sequence or voter |
+
+## 10. Architecture
+
+### 10.1 Workspace
+
+| Crate | Responsibility |
+| --- | --- |
+| `election-core` | Pure rules: stage machine, tally, qualification, scope filtering, top-3, vacancy, hash chain |
+| `evidence-format` | Evidence package types, shared with the optional verifier |
+| `roll` | Excel/CSV import and export, validation, preview |
+| `store` | SQLite access, migrations, the single writer task, spool |
+| `server` | `axum` routes, templates, SSE, auth, session controller |
+| `web-assets` | Embedded CSS, JS, sealing library, templates |
+| `verifier` | Optional standalone auditor |
+
+### 10.2 Main routes
+
+- **Operator** (TOTP sign-in): election setup, districts and sections, license levels page, departments page, positions (scope and rules), nominees (roll voters and outside people), roll (import, reception form, export), corrections queue, enrollments list, console (start, close, extend, void, vacate), top-3 review, results and printing, audit log.
+- **Voter**: match and confirm, PIN, session unlock, ballot, submit and receipt, published results and receipt check.
+- **System**: SSE stream, connectivity probes, health.
+
+### 10.3 Operator console
+
+One page: the position list on the left with states, the active session in the middle (stage, countdown, turnout count, Close now, Extend), and the last audit events. Turnout is a count only, never choices.
+
+## 11. Code protection
+
+The deployed app should not ship readable source.
+
+### 11.1 What the build does
+
+- Rust compiles to a native binary. Release builds use:
+
+```toml
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = false
+```
+
+- Builds use `--remap-path-prefix` so source paths and the build machine's user name are not embedded.
+- Templates, CSS, JS and migrations are embedded in the binary (`rust-embed` or `include_str!`). Nothing readable sits beside it on disk.
+- Only the binary and the data files are deployed: no source tree, no `Cargo.lock`, no build cache.
+- JavaScript sent to phones is minified and holds presentation code and the sealing library only. All rules run on the server.
+
+### 11.2 Limits
+
+- A native binary can still be disassembled. Stripping and LTO raise the effort; they do not prevent it. Nothing secret goes in the binary: no keys, passwords or tokens. Keys stay on the operator's USB stick and in the database.
+- Page HTML and JavaScript are always visible to the browser, so no private logic is placed there.
+- Packers and encryption wrappers often trigger antivirus warnings, so they are not in the default plan.
+
+### 11.3 Trust trade-off
+
+A closed binary is harder for others to audit. To keep the election checkable:
+
+- The app prints its binary hash at start and records it in the audit log and on the printed result.
+- Evidence packages use an open, documented format, and the optional verifier recomputes the tally independently.
+- An auditor who needs more can review the source under an agreement.
+
+## 12. Build order and checkpoints
+
+| Milestone | Work | Done when |
+| --- | --- | --- |
+| M0 Foundation | Workspace, migrations, CI, release profile, audit log and hash chain | A release build produces a stripped binary with embedded assets, and the audit chain verifies |
+| M1 Rules | `election-core`: stage machine, decision rule with `R`, scope filtering, qualification, top-3, ties, vacancy | Property tests pass for the 2/3 boundary with abstainers in `R`, section and district scope, ties and vacancy chains |
+| M2 Roll | Districts, sections, license-level page, Excel template, import preview and commit, reception form, export, freeze at open | A 1,000-row file imports atomically, bad rows show clear reasons, and a frozen roll rejects edits |
+| M3 Setup | Event scope, departments page, positions with scope and rules, nominees including outside people, corrections queue, TOTP sign-in | National, district and section events, and a section position inside a national event, each compute the right `R` and nominee list |
+| M4 Enrollment | Match, confirm, edit-as-correction, PIN, device record, credential, lockouts, revoke and re-enroll | A voter with a stale record enrolls, the correction waits for approval, and a credential from another election is refused |
+| M5 Sessions | Console, timer, push, sequential rule, void, extend, suspend and resume | Two positions cannot be open at once, a session closes by itself at zero, and a killed server resumes cleanly |
+| M6 Voting | Browser sealing, spool, participation, receipts, idempotent submit, scope check | Out-of-scope voters are refused, repeated submits yield one ballot, and no voter-to-ballot link is found in files or logs |
+| M7 Results | Tally, top-3 review, stage 2, vacancy flow, reconciliation, evidence package, printed results | A full mock election with a vacancy and a section position produces a printable result and passes reconciliation |
+| M8 Hardening | Load test (50 and 1,000 simulated voters), fault tests, secrecy review, protected release build, rehearsal | The main spec's test plan passes on real phones |
+
+## 13. Risks
+
+| Risk | Handling |
+| --- | --- |
+| License number and birthdate are guessable | Rate limits, PIN, enrollment list with revoke, optional approval mode |
+| 2/3 of all registered voters is hard to reach | Stated in 6.1. Positions with low turnout go to stage 2 |
+| Voter corrections could change scope or qualification | Corrections apply only when approved, and scope and `R` are fixed at opening |
+| Open nominations (outside people, rule exceptions) | Typed reason, audit log |
+| Single operator can act alone | TOTP, typed reasons, audit log, keys on USB |
+| Closed binary reduces auditability | Binary hash recorded, open evidence format, verifier |
+| Storage cannot be shared between hosts | Credential trait now, same-hostname plan later |
+
+## 14. Assumptions
+
+- Every roll voter has a license number, since it is half of the matching pair. The reception form requires one.
+- Voters who never register a phone stay in `R` and simply cannot vote.
+- The previous holder of a vacated position is excluded from the new round unless the operator allows them.
+- Stage durations default to 60 seconds and are edited at start.
