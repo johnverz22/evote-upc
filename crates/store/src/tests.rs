@@ -166,17 +166,33 @@ async fn ballots_table_has_no_voter_time_or_sequence_column() {
 #[tokio::test]
 async fn the_two_databases_do_not_reference_each_other() {
     let (dir, _store) = open_temp().await;
-    let mut main = raw(dir.path(), MAIN_DB).await;
+
+    // ballots.db must never gain a foreign key: its rows carry no voter link.
     let mut ballots = raw(dir.path(), BALLOTS_DB).await;
-    for conn in [&mut main, &mut ballots] {
-        let references: Vec<(String,)> = sqlx::query_as(
-            "SELECT m.name FROM sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type = 'table'",
-        )
-        .fetch_all(&mut *conn)
-        .await
-        .unwrap();
-        assert!(references.is_empty());
-    }
+    let ballot_refs: Vec<(String,)> = sqlx::query_as(
+        "SELECT m.name FROM sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type = 'table'",
+    )
+    .fetch_all(&mut ballots)
+    .await
+    .unwrap();
+    assert!(ballot_refs.is_empty());
+
+    // main.db may use foreign keys between its own tables. SQLite cannot
+    // express a cross-file reference, so the only way a link to ballots.db
+    // could appear is a foreign key whose target does not resolve locally.
+    let mut main = raw(dir.path(), MAIN_DB).await;
+    let dangling: Vec<(String, String)> = sqlx::query_as(
+        "SELECT m.name, f.\"table\" FROM sqlite_master m, pragma_foreign_key_list(m.name) f
+         WHERE m.type = 'table'
+           AND f.\"table\" NOT IN (SELECT name FROM sqlite_master WHERE type = 'table')",
+    )
+    .fetch_all(&mut main)
+    .await
+    .unwrap();
+    assert!(
+        dangling.is_empty(),
+        "foreign keys escape main.db: {dangling:?}"
+    );
 }
 
 #[tokio::test]
@@ -258,8 +274,15 @@ async fn participation_has_no_time_and_is_append_only() {
             .await
             .unwrap();
     let columns: Vec<_> = columns.into_iter().map(|(name,)| name).collect();
-    assert_eq!(columns, ["voter_id", "position_session_id", "receipt_stamp"]);
-    assert!(conn.execute("SELECT rowid FROM participation").await.is_err());
+    assert_eq!(
+        columns,
+        ["voter_id", "position_session_id", "receipt_stamp"]
+    );
+    assert!(
+        conn.execute("SELECT rowid FROM participation")
+            .await
+            .is_err()
+    );
 
     // The raw connection has foreign keys off, so no parent rows are needed.
     conn.execute("INSERT INTO participation VALUES (1, 1, 'r1')")

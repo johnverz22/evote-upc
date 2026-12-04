@@ -95,15 +95,17 @@ impl Store {
         .await?;
         Ok(rows
             .into_iter()
-            .map(|(id, at, actor, action, detail, prev_hash, hash)| AuditRecord {
-                id,
-                at,
-                actor,
-                action,
-                detail,
-                prev_hash,
-                hash,
-            })
+            .map(
+                |(id, at, actor, action, detail, prev_hash, hash)| AuditRecord {
+                    id,
+                    at,
+                    actor,
+                    action,
+                    detail,
+                    prev_hash,
+                    hash,
+                },
+            )
             .collect())
     }
 
