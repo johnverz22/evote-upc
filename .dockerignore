@@ -1,0 +1,27 @@
+/target/
+/data/
+.git/
+
+# Election data and secrets
+*.db
+*.db-wal
+*.db-shm
+*.spool
+.env
+.env.*
+*.key
+*.pem
+*.age
+*.xlsx
+*.csv
+
+# Docs and local AI tooling
+docs/
+.claude/
+.gemini/
+.opencode/
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+README.md
+opencode.json
