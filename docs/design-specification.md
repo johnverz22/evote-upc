@@ -59,7 +59,23 @@ An election moves through four states: **Draft** (setup), **Registration** (the 
 
 A position needs at most two stages: a win of 2/3 of all registered voters in the position's scope ends it at stage 1, and otherwise the Operator approves a top 3 and stage 2 decides.
 
-&#91;embedded content: position stage flow · 2 stages, 1 decision\]
+```mermaid
+flowchart TD
+    D[Draft] -->|nominees finalized| R[Ready]
+    D -->|one nominee| E[Elected]
+    R -->|start| S1[Stage 1 open]
+    S1 -->|close| C1[Stage 1 closed]
+    C1 --> Q{"3 x N >= 2 x R?"}
+    Q -->|yes| E
+    Q -->|no| T[Top-3 review]
+    T -->|approve| S2R[Stage 2 ready]
+    S2R -->|start| S2[Stage 2 open]
+    S2 -->|close| C2[Stage 2 closed]
+    C2 --> E
+    E -->|vacate| V[New linked position in Ready]
+```
+
+From any stage the Operator can void, with a reason, which returns the position to Ready.
 
 A position is created in Draft and becomes Ready when the Operator finalizes its nominees. A position with one nominee skips the flow and is elected by default (section 3). Only one position session is open at a time, and the next position cannot start until the current one is elected or voided.
 
@@ -144,7 +160,7 @@ The system never stores a link between a voter and their ballot, and nothing sto
 
 - **Sealed in the browser.** The browser seals the choice to the election public key (a sealed box) before it leaves the phone, using a vendored JavaScript library that does not need WebCrypto, so it works over plain HTTP. The server never sees a choice in the clear. The sealed payload holds the session ID, the choice and random padding to a fixed size. The ephemeral key is discarded, so the voter cannot later prove their choice.
 - **Validation at tally.** The server checks only size and format on submit. Payloads that decrypt to an unknown session or nominee are reported as invalid ballots and excluded from the valid count.
-- **Keys.** The tally private key is never on the server. The Operator holds it in an encrypted file on a USB stick, with the Ed25519 signing key, and loads it into memory only to tally at close.
+- **Keys.** An offline operator command generates the keys, writes the private keys encrypted to USB, and the server imports only public keys. The tally private key is never on the server. The Operator holds it in an encrypted file on a USB stick, with the Ed25519 signing key, and loads it into memory only to tally at close.
 - **Separate stores.** Participation lives in `main.db` and ballots in `ballots.db`, two files that never reference each other. A ballot row has a random ID (primary key of a table without rowid), the session ID, the sealed payload and the inclusion hash. It has no timestamp, no sequence number and no voter ID. Participation rows carry no timestamp either.
 - **Decoupled writes.** The writer first appends the sealed ballot to a durable (fsync) spool, then commits the participation row and receipt stamp. A batch writer then moves spooled ballots into `ballots.db` in shuffled order, once at least 20 are waiting and always at close. The spool is deleted after commit, and the write-ahead logs are checkpointed at close.
 - **Mixing at close.** The ballot list is sorted by ballot hash, which removes insertion order before decryption, hashing and publication.
@@ -192,7 +208,7 @@ The server keeps one copy of the data, backs it up at every session close, and c
 
 ## 11. Data model
 
-Sixteen tables live in `main.db` and one in `ballots.db`. A durable spool file holds sealed ballots between submit and commit.
+Eighteen tables live in `main.db` and one in `ballots.db`. A durable spool file holds sealed ballots between submit and commit.
 
 | Table | File | Columns |
 | --- | --- | --- |
@@ -211,7 +227,9 @@ Sixteen tables live in `main.db` and one in `ballots.db`. A durable spool file h
 | `participation` | main | voter\_id, position\_session\_id, receipt\_stamp. UNIQUE(voter\_id, position\_session\_id). No timestamp |
 | `approvals` | main | position\_session\_id, approved\_list, tie\_decisions, reasons, signature |
 | `tallies` | main | position\_session\_id, counts, invalid\_count, merkle\_root, signature, published\_at |
-| `audit_log` | main | id, actor, action, detail, prev\_hash, hash |
+| `audit_log` | main | id, at, actor, action, detail, prev\_hash, hash. No per-voter voting events |
+| `operator` | main | id, username, password\_hash, totp\_secret |
+| `settings` | main | key, value |
 | `ballots` | ballots | id (random), position\_session\_id, sealed\_payload, inclusion\_hash. No timestamp, sequence or voter |
 
 ## 12. Architecture and stack
@@ -284,7 +302,22 @@ The system runs on plain HTTP by default and switches to HTTPS with one setting 
 
 The hall is covered by one wired hub AP at the control table and wireless nodes, each plugged into a wall outlet with its own power adapter and linked to the hub over a dedicated wireless backhaul radio.
 
-&#91;embedded content: network topology · 1 hub AP, wireless nodes\]
+```mermaid
+flowchart TD
+    subgraph Control table on UPS
+        P[Primary server] --- SW[Switch]
+        C[Cold spare] --- SW
+        RT[Router: DHCP and DNS] --- SW
+        H[Hub AP] --- SW
+    end
+    H -. wireless backhaul .- N1[Node AP 1]
+    H -. wireless backhaul .- N2[Node AP 2]
+    H -. wireless backhaul .- N3[Node AP n]
+    V0[Voter phones] -.- H
+    V1[Voter phones] -.- N1
+    V2[Voter phones] -.- N2
+    V3[Voter phones] -.- N3
+```
 
 Nodes link only to the hub, never to each other, so there are no daisy chains.
 
@@ -334,7 +367,7 @@ Load is controlled by making each session cheap, pushing updates, spreading the 
 
 **Deadline rule.** The server's monotonic clock is authoritative. A submit that reached the server before the deadline may finish committing within 10 seconds. Nothing that arrives after the deadline is accepted. The Operator can extend a running session, which is logged and visible to voters.
 
-**Session length.** Plan at least 5 minutes up to 500 voters and 8 minutes at 1,000, then adjust after the rehearsal.
+**Session length.** The default is 60 seconds and is configured on the admin settings page. For large events, plan at least 5 minutes up to 500 voters and 8 minutes at 1,000, then adjust after the rehearsal.
 
 **What this cannot fix:** too many phones on one AP, non-voting devices flooding the radio, and AP or backhaul failure. If the rehearsal shows a burst problem that these four steps do not solve, a waiting room is the first thing to add (section 21).
 

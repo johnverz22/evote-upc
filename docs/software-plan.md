@@ -119,7 +119,7 @@ A form with the same fields and the same validation adds or edits one voter. The
 1. The voter opens the voting site on their phone.
 2. **Match.** The voter enters license number and birthdate. The server compares them against the roll. Any mismatch gives one generic message.
 3. **Confirm.** The app shows the preloaded record (name, district, section). The voter confirms it or edits it, which creates a pending correction.
-4. **PIN.** The voter chooses a 4 to 6 digit PIN. Obvious PINs are rejected.
+4. **PIN.** The voter chooses a 4 digit PIN. Obvious PINs are rejected.
 5. **Credential.** The server creates a device record and gives the phone its credential. It works for every session of this election.
 
 ### 5.2 Protections
@@ -184,7 +184,7 @@ The operator orders the positions before the election opens, and may reorder or 
 ### 7.2 Running a session
 
 1. The operator selects the next position and presses **Start**.
-2. The start dialog shows the stage and the duration pre-filled from the position's default (60 seconds unless changed). The operator can edit it for this session.
+2. The start dialog shows the stage and the duration pre-filled from the position's default. The operator sets the system-wide default on the admin settings page (initially 60 seconds); a position may override it. The operator can edit it for this session.
 3. The session opens. Phones are notified by push (SSE), and eligible voters get the ballot.
 4. A countdown runs on the server's monotonic clock. At zero the session closes by itself. The operator can also **Close now** or **Extend** (TOTP and a reason).
 5. At close, reconciliation runs and the tally is prepared. The operator reviews and publishes it.
@@ -238,8 +238,18 @@ SQLite, in `main.db` unless noted.
 | `participation` | voter_id, position_session_id, receipt_stamp. UNIQUE(voter_id, position_session_id). No timestamp |
 | `approvals` | position_session_id, approved_list, tie_decisions, reasons, signature |
 | `tallies` | position_session_id, counts, invalid_count, merkle_root, signature, published_at |
-| `audit_log` | id, actor, action, detail, prev_hash, hash |
+| `audit_log` | id, at, actor, action, detail, prev_hash, hash. `at` is covered by the hash. No per-voter voting events |
+| `operator` | id, username, password_hash, totp_secret |
+| `settings` | key, value. Includes default stage durations and "approve enrollments" |
 | `ballots` (in `ballots.db`) | id (random), position_session_id, sealed_payload, inclusion_hash. No timestamp, sequence or voter |
+
+### 9.1 Keys
+
+An offline operator command generates the election key pair and the signing key, writes the private keys encrypted to the operator's USB stick, and the server imports only the public keys.
+
+### 9.2 Spool recovery
+
+The spool is written before participation commits, so replay after a crash must tell whether the matching participation row was saved without the spool linking a voter to a ballot. This protocol must be written and pass a secrecy review before any ballot writer code.
 
 ## 10. Architecture
 
@@ -311,10 +321,10 @@ A closed binary is harder for others to audit. To keep the election checkable:
 | M2 Roll | Districts, sections, license-level page, Excel template, import preview and commit, reception form, export, freeze at open | A 1,000-row file imports atomically, bad rows show clear reasons, and a frozen roll rejects edits |
 | M3 Setup | Event scope, departments page, positions with scope and rules, nominees including outside people, corrections queue, TOTP sign-in | National, district and section events, and a section position inside a national event, each compute the right `R` and nominee list |
 | M4 Enrollment | Match, confirm, edit-as-correction, PIN, device record, credential, lockouts, revoke and re-enroll | A voter with a stale record enrolls, the correction waits for approval, and a credential from another election is refused |
-| M5 Sessions | Console, timer, push, sequential rule, void, extend, suspend and resume | Two positions cannot be open at once, a session closes by itself at zero, and a killed server resumes cleanly |
+| M5 Sessions | Console, timer, push, sequential rule, void, extend, suspend and resume, start-up checks, venue display | Two positions cannot be open at once, a session closes by itself at zero, and a killed server resumes cleanly |
 | M6 Voting | Browser sealing, spool, participation, receipts, idempotent submit, scope check | Out-of-scope voters are refused, repeated submits yield one ballot, and no voter-to-ballot link is found in files or logs |
-| M7 Results | Tally, top-3 review, stage 2, vacancy flow, reconciliation, evidence package, printed results | A full mock election with a vacancy and a section position produces a printable result and passes reconciliation |
-| M8 Hardening | Load test (50 and 1,000 simulated voters), fault tests, secrecy review, protected release build, rehearsal | The main spec's test plan passes on real phones |
+| M7 Results | Tally, top-3 review, stage 2, vacancy flow, reconciliation, evidence package, printed results, encrypted backup and restore | A full mock election with a vacancy and a section position produces a printable result and passes reconciliation |
+| M8 Hardening | Load test (50 and 1,000 simulated voters), fault tests, secrecy review, dashboard, HTTPS switch, protected release build, rehearsal | The main spec's test plan passes on real phones |
 
 ## 13. Risks
 
@@ -333,4 +343,4 @@ A closed binary is harder for others to audit. To keep the election checkable:
 - Every roll voter has a license number, since it is half of the matching pair. The reception form requires one.
 - Voters who never register a phone stay in `R` and simply cannot vote.
 - The previous holder of a vacated position is excluded from the new round unless the operator allows them.
-- Stage durations default to 60 seconds and are edited at start.
+- Stage durations default to 60 seconds, configurable on the admin settings page, per position, and at start.

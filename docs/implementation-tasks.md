@@ -1,0 +1,127 @@
+# Implementation tasks
+
+Task breakdown of the [software plan](software-plan.md), section 12. The plan and the [design specification](design-specification.md) remain the source of truth; this file only tracks the work. References: **P** = plan section, **S** = spec section.
+
+Rules: work in milestone order. Tick a task only when its tests pass `./scripts/check.sh`. A milestone is done when its checkpoint passes.
+
+Already in place from the scaffold: Cargo workspace, crate skeletons, CI, release profile, release build script, `/health`.
+
+## M0 Foundation
+
+- [ ] M0.1 `store`: open `main.db` and `ballots.db` in WAL mode with `synchronous=FULL` (S12)
+- [ ] M0.2 Migrations for all tables in P9, including `operator`, `settings` and the audit time column, with keys, constraints and unique participation
+- [ ] M0.3 Triggers rejecting UPDATE and DELETE on participation, ballots and audit log; add append-only protection for corrections (P8, P9)
+- [ ] M0.4 Single writer task over a bounded channel
+- [ ] M0.5 `election-core`: hash chain; `store`: audit append and verify; entries carry a hashed time; no per-voter voting events
+- [ ] M0.6 Embed assets, templates and migrations in the binary; record the binary hash in the audit log at start (P8, P11)
+- [ ] M0.7 CI: add `cargo-deny` and `cargo-audit` (S12)
+
+**Done when:** a release build is stripped with embedded assets, and the audit chain verifies.
+
+## M1 Rules (`election-core`, no I/O)
+
+- [ ] M1.1 Domain types: scope, position, nominee, voter attributes
+- [ ] M1.2 Position state machine; illegal transitions unrepresentable (P7.4)
+- [ ] M1.3 Scope containment and voter eligibility; registered count `R` (P3.3)
+- [ ] M1.4 Nominee qualification: license rank, age on election date, sex, with reasons
+- [ ] M1.5 Stage 1 tally and the `3N >= 2R` rule; unopposed and empty positions (P6.1, P6.4)
+- [ ] M1.6 Top-3 ranking, third-place ties, disqualify and replace, no-vote case (P6.2)
+- [ ] M1.7 Stage 2 winner, first-place tie, all-abstain case (P6.3)
+- [ ] M1.8 Vacancy chains and exclusion of the previous holder (P3.5)
+- [ ] M1.9 Sequential-session rule (P7.3)
+
+**Done when:** property tests pass for the 2/3 boundary with abstainers in `R`, section and district scope, ties and vacancy chains.
+
+## M2 Roll
+
+- [ ] M2.1 Districts, sections and license-level management; a level in use cannot be removed
+- [ ] M2.2 Shared field validation for import and form
+- [ ] M2.3 Excel template, Excel and CSV reading, export (P4.1)
+- [ ] M2.4 Preview (new, changed, unchanged, rejected) and atomic commit with "update matches" (P4.2)
+- [ ] M2.5 Reception form (P4.3)
+- [ ] M2.6 Roll freeze and roll hash at opening
+- [ ] M2.7 Fuzz the import parser with `cargo-fuzz`
+
+These screens need basic operator access control. Until M3.1, bind them to localhost only.
+
+**Done when:** a 1,000-row file imports atomically, bad rows show reasons, and a frozen roll rejects edits.
+
+## M3 Setup
+
+- [ ] M3.1 Operator sign-in (`operator` table): password and TOTP; fresh TOTP, typed reason and audit entry for sensitive actions (P2, S6)
+- [ ] M3.2 Web base: templates, `htmx`, CSRF protection, strict CSP, cookie settings (S16)
+- [ ] M3.3 Election setup, scope and status transitions
+- [ ] M3.3a Offline key command: generate election and signing keys, write private keys encrypted to USB; server imports public keys only (P9.1)
+- [ ] M3.3b Admin settings page: default stage durations (initially 60 s) and "approve enrollments"
+- [ ] M3.4 Departments and positions with scope, rules, durations and order
+- [ ] M3.5 Nominees, including outside people and exceptions with reasons
+- [ ] M3.6 Corrections queue with high-risk marking and post-opening warning (P4.4)
+- [ ] M3.7 Compute and store `R` at opening
+
+**Done when:** national, district and section events, and a section position inside a national event, compute the right `R` and nominee list.
+
+## M4 Enrollment
+
+- [ ] M4.1 Match on license number and birthdate with one generic failure message
+- [ ] M4.2 Rate limits per IP, license number and globally; cool-off
+- [ ] M4.3 Confirm record; edits become pending corrections
+- [ ] M4.4 4 digit PIN, obvious PINs rejected, Argon2id hashing
+- [ ] M4.5 `CredentialStore` trait and cookie implementation; hash only; bound to election; 14-day cap (P5.3, S6)
+- [ ] M4.6 One active device; lockout after five wrong PINs; per-device, IP, voter and global limits
+- [ ] M4.7 Enrollment list: revoke, approve (optional setting), clear lockout
+- [ ] M4.8 PIN unlock and voting session with 15-minute idle expiry
+
+**Done when:** a voter with a stale record enrolls, the correction waits for approval, and another election's credential is refused.
+
+## M5 Sessions
+
+- [ ] M5.1 Operator console: positions, active session, turnout count, recent audit events
+- [ ] M5.2 Start, close, extend, void, with monotonic deadline and 10-second commit grace (S15); duration pre-filled from position or admin default (60 s)
+- [ ] M5.3 SSE push with jittered polling fallback; 0 to 20 s ballot delay
+- [ ] M5.4 Suspend on restart; resume or void
+- [ ] M5.5 Start-up checks: database integrity, audit chain, clock confirmation, backup media (S9, S10); clock must not be earlier than the last audit time
+- [ ] M5.6 Venue display page announcing the position and who may vote
+
+**Done when:** two positions cannot be open at once, a session closes itself at zero, and a killed server resumes cleanly.
+
+## M6 Voting
+
+- [ ] M6.1 Write the spool, commit and replay protocol into P9.2 and pass a secrecy review; blocks M6.4 to M6.6
+- [ ] M6.2 Vendored sealing library; fixed-size padded payload; interop test with `crypto_box`
+- [ ] M6.3 Ballot page: choose or abstain, review, submit
+- [ ] M6.4 Eligibility check, spool with fsync, participation and signed receipt stamp, group commit
+- [ ] M6.5 Idempotent submit; "already voted"; 503 with Retry-After
+- [ ] M6.6 Batch writer: shuffled, at 20 or more and at close; WAL checkpoint
+- [ ] M6.7 Receipt as text and QR; auto-lock
+- [ ] M6.8 Secrecy and fault tests: files, WALs, spool, logs; kill mid-submit; full disk
+
+**Done when:** out-of-scope voters are refused, repeated submits yield one ballot, and no voter-to-ballot link is found.
+
+## M7 Results
+
+- [ ] M7.1 Tally with the key loaded from USB into memory only; invalid ballots counted
+- [ ] M7.2 Reconciliation R1 to R4, blocking publication (S10); R5 recorded on the printed report
+- [ ] M7.3 `evidence-format`: package, Merkle root, audit slice, signature
+- [ ] M7.4 Top-3 review, stage 2, tie decisions, vacancy flow
+- [ ] M7.5 Publish, results pages, receipt inclusion check, printed results with binary hash and key fingerprint
+- [ ] M7.6 Audit log viewer and evidence export
+- [ ] M7.7 Encrypted backup at every session close, and restore (S10)
+
+**Done when:** a full mock election with a vacancy and a section position produces a printable result and passes reconciliation.
+
+## M8 Hardening
+
+- [ ] M8.1 Load test with 50 and 1,000 simulated voters; submit p95 under 1 s; under 50 KB per voter per session
+- [ ] M8.2 Fault tests: kill writer, clock jump, power cut; tampering must fail R3
+- [ ] M8.3 Secrecy review and written threat model (S16)
+- [ ] M8.4 Dashboard: load figures and backup status; network figures where hardware reports them
+- [ ] M8.5 Connectivity probe responses; mixed-device tests
+- [ ] M8.6 HTTPS switch: Caddy, Secure cookie, service worker (S13)
+- [ ] M8.7 Protected release build, cold-spare restore, rehearsal on real phones, pre-event checklist (S21)
+
+**Done when:** the spec's test plan (S19) passes on real phones.
+
+## Later (optional)
+
+- [ ] Independent `verifier` (depends only on `evidence-format`)
+- Other deferred items: S21
