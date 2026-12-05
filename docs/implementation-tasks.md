@@ -49,6 +49,9 @@ These screens need basic operator access control. Until M3.1, bind them to local
 ## M3 Setup
 
 - [ ] M3.1 Operator sign-in (`operator` table): password and TOTP; fresh TOTP, typed reason and audit entry for sensitive actions (P2, S6)
+  - [ ] `server operator-init` offline command: one-time first account, refuses if an operator exists (P2.1)
+  - [ ] Sign-in with password and TOTP; session 15 min idle, 4 h cap, ID rotated at sign-in and step-up, sessions cleared on restart (P2.1)
+  - [ ] Fresh TOTP step-up: 60 s window, one action, used time step rejected (P2.1)
 - [ ] M3.2 Web base (S16)
   - [x] Strict same-origin CSP and security response headers, with coverage on responses
   - [ ] Templates, `htmx`, CSRF protection and HttpOnly/SameSite cookie settings
@@ -57,6 +60,8 @@ These screens need basic operator access control. Until M3.1, bind them to local
   - [x] Draft to registration transition; registration remains editable for roll entry
   - [ ] Complete event status flow through close; open must freeze the roll and record `R` for every position
 - [ ] M3.3a Offline key command: generate election and signing keys, write private keys encrypted to USB; server imports public keys only (P9.1)
+  - [ ] `age` passphrase (scrypt) key files, one documented work-factor constant, fixture decrypt test (P9.1)
+  - [ ] Plain public key and fingerprint files; server imports public keys only
 - [ ] M3.3b Admin settings page: default stage durations (initially 60 s) and "approve enrollments"
 - [ ] M3.4 Departments and positions with scope, rules, durations and order
 - [ ] M3.5 Nominees, including outside people and exceptions with reasons

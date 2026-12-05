@@ -31,6 +31,12 @@ One signed-in person holds all duties. The app compensates for the missing separ
 - **Keys stay off the server.** The tally private key and signing key live on the operator's USB stick and are loaded into memory only to sign or tally.
 - **No voter self-service.** Voters cannot revoke or re-enroll a phone. Only the operator can.
 
+### 2.1 Operator account and session
+
+- **First account.** A one-time offline command, `server operator-init`, creates the only operator before the first start. It prompts for a username and password (stored as an Argon2id hash), generates the TOTP secret, shows it once as text and QR code, and writes an audit entry. It refuses to run if an `operator` row exists. There is no web route for creating or resetting the operator; a reset is a deliberate offline command run on the host.
+- **Session.** A random 256-bit session ID in an HttpOnly, SameSite=Strict cookie; only its hash is stored. Idle timeout 15 minutes, absolute cap 4 hours. The ID is replaced at sign-in and after every step-up. All operator sessions end when the server restarts.
+- **Fresh TOTP.** A code verified within the last 60 seconds, valid for one sensitive action only. A time step that was already used is rejected.
+
 ## 3. Domain model
 
 ### 3.1 Reference data
@@ -246,6 +252,10 @@ SQLite, in `main.db` unless noted.
 ### 9.1 Keys
 
 An offline operator command generates the election key pair and the signing key, writes the private keys encrypted to the operator's USB stick, and the server imports only the public keys.
+
+- **Encryption format.** Private keys are written as `age` files encrypted with a passphrase (scrypt), using an established crate. No format or key derivation is hand-rolled. The scrypt work factor is one documented constant, and a test decrypts a committed fixture made from invented keys.
+- **Files.** `election.key.age` and `signing.key.age` on the USB stick; public keys and their fingerprints as plain files that the server imports.
+- **Passphrase entry.** A terminal prompt in the offline command only, never an argument or environment variable.
 
 ### 9.2 Spool recovery
 
