@@ -14,11 +14,14 @@ use roll::{ExistingRoll, RowStatus, Voter, preview_import};
 use serde::Deserialize;
 use store::{ElectionScope, Store};
 
+mod web;
+
 /// Builds the application router.
 pub fn app() -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/assets/{*path}", get(asset))
+        .layer(middleware::from_fn(web::csrf))
         .layer(middleware::from_fn(security_headers))
 }
 
@@ -63,6 +66,7 @@ pub fn app_with_store(store: Store) -> Router {
             "/operator/elections/{id}/roll/import-xlsx/commit",
             post(import_excel_commit),
         )
+        .layer(middleware::from_fn(web::csrf))
         .layer(middleware::from_fn(security_headers))
         .with_state(store)
 }
@@ -145,10 +149,10 @@ async fn election_page(State(store): State<Store>) -> Response {
         "<li>{} — {} — {} — {} {}</li>", escape_html(&e.name), escape_html(&e.date), escape_html(&e.scope), escape_html(&e.status),
         if e.status == "draft" { format!("<form method=post action=\"/operator/elections/{}/registration\"><button>Start registration</button></form>", e.id) } else { String::new() }
     )).collect::<String>();
-    Html(format!("<!doctype html><html><meta charset=utf-8><title>Election setup</title><h1>Election setup</h1><ul>{rows}</ul><h2>Create event</h2><form method=post>
+    web::page("Election setup", &format!("<h1>Election setup</h1><ul>{rows}</ul><h2>Create event</h2><form method=post>
         <label>Name <input name=name required></label><label>Date <input name=date type=date required></label>
         <label>Scope <select name=scope><option value=national>National</option><option value=district>District</option><option value=section>Section</option></select></label>
-        <label>District <input name=district></label><label>Section <input name=section></label><button>Create draft event</button></form></html>")).into_response()
+        <label>District <input name=district></label><label>Section <input name=section></label><button>Create draft event</button></form>")).into_response()
 }
 
 async fn create_election(State(store): State<Store>, Form(input): Form<ElectionInput>) -> Response {
@@ -697,7 +701,7 @@ fn add_confirmed_references(
     }
 }
 
-fn escape_html(value: &str) -> String {
+pub(crate) fn escape_html(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")

@@ -54,7 +54,9 @@ These screens need basic operator access control. Until M3.1, bind them to local
   - [ ] Fresh TOTP step-up: 60 s window, one action, used time step rejected (P2.1)
 - [ ] M3.2 Web base (S16)
   - [x] Strict same-origin CSP and security response headers, with coverage on responses
-  - [ ] Templates, `htmx`, CSRF protection and HttpOnly/SameSite cookie settings
+  - [ ] Embedded `base.html` rendered by `web::page`; `htmx` 2.0.4 vendored in `web-assets` (no eval, no inline styles)
+  - [ ] CSRF protection: double-submit token, same-origin check, hidden field in post forms and `X-CSRF-Token` for `htmx`
+  - [ ] HttpOnly, SameSite=Strict cookie settings (`Secure` switched on with HTTPS in M8.6)
 - [ ] M3.3 Election setup, scope and status transitions
   - [x] Create national, district and section draft events with managed-scope validation
   - [x] Draft to registration transition; registration remains editable for roll entry

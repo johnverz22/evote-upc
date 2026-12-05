@@ -18,6 +18,10 @@ pub fn asset(path: &str) -> Option<Asset> {
             content_type: "text/css; charset=utf-8",
             body: include_bytes!("../assets/app.css"),
         }),
+        "htmx.min.js" => Some(Asset {
+            content_type: "text/javascript; charset=utf-8",
+            body: include_bytes!("../assets/htmx.min.js"),
+        }),
         _ => None,
     }
 }
@@ -46,6 +50,13 @@ mod tests {
     }
 
     #[test]
+    fn htmx_is_vendored_and_embedded() {
+        let js = asset("htmx.min.js").unwrap();
+        assert!(js.content_type.starts_with("text/javascript"));
+        assert!(!js.body.is_empty());
+    }
+
+    #[test]
     fn unknown_and_traversal_paths_are_absent() {
         assert!(asset("missing.js").is_none());
         assert!(asset("../Cargo.toml").is_none());
@@ -55,6 +66,10 @@ mod tests {
     fn base_template_is_embedded_and_loads_only_local_files() {
         let base = template("base.html").unwrap();
         assert!(base.contains("/assets/app.css"));
+        assert!(base.contains("/assets/htmx.min.js"));
+        for placeholder in ["{{title}}", "{{csrf}}", "{{content}}"] {
+            assert!(base.contains(placeholder));
+        }
         assert!(!base.contains("http://") && !base.contains("https://"));
         assert!(template("../Cargo.toml").is_none());
     }

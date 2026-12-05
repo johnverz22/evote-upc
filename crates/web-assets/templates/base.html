@@ -3,10 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>eVote UPC</title>
+<meta name="htmx-config" content='{"allowEval":false,"includeIndicatorStyles":false,"selfRequestsOnly":true}'>
+<title>{{title}}</title>
 <link rel="stylesheet" href="/assets/app.css">
+<script src="/assets/htmx.min.js" defer></script>
 </head>
-<body>
-<main></main>
+<body hx-headers='{"X-CSRF-Token":"{{csrf}}"}'>
+<main>{{content}}</main>
 </body>
 </html>

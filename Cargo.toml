@@ -17,6 +17,7 @@ web-assets = { path = "crates/web-assets" }
 
 anyhow = "1"
 axum = { version = "0.8", features = ["multipart"] }
+getrandom = "0.4"
 proptest = "1"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
