@@ -48,10 +48,13 @@ These screens need basic operator access control. Until M3.1, bind them to local
 
 ## M3 Setup
 
+Order of work: M3.1 (sign-in, then step-up), M3.4, M3.5, M3.3 with M3.7 together, M3.3b, M3.6, M3.3a. Decisions: no sign-in failure delay; last accepted TOTP step kept in `settings`; high-risk corrections are license number and birthdate (P4.4); keys are X25519 (election) and Ed25519 (signing); the `archived` status stays unreachable.
+
 - [ ] M3.1 Operator sign-in (`operator` table): password and TOTP; fresh TOTP, typed reason and audit entry for sensitive actions (P2, S6)
   - [ ] `server operator-init` offline command: one-time first account, refuses if an operator exists (P2.1)
-  - [ ] Sign-in with password and TOTP; session 15 min idle, 4 h cap, ID rotated at sign-in and step-up, sessions cleared on restart (P2.1)
-  - [ ] Fresh TOTP step-up: 60 s window, one action, used time step rejected (P2.1)
+  - [ ] Sign-in: in-memory session store keyed by hashed 256-bit ID; `/operator/login` and logout; one generic failure message; 15 min idle, 4 h cap, ID rotated at sign-in, sessions cleared on restart; guard middleware on every `/operator/*` route except login; no failure delay (P2.1)
+  - [ ] Fresh TOTP step-up: 60 s window, one action, used time step rejected via `last_totp_step` in `settings`; typed reason required and audit entry in the same transaction as the change; session ID rotated after each step-up (P2.1)
+  - [ ] Remove the loopback-only bind in `main.rs` once the guard is in place and a real run has been checked by hand
 - [ ] M3.2 Web base (S16)
   - [x] Strict same-origin CSP and security response headers, with coverage on responses
   - [ ] Embedded `base.html` rendered by `web::page`; `htmx` 2.0.4 vendored in `web-assets` (no eval, no inline styles)
@@ -60,15 +63,35 @@ These screens need basic operator access control. Until M3.1, bind them to local
 - [ ] M3.3 Election setup, scope and status transitions
   - [x] Create national, district and section draft events with managed-scope validation
   - [x] Draft to registration transition; registration remains editable for roll entry
-  - [ ] Complete event status flow through close; open must freeze the roll and record `R` for every position
+  - [ ] Event status as an `election-core` enum so illegal transitions do not compile; `archived` stays unreachable
+  - [ ] Open (registration to open): needs a non-empty roll, at least one position and, once M3.3a exists, an imported election public key; one writer transaction freezes the roll, stores `roll_hash`, runs M3.7 and writes one audit entry; step-up and typed reason
+  - [ ] Close (open to closed): refused while a position session is open; step-up, typed reason and audit entry
+  - [ ] Tests: roll edits refused after open, open refused without positions, close refused with a session open, illegal transitions rejected
 - [ ] M3.3a Offline key command: generate election and signing keys, write private keys encrypted to USB; server imports public keys only (P9.1)
-  - [ ] `age` passphrase (scrypt) key files, one documented work-factor constant, fixture decrypt test (P9.1)
-  - [ ] Plain public key and fingerprint files; server imports public keys only
+  - [ ] `server keygen`: X25519 election key pair and Ed25519 signing key pair; private keys written as passphrase (scrypt) `age` files, one documented work-factor constant
+  - [ ] Plain public key and fingerprint files; server imports public keys only into `elections.public_key`
+  - [ ] Tests: fixture round trip with invented keys, wrong passphrase refused, no private key written under the data directory
 - [ ] M3.3b Admin settings page: default stage durations (initially 60 s) and "approve enrollments"
+  - [ ] Page reading and writing the `settings` rows; durations are whole seconds between 10 and 3600; each change audited; no step-up needed
 - [ ] M3.4 Departments and positions with scope, rules, durations and order
+  - [ ] Departments page: create, rename, reorder; a department with positions cannot be removed
+  - [ ] Positions page: title, department, scope, nominee rules (minimum license level, age range, sex rule), stage durations pre-filled from the admin defaults, order
+  - [ ] Scope validated inside the event scope with `position_is_in_event_scope`; minimum age above maximum refused
+  - [ ] Positions start `draft` and become `ready` when nominees are final; while open, positions can be added and reordered but not edited once a session has started
+  - [ ] Tests: scope validation, bad rules, reordering, a section position inside a national event
 - [ ] M3.5 Nominees, including outside people and exceptions with reasons
+  - [ ] Roll voter or outside person (name, optional note); qualification computed with the M1.4 rules on the election date and stored with its reason
+  - [ ] Nominating someone who does not qualify, or an outside person, needs a typed reason stored on the nominee and in the audit log
+  - [ ] A position becomes `ready` only with nominees; a single nominee is flagged unopposed
+  - [ ] Tests: each failed rule shows its reason, outside-person constraint, duplicate nominee refused, correct nominee list for the section-inside-national case
 - [ ] M3.6 Corrections queue with high-risk marking and post-opening warning (P4.4)
+  - [ ] Queue page with old value, new value and voter; license number and birthdate marked high risk (P4.4)
+  - [ ] Approve or reject each with step-up and a reason; a decision adds an append-only row
+  - [ ] After opening, an approved district or section correction changes the record but not `R`, and the queue shows the warning
+  - [ ] Tests seed pending rows directly, since voters create them in M4.3
 - [ ] M3.7 Compute and store `R` at opening
+  - [ ] Count with `registered_voter_count` once per position inside the opening transaction; `registered_count` is never recomputed
+  - [ ] Property test against a brute-force count for national, district and section positions; a later approved correction does not change `R`
 
 **Done when:** national, district and section events, and a section position inside a national event, compute the right `R` and nominee list.
 

@@ -35,7 +35,7 @@ One signed-in person holds all duties. The app compensates for the missing separ
 
 - **First account.** A one-time offline command, `server operator-init`, creates the only operator before the first start. It prompts for a username and password (stored as an Argon2id hash), generates the TOTP secret, shows it once as base32 text and an `otpauth://` URI (a terminal QR code can be added later), and writes an audit entry. It refuses to run if an `operator` row exists. There is no web route for creating or resetting the operator; a reset is a deliberate offline command run on the host.
 - **Session.** A random 256-bit session ID in an HttpOnly, SameSite=Strict cookie; only its hash is stored. Idle timeout 15 minutes, absolute cap 4 hours. The ID is replaced at sign-in and after every step-up. All operator sessions end when the server restarts.
-- **Fresh TOTP.** A code verified within the last 60 seconds, valid for one sensitive action only. A time step that was already used is rejected.
+- **Fresh TOTP.** A code verified within the last 60 seconds, valid for one sensitive action only. A time step that was already used is rejected; the last accepted step is kept in `settings` as `last_totp_step`, so the rule also holds across a restart. There is no lockout or delay after failed sign-ins.
 
 ## 3. Domain model
 
@@ -255,6 +255,7 @@ An offline operator command generates the election key pair and the signing key,
 
 - **Encryption format.** Private keys are written as `age` files encrypted with a passphrase (scrypt), using an established crate. No format or key derivation is hand-rolled. The scrypt work factor is one documented constant, and a test decrypts a committed fixture made from invented keys.
 - **Files.** `election.key.age` and `signing.key.age` on the USB stick; public keys and their fingerprints as plain files that the server imports.
+- **Key types.** X25519 for the election key pair and Ed25519 for the signing key.
 - **Passphrase entry.** A terminal prompt in the offline command only, never an argument or environment variable.
 
 ### 9.2 Spool recovery
