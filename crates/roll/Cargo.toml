@@ -7,6 +7,9 @@ publish.workspace = true
 
 [dependencies]
 election-core.workspace = true
+sha2.workspace = true
+calamine.workspace = true
+rust_xlsxwriter.workspace = true
 
 [lints]
 workspace = true

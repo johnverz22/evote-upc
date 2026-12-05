@@ -11,6 +11,7 @@ axum.workspace = true
 election-core.workspace = true
 evidence-format.workspace = true
 roll.workspace = true
+serde.workspace = true
 store.workspace = true
 tokio.workspace = true
 tracing.workspace = true

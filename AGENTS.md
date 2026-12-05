@@ -15,9 +15,10 @@ Read the relevant sections before changing behavior. If the documents are unclea
 
 ## Commands
 
-- `./scripts/check.sh`: format check, clippy with warnings denied, tests. Run before saying work is done.
+- Run Rust checks and release builds inside the pinned Rust 1.97.0 Docker toolchain; do not invoke these scripts directly on the host.
+- `./scripts/in-rust-container.sh ./scripts/check.sh`: format check, clippy with warnings denied, tests, cargo-deny and cargo-audit. Run before saying work is done.
+- `./scripts/in-rust-container.sh ./scripts/build-release.sh`: protected release build.
 - `cargo run -p server`: serves on `127.0.0.1:8080` (override with `EVOTE_ADDR`).
-- `./scripts/build-release.sh`: protected release build.
 
 ## Architecture boundaries
 

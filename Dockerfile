@@ -1,6 +1,32 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1.97-slim AS builder
+FROM rust:1.97.0-slim AS rust-tools
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
+# Keep the repository check tools available in a cached, reproducible container.
+RUN cargo install --locked --version 0.22.3 cargo-deny \
+    && cargo install --locked --version 0.23.0 cargo-audit
+
+# cargo-fuzz requires nightly, so keep fuzzing separate from the pinned
+# Rust 1.97.0 check and release toolchain.
+FROM rust:1.97.0-slim AS rust-fuzz-tools
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential git \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN rustup toolchain install nightly-2026-12-05 --profile minimal \
+    && rustup component add llvm-tools-preview --toolchain nightly-2026-12-05 \
+    && cargo install --locked --version 0.13.2 cargo-fuzz
+
+FROM rust:1.97.0-slim AS builder
 
 WORKDIR /app
 
@@ -26,7 +52,7 @@ COPY --from=builder /app/target/release/server /usr/local/bin/server
 USER evote
 WORKDIR /data
 
-ENV EVOTE_ADDR=0.0.0.0:8080 \
+ENV EVOTE_ADDR=127.0.0.1:8080 \
     EVOTE_DATA_DIR=/data \
     RUST_LOG=info
 

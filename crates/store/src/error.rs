@@ -16,4 +16,18 @@ pub enum StoreError {
     WriterStopped,
     #[error("{0}")]
     AuditChain(#[from] ChainError),
+    #[error("the election roll is frozen")]
+    FrozenRoll,
+    #[error("roll row {row}: {reason}")]
+    InvalidRollRow { row: usize, reason: String },
+    #[error("duplicate license number in import: {0}")]
+    DuplicateImportLicense(String),
+    #[error("license number already exists; enable update matches to replace it")]
+    MatchExists,
+    #[error("new district or section names require operator confirmation")]
+    ReferencesUnconfirmed,
+    #[error("invalid managed reference: {0}")]
+    InvalidReference(String),
+    #[error("license level is in use")]
+    LicenseLevelInUse,
 }

@@ -15,9 +15,12 @@ Requires [rustup](https://rustup.rs); the toolchain version is pinned in `rust-t
 
 ```sh
 cargo run -p server          # http://127.0.0.1:8080/health (data in ./data, override with EVOTE_DATA_DIR)
-./scripts/check.sh           # format, lint, test
-./scripts/build-release.sh   # stripped release binary
+./scripts/in-rust-container.sh ./scripts/check.sh         # format, lint, test, audit
+./scripts/in-rust-container.sh ./scripts/build-release.sh # stripped release binary
+./scripts/fuzz-roll.sh                                    # fuzz CSV and Excel import parsers
 ```
+
+Excel files use `calamine` for reading and `rust_xlsxwriter` for templates and export; the Axum reception forms use `serde` form decoding. Versions are shared through `[workspace.dependencies]`.
 
 ## Layout
 

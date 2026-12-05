@@ -1,4 +1,5 @@
 use election_core::audit::{ChainError, GENESIS_HASH};
+use roll::Voter;
 use sqlx::{Connection, Executor, SqliteConnection};
 
 use super::*;
@@ -21,6 +22,122 @@ async fn raw(dir: &Path, file: &str) -> SqliteConnection {
 async fn fresh_store_has_a_valid_empty_chain() {
     let (_dir, store) = open_temp().await;
     assert_eq!(store.verify_audit_chain().await.unwrap(), 0);
+}
+
+fn test_voter(number: usize) -> Voter {
+    Voter {
+        first_name: format!("Voter{number}"),
+        middle_name: None,
+        last_name: "Example".into(),
+        license_number: format!("L-{number:04}"),
+        birth_date: "1980-01-01".into(),
+        sex: "F".into(),
+        district: "North".into(),
+        section: "One".into(),
+        license_level: None,
+    }
+}
+
+async fn draft_election(dir: &Path) -> i64 {
+    let mut conn = raw(dir, MAIN_DB).await;
+    conn.execute("INSERT INTO districts (name) VALUES ('North')")
+        .await
+        .unwrap();
+    conn.execute("INSERT INTO sections (district_id, name) VALUES (1, 'One')")
+        .await
+        .unwrap();
+    conn.execute(
+        "INSERT INTO elections (name, date, scope_kind) VALUES ('Test', '2026-01-01', 'national')",
+    )
+    .await
+    .unwrap();
+    1
+}
+
+#[tokio::test]
+async fn thousand_row_import_is_atomic_and_frozen_after_opening() {
+    let (dir, store) = open_temp().await;
+    let election_id = draft_election(dir.path()).await;
+    let rows: Vec<_> = (0..1000).map(test_voter).collect();
+    assert_eq!(
+        store
+            .commit_roll(election_id, rows.clone(), false, false)
+            .await
+            .unwrap(),
+        (1000, 0)
+    );
+    assert_eq!(store.roll_voters(election_id).await.unwrap().len(), 1000);
+
+    let mut invalid = test_voter(1001);
+    invalid.birth_date = "not-a-date".into();
+    assert!(matches!(
+        store
+            .commit_roll(election_id, vec![test_voter(1000), invalid], false, false)
+            .await,
+        Err(StoreError::InvalidRollRow { row: 3, .. })
+    ));
+    assert_eq!(store.roll_voters(election_id).await.unwrap().len(), 1000);
+
+    let expected = roll::roll_hash(&store.roll_voters(election_id).await.unwrap());
+    assert_eq!(store.freeze_roll(election_id).await.unwrap(), expected);
+    assert!(matches!(
+        store.add_roll_voter(election_id, test_voter(1001)).await,
+        Err(StoreError::FrozenRoll)
+    ));
+}
+
+#[tokio::test]
+async fn managed_license_level_cannot_be_removed_while_used() {
+    let (dir, store) = open_temp().await;
+    let election_id = draft_election(dir.path()).await;
+    store.create_license_level("Local").await.unwrap();
+    let mut voter = test_voter(5);
+    voter.license_level = Some("Local".into());
+    store.add_roll_voter(election_id, voter).await.unwrap();
+    assert!(matches!(
+        store.remove_license_level("Local").await,
+        Err(StoreError::LicenseLevelInUse)
+    ));
+}
+
+#[tokio::test]
+async fn managed_license_levels_can_be_renamed_and_reordered() {
+    let (_dir, store) = open_temp().await;
+    store.create_license_level("Local").await.unwrap();
+    store.create_license_level("Senior").await.unwrap();
+    store.rename_license_level("Local", "Basic").await.unwrap();
+    store
+        .reorder_license_levels(vec!["Senior".into(), "Basic".into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        store.roll_reference_data().await.unwrap().license_levels,
+        ["Senior", "Basic"]
+    );
+    assert!(matches!(
+        store.reorder_license_levels(vec!["Senior".into()]).await,
+        Err(StoreError::InvalidReference(_))
+    ));
+}
+
+#[tokio::test]
+async fn managed_reference_names_are_unique_without_case_sensitivity() {
+    let (_dir, store) = open_temp().await;
+    store.create_district("North").await.unwrap();
+    assert!(matches!(
+        store.create_district("north").await,
+        Err(StoreError::InvalidReference(_))
+    ));
+    store.create_section("North", "One").await.unwrap();
+    assert!(matches!(
+        store.create_section("North", "one").await,
+        Err(StoreError::InvalidReference(_))
+    ));
+    store.create_license_level("Local").await.unwrap();
+    assert!(matches!(
+        store.create_license_level("local").await,
+        Err(StoreError::InvalidReference(_))
+    ));
 }
 
 #[tokio::test]

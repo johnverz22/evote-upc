@@ -1,0 +1,26 @@
+[package]
+name = "roll-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+roll = { path = "../crates/roll" }
+
+[[bin]]
+name = "read_csv"
+path = "fuzz_targets/read_csv.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "read_excel"
+path = "fuzz_targets/read_excel.rs"
+test = false
+doc = false
+
+[workspace]

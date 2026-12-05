@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::Context;
@@ -36,12 +37,19 @@ async fn main() -> anyhow::Result<()> {
 
     // The venue serves on port 80; development defaults to an unprivileged local port.
     let addr = std::env::var("EVOTE_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
+    let socket_addr: SocketAddr = addr
+        .parse()
+        .context("EVOTE_ADDR must be a socket address")?;
+    anyhow::ensure!(
+        socket_addr.ip().is_loopback(),
+        "M2 operator routes are localhost-only; set EVOTE_ADDR to a loopback address"
+    );
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .with_context(|| format!("cannot listen on {addr}"))?;
     tracing::info!(%addr, "listening");
 
-    axum::serve(listener, server::app())
+    axum::serve(listener, server::app_with_store(store))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

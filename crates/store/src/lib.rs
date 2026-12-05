@@ -18,6 +18,7 @@ use sqlx::{
 };
 
 pub use error::StoreError;
+use roll::{ReferenceData, Voter};
 use writer::WriterHandle;
 
 /// File name of the main database inside the data directory.
@@ -26,6 +27,17 @@ pub const MAIN_DB: &str = "main.db";
 pub const BALLOTS_DB: &str = "ballots.db";
 
 const READ_POOL_SIZE: u32 = 4;
+pub(crate) type StoredVoter = (
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+);
 
 /// Handle to the databases. Cheap to clone.
 #[derive(Clone)]
@@ -118,6 +130,113 @@ impl Store {
         let entries = self.audit_entries().await?;
         audit::verify_chain(&entries)?;
         Ok(entries.len())
+    }
+
+    /// Atomically inserts or updates a batch of roll rows for a draft election.
+    /// New district and section names are created only after explicit confirmation.
+    pub async fn commit_roll(
+        &self,
+        election_id: i64,
+        rows: Vec<Voter>,
+        update_matches: bool,
+        confirm_new_references: bool,
+    ) -> Result<(usize, usize), StoreError> {
+        self.writer
+            .commit_roll(election_id, rows, update_matches, confirm_new_references)
+            .await
+    }
+
+    /// Add one voter through the same atomic path used by import. Existing
+    /// license numbers are rejected so the reception form cannot overwrite by accident.
+    pub async fn add_roll_voter(&self, election_id: i64, voter: Voter) -> Result<(), StoreError> {
+        self.writer
+            .commit_roll(election_id, vec![voter], false, false)
+            .await?;
+        Ok(())
+    }
+
+    /// Read the current roll as human-readable records for preview and export.
+    pub async fn roll_voters(&self, election_id: i64) -> Result<Vec<Voter>, StoreError> {
+        let rows: Vec<StoredVoter> =
+            sqlx::query_as("SELECT v.first_name, v.middle_name, v.last_name, v.license_number, v.birth_date, v.sex, d.name, s.name, l.name FROM voters v JOIN districts d ON d.id=v.district_id JOIN sections s ON s.id=v.section_id LEFT JOIN license_levels l ON l.id=v.license_level_id WHERE v.election_id=? ORDER BY lower(v.last_name), lower(v.first_name), v.license_number")
+                .bind(election_id).fetch_all(&self.main_read).await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| Voter {
+                first_name: row.0,
+                middle_name: row.1,
+                last_name: row.2,
+                license_number: row.3,
+                birth_date: row.4,
+                sex: row.5,
+                district: row.6,
+                section: row.7,
+                license_level: row.8,
+            })
+            .collect())
+    }
+
+    /// Read the reference names used by shared import and reception validation.
+    pub async fn roll_reference_data(&self) -> Result<ReferenceData, StoreError> {
+        let districts: Vec<(String,)> = sqlx::query_as("SELECT name FROM districts ORDER BY name")
+            .fetch_all(&self.main_read)
+            .await?;
+        let sections: Vec<(String, String)> = sqlx::query_as(
+            "SELECT d.name, s.name FROM sections s JOIN districts d ON d.id=s.district_id ORDER BY d.name, s.name")
+            .fetch_all(&self.main_read).await?;
+        let levels: Vec<(String,)> =
+            sqlx::query_as("SELECT name FROM license_levels ORDER BY rank")
+                .fetch_all(&self.main_read)
+                .await?;
+        Ok(ReferenceData {
+            districts: districts.into_iter().map(|r| r.0).collect(),
+            sections,
+            license_levels: levels.into_iter().map(|r| r.0).collect(),
+        })
+    }
+
+    /// Freeze a draft election's roll and atomically store its canonical hash.
+    pub async fn freeze_roll(&self, election_id: i64) -> Result<String, StoreError> {
+        self.writer.freeze_roll(election_id).await
+    }
+
+    /// Remove a license level only when no voter or position refers to its rank.
+    pub async fn remove_license_level(&self, name: &str) -> Result<(), StoreError> {
+        self.writer.remove_license_level(name).await
+    }
+
+    /// Create managed district, section and license-level entries.
+    pub async fn create_district(&self, name: &str) -> Result<(), StoreError> {
+        self.writer.create_district(name).await
+    }
+    pub async fn create_section(&self, district: &str, name: &str) -> Result<(), StoreError> {
+        self.writer.create_section(district, name).await
+    }
+    pub async fn create_license_level(&self, name: &str) -> Result<(), StoreError> {
+        self.writer.create_license_level(name).await
+    }
+    pub async fn rename_district(&self, old_name: &str, new_name: &str) -> Result<(), StoreError> {
+        self.writer.rename_district(old_name, new_name).await
+    }
+    pub async fn rename_section(
+        &self,
+        district: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(), StoreError> {
+        self.writer
+            .rename_section(district, old_name, new_name)
+            .await
+    }
+    pub async fn rename_license_level(
+        &self,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(), StoreError> {
+        self.writer.rename_license_level(old_name, new_name).await
+    }
+    pub async fn reorder_license_levels(&self, names: Vec<String>) -> Result<(), StoreError> {
+        self.writer.reorder_license_levels(names).await
     }
 }
 

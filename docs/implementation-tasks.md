@@ -14,33 +14,33 @@ Already in place from the scaffold: Cargo workspace, crate skeletons, CI, releas
 - [x] M0.4 Single writer task over a bounded channel
 - [x] M0.5 `election-core`: hash chain; `store`: audit append and verify; entries carry a hashed time; no per-voter voting events
 - [x] M0.6 Embed assets, templates and migrations in the binary; record the binary hash in the audit log at start (P8, P11)
-- [ ] M0.7 CI: add `cargo-deny` and `cargo-audit` (S12)
+- [x] M0.7 CI: add `cargo-deny` and `cargo-audit` (S12)
 
 **Done when:** a release build is stripped with embedded assets, and the audit chain verifies.
 
 ## M1 Rules (`election-core`, no I/O)
 
-- [ ] M1.1 Domain types: scope, position, nominee, voter attributes
-- [ ] M1.2 Position state machine; illegal transitions unrepresentable (P7.4)
-- [ ] M1.3 Scope containment and voter eligibility; registered count `R` (P3.3)
-- [ ] M1.4 Nominee qualification: license rank, age on election date, sex, with reasons
-- [ ] M1.5 Stage 1 tally and the `3N >= 2R` rule; unopposed and empty positions (P6.1, P6.4)
-- [ ] M1.6 Top-3 ranking, third-place ties, disqualify and replace, no-vote case (P6.2)
-- [ ] M1.7 Stage 2 winner, first-place tie, all-abstain case (P6.3)
-- [ ] M1.8 Vacancy chains and exclusion of the previous holder (P3.5)
-- [ ] M1.9 Sequential-session rule (P7.3)
+- [x] M1.1 Domain types: scope, position, nominee, voter attributes
+- [x] M1.2 Position state machine; illegal transitions unrepresentable (P7.4)
+- [x] M1.3 Scope containment and voter eligibility; registered count `R` (P3.3)
+- [x] M1.4 Nominee qualification: license rank, age on election date, sex, with reasons
+- [x] M1.5 Stage 1 tally and the `3N >= 2R` rule; unopposed and empty positions (P6.1, P6.4)
+- [x] M1.6 Top-3 ranking, third-place ties, disqualify and replace, no-vote case (P6.2)
+- [x] M1.7 Stage 2 winner, first-place tie, all-abstain case (P6.3)
+- [x] M1.8 Vacancy chains and exclusion of the previous holder (P3.5)
+- [x] M1.9 Sequential-session rule (P7.3)
 
 **Done when:** property tests pass for the 2/3 boundary with abstainers in `R`, section and district scope, ties and vacancy chains.
 
 ## M2 Roll
 
-- [ ] M2.1 Districts, sections and license-level management; a level in use cannot be removed
-- [ ] M2.2 Shared field validation for import and form
-- [ ] M2.3 Excel template, Excel and CSV reading, export (P4.1)
-- [ ] M2.4 Preview (new, changed, unchanged, rejected) and atomic commit with "update matches" (P4.2)
-- [ ] M2.5 Reception form (P4.3)
-- [ ] M2.6 Roll freeze and roll hash at opening
-- [ ] M2.7 Fuzz the import parser with `cargo-fuzz`
+- [x] M2.1 Districts, sections and license-level management; a level in use cannot be removed
+- [x] M2.2 Shared field validation for import and form
+- [x] M2.3 Excel template, Excel and CSV reading, export (P4.1)
+- [x] M2.4 Preview (new, changed, unchanged, rejected) and atomic commit with "update matches" (P4.2)
+- [x] M2.5 Reception form (P4.3)
+- [x] M2.6 Roll freeze and roll hash at opening
+- [x] M2.7 Fuzz the import parser with `cargo-fuzz`
 
 These screens need basic operator access control. Until M3.1, bind them to localhost only.
 
