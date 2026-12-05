@@ -6,11 +6,21 @@ use roll::{ReferenceData, Voter, normalize_license, validate_voter};
 use sqlx::{Connection, SqliteConnection};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{StoreError, StoredVoter};
+use crate::{ElectionScope, StoreError, StoredVoter};
 
 const QUEUE_CAPACITY: usize = 256;
 
 enum Command {
+    CreateElection {
+        name: String,
+        date: String,
+        scope: ElectionScope,
+        reply: oneshot::Sender<Result<i64, StoreError>>,
+    },
+    StartRegistration {
+        election_id: i64,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
     AppendAudit {
         actor: String,
         action: String,
@@ -98,6 +108,32 @@ impl WriterHandle {
                 mpsc::error::TrySendError::Full(_) => StoreError::Busy,
                 mpsc::error::TrySendError::Closed(_) => StoreError::WriterStopped,
             })?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
+    }
+
+    pub(crate) async fn create_election(
+        &self,
+        name: &str,
+        date: &str,
+        scope: ElectionScope,
+    ) -> Result<i64, StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::CreateElection {
+                name: name.to_owned(),
+                date: date.to_owned(),
+                scope,
+                reply,
+            })
+            .map_err(map_send_error)?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
+    }
+
+    pub(crate) async fn start_registration(&self, election_id: i64) -> Result<(), StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::StartRegistration { election_id, reply })
+            .map_err(map_send_error)?;
         response.await.map_err(|_| StoreError::WriterStopped)?
     }
 
@@ -246,6 +282,19 @@ fn map_send_error(error: mpsc::error::TrySendError<Command>) -> StoreError {
 async fn run(mut conn: SqliteConnection, mut rx: mpsc::Receiver<Command>) {
     while let Some(command) = rx.recv().await {
         match command {
+            Command::CreateElection {
+                name,
+                date,
+                scope,
+                reply,
+            } => {
+                let result = create_election(&mut conn, &name, &date, scope).await;
+                let _ = reply.send(result);
+            }
+            Command::StartRegistration { election_id, reply } => {
+                let result = start_registration(&mut conn, election_id).await;
+                let _ = reply.send(result);
+            }
             Command::AppendAudit {
                 actor,
                 action,
@@ -557,7 +606,7 @@ async fn freeze_roll(conn: &mut SqliteConnection, election_id: i64) -> Result<St
         .bind(election_id)
         .fetch_optional(&mut *tx)
         .await?;
-    if status.as_ref().map(|row| row.0.as_str()) != Some("draft") {
+    if status.as_ref().map(|row| row.0.as_str()) != Some("registration") {
         return Err(StoreError::FrozenRoll);
     }
     let rows: Vec<StoredVoter> =
@@ -579,7 +628,7 @@ async fn freeze_roll(conn: &mut SqliteConnection, election_id: i64) -> Result<St
         .collect();
     let hash = roll::roll_hash(&voters);
     let result = sqlx::query(
-        "UPDATE elections SET status='open', roll_hash=? WHERE id=? AND status='draft'",
+        "UPDATE elections SET status='open', roll_hash=? WHERE id=? AND status='registration'",
     )
     .bind(&hash)
     .bind(election_id)
@@ -589,7 +638,101 @@ async fn freeze_roll(conn: &mut SqliteConnection, election_id: i64) -> Result<St
         return Err(StoreError::FrozenRoll);
     }
     tx.commit().await?;
+    append_audit(
+        conn,
+        "operator",
+        "election_opened",
+        &format!("election_id={election_id}; roll_hash={hash}"),
+    )
+    .await?;
     Ok(hash)
+}
+
+async fn create_election(
+    conn: &mut SqliteConnection,
+    name: &str,
+    date: &str,
+    scope: ElectionScope,
+) -> Result<i64, StoreError> {
+    let name = name.trim();
+    if name.is_empty()
+        || date.len() != 10
+        || date.as_bytes().get(4) != Some(&b'-')
+        || date.as_bytes().get(7) != Some(&b'-')
+    {
+        return Err(StoreError::InvalidReference(
+            "enter an event name and a valid YYYY-MM-DD date".into(),
+        ));
+    }
+    let date_valid: (Option<String>,) = sqlx::query_as("SELECT date(?)")
+        .bind(date)
+        .fetch_one(&mut *conn)
+        .await?;
+    if date_valid.0.as_deref() != Some(date) {
+        return Err(StoreError::InvalidReference(
+            "enter a valid YYYY-MM-DD date".into(),
+        ));
+    }
+    let (kind, district_id, section_id) = match scope {
+        ElectionScope::National => ("national", None, None),
+        ElectionScope::District(district) => {
+            let id: Option<(i64,)> =
+                sqlx::query_as("SELECT id FROM districts WHERE name=? COLLATE NOCASE")
+                    .bind(district.trim())
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            (
+                "district",
+                Some(
+                    id.ok_or_else(|| {
+                        StoreError::InvalidReference("select a managed district".into())
+                    })?
+                    .0,
+                ),
+                None,
+            )
+        }
+        ElectionScope::Section { district, section } => {
+            let ids: Option<(i64, i64)> = sqlx::query_as("SELECT d.id, s.id FROM districts d JOIN sections s ON s.district_id=d.id WHERE d.name=? COLLATE NOCASE AND s.name=? COLLATE NOCASE")
+                .bind(district.trim()).bind(section.trim()).fetch_optional(&mut *conn).await?;
+            let (district_id, section_id) = ids.ok_or_else(|| {
+                StoreError::InvalidReference("select a managed section and its district".into())
+            })?;
+            ("section", Some(district_id), Some(section_id))
+        }
+    };
+    let id: (i64,) = sqlx::query_as("INSERT INTO elections (name, date, scope_kind, scope_district_id, scope_section_id) VALUES (?, ?, ?, ?, ?) RETURNING id")
+        .bind(name).bind(date).bind(kind).bind(district_id).bind(section_id).fetch_one(&mut *conn).await?;
+    append_audit(
+        conn,
+        "operator",
+        "election_created",
+        &format!("election_id={}; scope={kind}", id.0),
+    )
+    .await?;
+    Ok(id.0)
+}
+
+async fn start_registration(
+    conn: &mut SqliteConnection,
+    election_id: i64,
+) -> Result<(), StoreError> {
+    let result =
+        sqlx::query("UPDATE elections SET status='registration' WHERE id=? AND status='draft'")
+            .bind(election_id)
+            .execute(&mut *conn)
+            .await?;
+    if result.rows_affected() != 1 {
+        return Err(StoreError::ElectionState);
+    }
+    append_audit(
+        conn,
+        "operator",
+        "registration_started",
+        &format!("election_id={election_id}"),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn remove_license_level(conn: &mut SqliteConnection, name: &str) -> Result<(), StoreError> {
@@ -627,7 +770,10 @@ async fn commit_roll(
         .bind(election_id)
         .fetch_optional(&mut *tx)
         .await?;
-    if status.as_ref().map(|row| row.0.as_str()) != Some("draft") {
+    if !matches!(
+        status.as_ref().map(|row| row.0.as_str()),
+        Some("draft" | "registration")
+    ) {
         return Err(StoreError::FrozenRoll);
     }
 

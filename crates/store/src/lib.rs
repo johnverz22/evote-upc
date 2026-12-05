@@ -26,6 +26,24 @@ pub const MAIN_DB: &str = "main.db";
 /// File name of the ballots database inside the data directory.
 pub const BALLOTS_DB: &str = "ballots.db";
 
+/// Scope selected for an election event.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ElectionScope {
+    National,
+    District(String),
+    Section { district: String, section: String },
+}
+
+/// Operator-facing summary of an election event.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ElectionSummary {
+    pub id: i64,
+    pub name: String,
+    pub date: String,
+    pub scope: String,
+    pub status: String,
+}
+
 const READ_POOL_SIZE: u32 = 4;
 pub(crate) type StoredVoter = (
     String,
@@ -37,6 +55,15 @@ pub(crate) type StoredVoter = (
     String,
     String,
     Option<String>,
+);
+type StoredElection = (
+    i64,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
 );
 
 /// Handle to the databases. Cheap to clone.
@@ -92,6 +119,45 @@ impl Store {
         detail: &str,
     ) -> Result<AuditRecord, StoreError> {
         self.writer.append_audit(actor, action, detail).await
+    }
+
+    /// Create a draft event with a scope validated against managed geography.
+    pub async fn create_election(
+        &self,
+        name: &str,
+        date: &str,
+        scope: ElectionScope,
+    ) -> Result<i64, StoreError> {
+        self.writer.create_election(name, date, scope).await
+    }
+
+    /// List events in creation order for the operator setup page.
+    pub async fn elections(&self) -> Result<Vec<ElectionSummary>, StoreError> {
+        let rows: Vec<StoredElection> =
+            sqlx::query_as("SELECT e.id, e.name, e.date, e.scope_kind, d.name, s.name, e.status FROM elections e LEFT JOIN districts d ON d.id=e.scope_district_id LEFT JOIN sections s ON s.id=e.scope_section_id ORDER BY e.id")
+                .fetch_all(&self.main_read).await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, name, date, kind, district, section, status)| {
+                let scope = match (kind.as_str(), district, section) {
+                    ("district", Some(d), _) => format!("District: {d}"),
+                    ("section", Some(d), Some(s)) => format!("Section: {d} / {s}"),
+                    _ => "National".to_owned(),
+                };
+                ElectionSummary {
+                    id,
+                    name,
+                    date,
+                    scope,
+                    status,
+                }
+            })
+            .collect())
+    }
+
+    /// Move a draft event into registration. Opening remains the roll-freeze operation.
+    pub async fn start_registration(&self, election_id: i64) -> Result<(), StoreError> {
+        self.writer.start_registration(election_id).await
     }
 
     /// Reads the whole audit log in id order.

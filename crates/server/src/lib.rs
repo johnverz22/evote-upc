@@ -5,19 +5,21 @@
 use axum::{
     Form, Router,
     extract::{Multipart, Path, State},
-    http::{StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use roll::{ExistingRoll, RowStatus, Voter, preview_import};
 use serde::Deserialize;
-use store::Store;
+use store::{ElectionScope, Store};
 
 /// Builds the application router.
 pub fn app() -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/assets/{*path}", get(asset))
+        .layer(middleware::from_fn(security_headers))
 }
 
 /// Builds routes that operate on the writer-owned store. These routes are
@@ -26,6 +28,14 @@ pub fn app_with_store(store: Store) -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/assets/{*path}", get(asset))
+        .route(
+            "/operator/elections",
+            get(election_page).post(create_election),
+        )
+        .route(
+            "/operator/elections/{id}/registration",
+            post(start_registration),
+        )
         .route(
             "/operator/elections/{id}/roll",
             get(reception_form).post(add_voter),
@@ -53,7 +63,33 @@ pub fn app_with_store(store: Store) -> Router {
             "/operator/elections/{id}/roll/import-xlsx/commit",
             post(import_excel_commit),
         )
+        .layer(middleware::from_fn(security_headers))
         .with_state(store)
+}
+
+/// Applies a restrictive same-origin policy to every response, including errors.
+async fn security_headers(request: axum::extract::Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+             connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; \
+             frame-ancestors 'none'",
+        ),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 #[derive(Deserialize)]
@@ -83,6 +119,74 @@ struct ReferenceInput {
     district: Option<String>,
     old_name: Option<String>,
     levels: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ElectionInput {
+    name: String,
+    date: String,
+    scope: String,
+    district: Option<String>,
+    section: Option<String>,
+}
+
+async fn election_page(State(store): State<Store>) -> Response {
+    let elections = match store.elections().await {
+        Ok(rows) => rows,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                escape_html(&error.to_string()),
+            )
+                .into_response();
+        }
+    };
+    let rows = elections.into_iter().map(|e| format!(
+        "<li>{} — {} — {} — {} {}</li>", escape_html(&e.name), escape_html(&e.date), escape_html(&e.scope), escape_html(&e.status),
+        if e.status == "draft" { format!("<form method=post action=\"/operator/elections/{}/registration\"><button>Start registration</button></form>", e.id) } else { String::new() }
+    )).collect::<String>();
+    Html(format!("<!doctype html><html><meta charset=utf-8><title>Election setup</title><h1>Election setup</h1><ul>{rows}</ul><h2>Create event</h2><form method=post>
+        <label>Name <input name=name required></label><label>Date <input name=date type=date required></label>
+        <label>Scope <select name=scope><option value=national>National</option><option value=district>District</option><option value=section>Section</option></select></label>
+        <label>District <input name=district></label><label>Section <input name=section></label><button>Create draft event</button></form></html>")).into_response()
+}
+
+async fn create_election(State(store): State<Store>, Form(input): Form<ElectionInput>) -> Response {
+    let scope = match input.scope.as_str() {
+        "national" => ElectionScope::National,
+        "district" => ElectionScope::District(input.district.unwrap_or_default()),
+        "section" => ElectionScope::Section {
+            district: input.district.unwrap_or_default(),
+            section: input.section.unwrap_or_default(),
+        },
+        _ => return (StatusCode::BAD_REQUEST, "Invalid event scope").into_response(),
+    };
+    match store.create_election(&input.name, &input.date, scope).await {
+        Ok(_) => (
+            StatusCode::SEE_OTHER,
+            [(header::LOCATION, "/operator/elections")],
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Html(format!(
+                "<p>{}</p><a href=\"/operator/elections\">Back</a>",
+                escape_html(&error.to_string())
+            )),
+        )
+            .into_response(),
+    }
+}
+
+async fn start_registration(State(store): State<Store>, Path(id): Path<i64>) -> Response {
+    match store.start_registration(id).await {
+        Ok(()) => (
+            StatusCode::SEE_OTHER,
+            [(header::LOCATION, "/operator/elections")],
+        )
+            .into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, escape_html(&error.to_string())).into_response(),
+    }
 }
 
 impl ImportInput {
@@ -635,5 +739,18 @@ mod tests {
     #[tokio::test]
     async fn unknown_asset_is_not_found() {
         assert_eq!(get("/assets/nope.js").await.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn responses_include_restrictive_security_headers() {
+        let response = get("/health").await;
+        let headers = response.headers();
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("frame-ancestors 'none'"));
     }
 }

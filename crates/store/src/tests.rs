@@ -78,12 +78,50 @@ async fn thousand_row_import_is_atomic_and_frozen_after_opening() {
     ));
     assert_eq!(store.roll_voters(election_id).await.unwrap().len(), 1000);
 
+    store.start_registration(election_id).await.unwrap();
+    store
+        .add_roll_voter(election_id, test_voter(1001))
+        .await
+        .unwrap();
     let expected = roll::roll_hash(&store.roll_voters(election_id).await.unwrap());
     assert_eq!(store.freeze_roll(election_id).await.unwrap(), expected);
     assert!(matches!(
-        store.add_roll_voter(election_id, test_voter(1001)).await,
+        store.add_roll_voter(election_id, test_voter(1002)).await,
         Err(StoreError::FrozenRoll)
     ));
+}
+
+#[tokio::test]
+async fn election_scope_and_registration_transition_are_validated_and_audited() {
+    let (_dir, store) = open_temp().await;
+    store.create_district("North").await.unwrap();
+    store.create_section("North", "One").await.unwrap();
+    let event_id = store
+        .create_election(
+            "Annual meeting",
+            "2026-12-05",
+            ElectionScope::Section {
+                district: "North".into(),
+                section: "One".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let events = store.elections().await.unwrap();
+    assert_eq!(events[0].scope, "Section: North / One");
+    assert_eq!(events[0].status, "draft");
+    store.start_registration(event_id).await.unwrap();
+    assert!(matches!(
+        store.start_registration(event_id).await,
+        Err(StoreError::ElectionState)
+    ));
+    assert!(matches!(
+        store
+            .create_election("Bad date", "2026-02-30", ElectionScope::National)
+            .await,
+        Err(StoreError::InvalidReference(_))
+    ));
+    assert_eq!(store.verify_audit_chain().await.unwrap(), 2);
 }
 
 #[tokio::test]

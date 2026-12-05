@@ -49,8 +49,13 @@ These screens need basic operator access control. Until M3.1, bind them to local
 ## M3 Setup
 
 - [ ] M3.1 Operator sign-in (`operator` table): password and TOTP; fresh TOTP, typed reason and audit entry for sensitive actions (P2, S6)
-- [ ] M3.2 Web base: templates, `htmx`, CSRF protection, strict CSP, cookie settings (S16)
+- [ ] M3.2 Web base (S16)
+  - [x] Strict same-origin CSP and security response headers, with coverage on responses
+  - [ ] Templates, `htmx`, CSRF protection and HttpOnly/SameSite cookie settings
 - [ ] M3.3 Election setup, scope and status transitions
+  - [x] Create national, district and section draft events with managed-scope validation
+  - [x] Draft to registration transition; registration remains editable for roll entry
+  - [ ] Complete event status flow through close; open must freeze the roll and record `R` for every position
 - [ ] M3.3a Offline key command: generate election and signing keys, write private keys encrypted to USB; server imports public keys only (P9.1)
 - [ ] M3.3b Admin settings page: default stage durations (initially 60 s) and "approve enrollments"
 - [ ] M3.4 Departments and positions with scope, rules, durations and order

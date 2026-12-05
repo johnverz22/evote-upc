@@ -40,7 +40,7 @@ CREATE TABLE elections (
     date              TEXT NOT NULL,
     public_key        BLOB,
     status            TEXT NOT NULL DEFAULT 'draft'
-                      CHECK (status IN ('draft', 'open', 'closed', 'archived')),
+                      CHECK (status IN ('draft', 'registration', 'open', 'closed', 'archived')),
     scope_kind        TEXT NOT NULL CHECK (scope_kind IN ('national', 'district', 'section')),
     scope_district_id INTEGER REFERENCES districts (id),
     scope_section_id  INTEGER REFERENCES sections (id),

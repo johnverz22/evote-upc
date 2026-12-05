@@ -30,4 +30,6 @@ pub enum StoreError {
     InvalidReference(String),
     #[error("license level is in use")]
     LicenseLevelInUse,
+    #[error("election does not exist or is not in the required state")]
+    ElectionState,
 }
