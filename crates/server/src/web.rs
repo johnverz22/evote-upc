@@ -66,7 +66,10 @@ fn new_token() -> String {
 /// A token is accepted only in the exact format the server issues, so a
 /// forged cookie can never put markup into a page.
 fn is_valid_token(token: &str) -> bool {
-    token.len() == TOKEN_BYTES * 2 && token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    token.len() == TOKEN_BYTES * 2
+        && token
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn tokens_match(left: &str, right: &str) -> bool {
@@ -322,7 +325,10 @@ mod tests {
     #[tokio::test]
     async fn first_visit_sets_cookie_and_page_carries_the_token() {
         let response = send(Request::get("/form").body(Body::empty()).unwrap()).await;
-        let set_cookie = response.headers()[header::SET_COOKIE].to_str().unwrap().to_owned();
+        let set_cookie = response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .to_owned();
         assert!(set_cookie.starts_with(&format!("{CSRF_COOKIE}=")));
         assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Strict"));
         let issued = set_cookie
