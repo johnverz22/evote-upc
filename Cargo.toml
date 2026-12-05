@@ -16,15 +16,18 @@ store = { path = "crates/store" }
 web-assets = { path = "crates/web-assets" }
 
 anyhow = "1"
+argon2 = { version = "0.6", features = ["password-hash"] }
 axum = { version = "0.8", features = ["multipart"] }
 getrandom = "0.4"
 proptest = "1"
+rpassword = "7"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 calamine = "0.39"
 rust_xlsxwriter = "0.105"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 thiserror = "2"
+totp-rs = { version = "6", default-features = false, features = ["otpauth"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
 tower = { version = "0.5", features = ["util"] }

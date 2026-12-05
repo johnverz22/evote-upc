@@ -7,14 +7,17 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+argon2.workspace = true
 axum.workspace = true
 election-core.workspace = true
 evidence-format.workspace = true
 getrandom.workspace = true
 roll.workspace = true
+rpassword.workspace = true
 serde.workspace = true
 store.workspace = true
 tokio.workspace = true
+totp-rs.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 web-assets.workspace = true

@@ -22,6 +22,14 @@ async fn main() -> anyhow::Result<()> {
         .context("the audit log failed verification")?;
     tracing::info!(entries = verified, "audit chain verified");
 
+    match std::env::args().nth(1).as_deref() {
+        None => {}
+        Some("operator-init") => return operator_init(&store).await,
+        Some(other) => {
+            anyhow::bail!("unknown command {other:?}; the only command is operator-init")
+        }
+    }
+
     // The app prints its binary hash at start and records it in the audit log
     // (docs/software-plan.md sections 8 and 11.3).
     let binary_hash = binary_hash().context("cannot hash the running binary")?;
@@ -60,4 +68,43 @@ async fn main() -> anyhow::Result<()> {
 fn binary_hash() -> std::io::Result<String> {
     let bytes = std::fs::read(std::env::current_exe()?)?;
     Ok(sha256_hex(&bytes))
+}
+
+/// One-time offline command that creates the only operator account
+/// (docs/software-plan.md section 2.1). Run it on the host before the first start.
+async fn operator_init(store: &Store) -> anyhow::Result<()> {
+    use std::io::Write;
+
+    print!("Operator username: ");
+    std::io::stdout().flush()?;
+    let mut username = String::new();
+    std::io::stdin().read_line(&mut username)?;
+    let password = rpassword::prompt_password(format!(
+        "Password (at least {} characters): ",
+        server::operator::MIN_PASSWORD_CHARS
+    ))?;
+    let repeat = rpassword::prompt_password("Repeat the password: ")?;
+    anyhow::ensure!(password == repeat, "the passwords do not match");
+
+    let operator = server::operator::NewOperator::generate(&username, &password)?;
+    match store
+        .create_operator(
+            &operator.username,
+            &operator.password_hash,
+            &operator.totp_secret,
+        )
+        .await
+    {
+        Ok(_) => {}
+        Err(store::StoreError::OperatorExists) => {
+            anyhow::bail!("an operator account already exists; nothing was changed")
+        }
+        Err(error) => return Err(error).context("cannot create the operator account"),
+    }
+
+    println!("Operator \"{}\" created.", operator.username);
+    println!("Add this to your authenticator app now. It is shown only once.");
+    println!("  Secret: {}", operator.totp_base32);
+    println!("  URI:    {}", operator.totp_url);
+    Ok(())
 }

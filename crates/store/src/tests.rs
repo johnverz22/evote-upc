@@ -514,3 +514,23 @@ async fn settings_have_defaults() {
         ]
     );
 }
+
+#[tokio::test]
+async fn first_operator_is_created_once_with_an_audit_entry() {
+    let (_dir, store) = open_temp().await;
+    let id = store
+        .create_operator(" admin ", "$argon2id$stub", &[1, 2, 3])
+        .await
+        .unwrap();
+    assert_eq!(id, 1);
+    let second = store.create_operator("other", "$argon2id$stub", &[4]).await;
+    assert!(matches!(second, Err(crate::StoreError::OperatorExists)));
+    let entries = store.audit_entries().await.unwrap();
+    let created: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.action == "operator_created")
+        .collect();
+    assert_eq!(created.len(), 1);
+    assert!(!created[0].detail.contains("argon2"));
+    assert_eq!(store.verify_audit_chain().await.unwrap(), entries.len());
+}

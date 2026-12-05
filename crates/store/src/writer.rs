@@ -21,6 +21,12 @@ enum Command {
         election_id: i64,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
+    CreateOperator {
+        username: String,
+        password_hash: String,
+        totp_secret: Vec<u8>,
+        reply: oneshot::Sender<Result<i64, StoreError>>,
+    },
     AppendAudit {
         actor: String,
         action: String,
@@ -133,6 +139,24 @@ impl WriterHandle {
         let (reply, response) = oneshot::channel();
         self.tx
             .try_send(Command::StartRegistration { election_id, reply })
+            .map_err(map_send_error)?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
+    }
+
+    pub(crate) async fn create_operator(
+        &self,
+        username: &str,
+        password_hash: &str,
+        totp_secret: &[u8],
+    ) -> Result<i64, StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::CreateOperator {
+                username: username.to_owned(),
+                password_hash: password_hash.to_owned(),
+                totp_secret: totp_secret.to_vec(),
+                reply,
+            })
             .map_err(map_send_error)?;
         response.await.map_err(|_| StoreError::WriterStopped)?
     }
@@ -293,6 +317,16 @@ async fn run(mut conn: SqliteConnection, mut rx: mpsc::Receiver<Command>) {
             }
             Command::StartRegistration { election_id, reply } => {
                 let result = start_registration(&mut conn, election_id).await;
+                let _ = reply.send(result);
+            }
+            Command::CreateOperator {
+                username,
+                password_hash,
+                totp_secret,
+                reply,
+            } => {
+                let result =
+                    create_operator(&mut conn, &username, &password_hash, &totp_secret).await;
                 let _ = reply.send(result);
             }
             Command::AppendAudit {
@@ -733,6 +767,38 @@ async fn start_registration(
     )
     .await?;
     Ok(())
+}
+
+async fn create_operator(
+    conn: &mut SqliteConnection,
+    username: &str,
+    password_hash: &str,
+    totp_secret: &[u8],
+) -> Result<i64, StoreError> {
+    let mut tx = conn.begin().await?;
+    let (existing,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM operator")
+        .fetch_one(&mut *tx)
+        .await?;
+    if existing != 0 {
+        return Err(StoreError::OperatorExists);
+    }
+    let (id,): (i64,) = sqlx::query_as(
+        "INSERT INTO operator (username, password_hash, totp_secret) VALUES (?, ?, ?) RETURNING id",
+    )
+    .bind(username.trim())
+    .bind(password_hash)
+    .bind(totp_secret)
+    .fetch_one(&mut *tx)
+    .await?;
+    append_audit(
+        &mut tx,
+        "system",
+        "operator_created",
+        &format!("operator_id={id}"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(id)
 }
 
 async fn remove_license_level(conn: &mut SqliteConnection, name: &str) -> Result<(), StoreError> {

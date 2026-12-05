@@ -33,7 +33,7 @@ One signed-in person holds all duties. The app compensates for the missing separ
 
 ### 2.1 Operator account and session
 
-- **First account.** A one-time offline command, `server operator-init`, creates the only operator before the first start. It prompts for a username and password (stored as an Argon2id hash), generates the TOTP secret, shows it once as text and QR code, and writes an audit entry. It refuses to run if an `operator` row exists. There is no web route for creating or resetting the operator; a reset is a deliberate offline command run on the host.
+- **First account.** A one-time offline command, `server operator-init`, creates the only operator before the first start. It prompts for a username and password (stored as an Argon2id hash), generates the TOTP secret, shows it once as base32 text and an `otpauth://` URI (a terminal QR code can be added later), and writes an audit entry. It refuses to run if an `operator` row exists. There is no web route for creating or resetting the operator; a reset is a deliberate offline command run on the host.
 - **Session.** A random 256-bit session ID in an HttpOnly, SameSite=Strict cookie; only its hash is stored. Idle timeout 15 minutes, absolute cap 4 hours. The ID is replaced at sign-in and after every step-up. All operator sessions end when the server restarts.
 - **Fresh TOTP.** A code verified within the last 60 seconds, valid for one sensitive action only. A time step that was already used is rejected.
 

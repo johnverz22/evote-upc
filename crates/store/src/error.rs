@@ -32,4 +32,6 @@ pub enum StoreError {
     LicenseLevelInUse,
     #[error("election does not exist or is not in the required state")]
     ElectionState,
+    #[error("an operator account already exists")]
+    OperatorExists,
 }

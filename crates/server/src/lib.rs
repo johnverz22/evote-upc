@@ -14,6 +14,7 @@ use roll::{ExistingRoll, RowStatus, Voter, preview_import};
 use serde::Deserialize;
 use store::{ElectionScope, Store};
 
+pub mod operator;
 mod web;
 
 /// Builds the application router.

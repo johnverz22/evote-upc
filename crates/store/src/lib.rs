@@ -155,6 +155,24 @@ impl Store {
             .collect())
     }
 
+    /// Creates the one operator account. The password hash is an Argon2id PHC
+    /// string and the TOTP secret is stored as raw bytes. The account and its
+    /// audit entry commit together.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::OperatorExists`] when an operator is already stored.
+    pub async fn create_operator(
+        &self,
+        username: &str,
+        password_hash: &str,
+        totp_secret: &[u8],
+    ) -> Result<i64, StoreError> {
+        self.writer
+            .create_operator(username, password_hash, totp_secret)
+            .await
+    }
+
     /// Move a draft event into registration. Opening remains the roll-freeze operation.
     pub async fn start_registration(&self, election_id: i64) -> Result<(), StoreError> {
         self.writer.start_registration(election_id).await
