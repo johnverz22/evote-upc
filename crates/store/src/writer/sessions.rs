@@ -7,7 +7,7 @@ use sqlx::{Connection, SqliteConnection};
 use tokio::sync::oneshot;
 
 use super::{Command, WriterHandle, append_audit_in_tx, map_send_error};
-use crate::{CloseTrigger, StartedSession, StoreError};
+use crate::{CloseTrigger, StartedSession, StoreError, TallyWrite};
 
 type Reply<T> = oneshot::Sender<Result<T, StoreError>>;
 
@@ -46,6 +46,11 @@ pub(crate) enum SessionCommand {
     ElectUnopposed {
         position_id: i64,
         reply: Reply<i64>,
+    },
+    RecordTally {
+        session_id: i64,
+        tally: TallyWrite,
+        reply: Reply<()>,
     },
 }
 
@@ -108,6 +113,13 @@ pub(super) async fn handle(conn: &mut SqliteConnection, command: SessionCommand)
         }
         SessionCommand::ElectUnopposed { position_id, reply } => {
             let _ = reply.send(elect_unopposed(conn, position_id).await);
+        }
+        SessionCommand::RecordTally {
+            session_id,
+            tally,
+            reply,
+        } => {
+            let _ = reply.send(record_tally(conn, session_id, &tally).await);
         }
     }
 }
@@ -495,4 +507,67 @@ async fn elect_unopposed(conn: &mut SqliteConnection, position_id: i64) -> Resul
     .await?;
     tx.commit().await?;
     Ok(nominee_id)
+}
+
+/// Writes the tally, the signed evidence package and one counts-only audit
+/// entry in one transaction (M7.1). Write-once: a second tally of the same
+/// session is refused, and the triggers of migration 0007 enforce it again.
+async fn record_tally(
+    conn: &mut SqliteConnection,
+    session_id: i64,
+    tally: &TallyWrite,
+) -> Result<(), StoreError> {
+    let mut tx = conn.begin().await?;
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT closed_at, voided_at FROM position_sessions WHERE id = ?")
+            .bind(session_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match row {
+        None => return Err(StoreError::InvalidReference("unknown session".into())),
+        Some((Some(_), None)) => {}
+        Some(_) => {
+            return Err(StoreError::InvalidReference(
+                "only a closed session that was not voided can be tallied".into(),
+            ));
+        }
+    }
+    let existing: Option<(i64,)> =
+        sqlx::query_as("SELECT position_session_id FROM tallies WHERE position_session_id = ?")
+            .bind(session_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if existing.is_some() {
+        return Err(StoreError::InvalidReference(
+            "the session is already tallied".into(),
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO tallies (position_session_id, counts, invalid_count, merkle_root, signature)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(session_id)
+    .bind(&tally.counts_json)
+    .bind(i64::try_from(tally.invalid).unwrap_or(i64::MAX))
+    .bind(&tally.merkle_root)
+    .bind(&tally.signature)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO evidence_packages (position_session_id, package) VALUES (?, ?)")
+        .bind(session_id)
+        .bind(&tally.package)
+        .execute(&mut *tx)
+        .await?;
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "tally_computed",
+        &format!(
+            "session_id={session_id}; votes={}; abstain={}; invalid={}",
+            tally.votes_total, tally.abstain, tally.invalid
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }

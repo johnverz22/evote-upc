@@ -1264,3 +1264,57 @@ async fn an_r4_flag_blocks_publish_until_acknowledged_but_not_the_tally() {
     assert!(!run.allows_publish(false));
     assert!(run.allows_publish(true));
 }
+
+// ---- M7.1 group 2: writing the tally ----------------------------------------
+
+fn tally_write() -> TallyWrite {
+    TallyWrite {
+        counts_json: r#"{"1":2,"2":0,"abstain":1,"invalid":0}"#.to_owned(),
+        votes_total: 2,
+        abstain: 1,
+        invalid: 0,
+        merkle_root: "ab".repeat(32),
+        signature: vec![7_u8; 64],
+        package: b"{\"package\":true}".to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn a_tally_is_written_once_with_its_package_and_one_counts_only_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = closed_sealed(dir.path(), &[], &[]).await;
+    assert!(store.stored_tally(session).await.unwrap().is_none());
+    let before = audit_len(&store).await;
+    store.record_tally(session, tally_write()).await.unwrap();
+    assert_eq!(audit_len(&store).await, before + 1);
+    let stored = store.stored_tally(session).await.unwrap().unwrap();
+    assert_eq!(stored.counts_json, tally_write().counts_json);
+    assert_eq!(stored.package, tally_write().package);
+    assert_eq!(stored.signature, vec![7_u8; 64]);
+    assert!(!stored.published);
+    let entry = store
+        .recent_audit(1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(entry.action, "tally_computed");
+    assert_eq!(entry.detail, format!("session_id={session}; votes=2; abstain=1; invalid=0"));
+
+    assert!(matches!(
+        store.record_tally(session, tally_write()).await,
+        Err(StoreError::InvalidReference(_))
+    ));
+    assert_eq!(audit_len(&store).await, before + 1, "a refused tally writes nothing");
+}
+
+#[tokio::test]
+async fn an_open_or_unknown_session_cannot_be_tallied() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, _) = started_first_session(dir.path()).await;
+    let before = audit_len(&store).await;
+    assert!(store.record_tally(session, tally_write()).await.is_err());
+    assert!(store.record_tally(session + 50, tally_write()).await.is_err());
+    assert_eq!(audit_len(&store).await, before);
+    assert!(store.stored_tally(session).await.unwrap().is_none());
+}

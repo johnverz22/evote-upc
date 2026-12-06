@@ -22,7 +22,7 @@ pub use error::StoreError;
 use roll::{ReferenceData, Voter};
 pub use sessions::{
     CloseTrigger, SealedBallot, SealedSession, SessionRecord, SpoolState, StartedSession,
-    StartupReport,
+    StartupReport, StoredTally, TallyWrite,
 };
 use writer::{WriteOnceKey, WriterHandle};
 

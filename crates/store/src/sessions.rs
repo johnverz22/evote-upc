@@ -43,6 +43,33 @@ pub struct SealedSession {
     pub root: election_core::merkle::Hash,
 }
 
+/// What a tally writes. Counts only: no ballot, no voter (M7 decision 7).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TallyWrite {
+    /// JSON object keyed by nominee id with `abstain` and `invalid` entries.
+    pub counts_json: String,
+    pub votes_total: u64,
+    pub abstain: u64,
+    pub invalid: u64,
+    /// The session's Merkle root, lowercase hex.
+    pub merkle_root: String,
+    /// Ed25519 signature over the evidence body, raw 64 bytes.
+    pub signature: Vec<u8>,
+    /// The signed evidence package as exported JSON.
+    pub package: Vec<u8>,
+}
+
+/// A stored tally and its evidence package.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredTally {
+    pub counts_json: String,
+    pub invalid: u64,
+    pub merkle_root: String,
+    pub signature: Vec<u8>,
+    pub package: Vec<u8>,
+    pub published: bool,
+}
+
 /// What the spool holds for a session at close. Until the batch writer and
 /// spool exist (M6.6) callers pass [`SpoolState::EMPTY`]; R2 then passes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -467,6 +494,57 @@ impl Store {
             .append_audit("system", "reconciliation", &detail)
             .await?;
         Ok(result)
+    }
+
+    /// Writes the tally, the signed evidence package and one `tally_computed`
+    /// audit entry in one transaction. Write-once per session.
+    ///
+    /// # Errors
+    ///
+    /// Fails, writing nothing, if the session is unknown, open, voided or
+    /// already tallied.
+    pub async fn record_tally(
+        &self,
+        session_id: i64,
+        tally: TallyWrite,
+    ) -> Result<(), StoreError> {
+        self.writer
+            .session_command(|reply| SessionCommand::RecordTally {
+                session_id,
+                tally,
+                reply,
+            })
+            .await
+    }
+
+    /// The stored tally of a session, if it was tallied. A repeat tally
+    /// request returns this and asks for no passphrase.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database cannot be read.
+    pub async fn stored_tally(&self, session_id: i64) -> Result<Option<StoredTally>, StoreError> {
+        let row: Option<(String, i64, String, Option<Vec<u8>>, Vec<u8>, Option<String>)> =
+            sqlx::query_as(
+                "SELECT t.counts, t.invalid_count, t.merkle_root, t.signature, e.package,
+                        t.published_at
+                 FROM tallies t
+                 JOIN evidence_packages e ON e.position_session_id = t.position_session_id
+                 WHERE t.position_session_id = ?",
+            )
+            .bind(session_id)
+            .fetch_optional(&self.main_read)
+            .await?;
+        Ok(row.map(
+            |(counts_json, invalid, merkle_root, signature, package, published_at)| StoredTally {
+                counts_json,
+                invalid: u64::try_from(invalid).unwrap_or(0),
+                merkle_root,
+                signature: signature.unwrap_or_default(),
+                package,
+                published: published_at.is_some(),
+            },
+        ))
     }
 
     /// Records participation for a group of submits in one transaction and
