@@ -19,6 +19,7 @@ pub mod clock;
 pub mod console;
 pub mod controller;
 pub mod enrollment;
+pub mod evidence;
 pub mod keys;
 pub mod limits;
 pub mod live;

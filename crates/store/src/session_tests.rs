@@ -1331,3 +1331,45 @@ async fn an_open_or_unknown_session_cannot_be_tallied() {
     assert_eq!(audit_len(&store).await, before);
     assert!(store.stored_tally(session).await.unwrap().is_none());
 }
+
+// ---- M7.1 group 3: the facts the evidence package is built from -------------
+
+#[tokio::test]
+async fn evidence_facts_hold_the_session_and_no_choice() {
+    use election_core::ballot::Choice;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = closed_sealed(
+        dir.path(),
+        &[Choice::Nominee(1), Choice::Abstain, Choice::Nominee(1)],
+        &[],
+    )
+    .await;
+    let facts = store.evidence_facts(session).await.unwrap();
+    assert_eq!(facts.session_id, session);
+    assert_eq!(facts.stage, Stage::One);
+    assert_eq!(facts.ballots.len(), 3);
+    assert!(
+        facts
+            .ballots
+            .windows(2)
+            .all(|pair| pair[0].inclusion_hash < pair[1].inclusion_hash)
+    );
+    let sealed = store.recorded_sealed_root(session).await.unwrap();
+    assert!(sealed.is_some());
+    assert_eq!(facts.recorded_root, sealed);
+    assert_eq!(facts.roll_hash.len(), 64);
+    assert!(!facts.candidates.is_empty());
+    assert_eq!(facts.audit, store.audit_entries().await.unwrap());
+    assert_eq!(facts.signing_public_key_hex, None);
+}
+
+#[tokio::test]
+async fn evidence_facts_are_refused_for_an_open_or_unknown_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, _) = started_first_session(dir.path()).await;
+    assert!(matches!(
+        store.evidence_facts(session).await,
+        Err(StoreError::InvalidReference(_))
+    ));
+    assert!(store.evidence_facts(session + 50).await.is_err());
+}

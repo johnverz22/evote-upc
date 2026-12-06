@@ -43,6 +43,36 @@ pub struct SealedSession {
     pub root: election_core::merkle::Hash,
 }
 
+/// Everything the evidence package needs from the databases, read for one
+/// closed session (M7.3 and M7.1). Plain data: the signer in `server` turns it
+/// into a package without touching a database. It holds no voter and no
+/// per-ballot choice.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EvidenceFacts {
+    pub election_id: i64,
+    pub election_name: String,
+    /// The election public key as stored (32 bytes).
+    pub election_public_key: Vec<u8>,
+    /// The imported signing public key, 64 hex characters, if imported.
+    pub signing_public_key_hex: Option<String>,
+    pub position_id: i64,
+    pub position_title: String,
+    pub session_id: i64,
+    pub stage: Stage,
+    pub roll_hash: String,
+    /// `R`, fixed when the election opened.
+    pub registered_count: u64,
+    /// `(nominee id, display name)` of this stage, by id.
+    pub candidates: Vec<(i64, String)>,
+    pub participation: u64,
+    /// Sorted by inclusion hash.
+    pub ballots: Vec<SealedBallot>,
+    /// The root that `ballots_sealed` recorded, if the session was sealed.
+    pub recorded_root: Option<election_core::merkle::Hash>,
+    /// The whole audit chain up to now, in id order.
+    pub audit: Vec<AuditRecord>,
+}
+
 /// What a tally writes. Counts only: no ballot, no voter (M7 decision 7).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TallyWrite {
@@ -494,6 +524,100 @@ impl Store {
             .append_audit("system", "reconciliation", &detail)
             .await?;
         Ok(result)
+    }
+
+    /// Reads what the evidence package of a closed session is built from.
+    ///
+    /// Stage 2 candidates come from the signed top-3 approval, which arrives
+    /// with M7.4; until then a stage 2 session is refused.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the session is unknown, open or voided, the election has no
+    /// key or no frozen roll, the position has no `R`, the session is stage 2,
+    /// or a read fails.
+    pub async fn evidence_facts(&self, session_id: i64) -> Result<EvidenceFacts, StoreError> {
+        let bad = |what: &str| StoreError::InvalidReference(what.to_owned());
+        // election id, election name, public key, position id, title, stage,
+        // roll hash, registered count, closed_at, voided_at
+        type FactsRow = (
+            i64,
+            String,
+            Option<Vec<u8>>,
+            i64,
+            String,
+            i64,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+        );
+        let row: Option<FactsRow> = sqlx::query_as(
+            "SELECT e.id, e.name, e.public_key, p.id, p.title, s.stage, e.roll_hash,
+                    p.registered_count, s.closed_at, s.voided_at
+             FROM position_sessions s
+             JOIN positions p ON p.id = s.position_id
+             JOIN elections e ON e.id = p.election_id
+             WHERE s.id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        let Some((
+            election_id,
+            election_name,
+            public_key,
+            position_id,
+            position_title,
+            stage,
+            roll_hash,
+            registered,
+            closed_at,
+            voided_at,
+        )) = row
+        else {
+            return Err(bad("unknown session"));
+        };
+        if closed_at.is_none() {
+            return Err(bad("the session is not closed"));
+        }
+        if voided_at.is_some() {
+            return Err(bad("the session was voided"));
+        }
+        if stage != 1 {
+            return Err(bad("stage 2 evidence needs the top-3 approval (M7.4)"));
+        }
+        let election_public_key =
+            public_key.ok_or_else(|| bad("the election has no public key"))?;
+        let roll_hash = roll_hash.ok_or_else(|| bad("the election roll is not frozen"))?;
+        let registered_count = registered
+            .and_then(|r| u64::try_from(r).ok())
+            .ok_or_else(|| bad("the position has no registered count"))?;
+        let candidates = self
+            .nominees(position_id)
+            .await?
+            .into_iter()
+            .map(|n| (n.id, n.display_name))
+            .collect();
+        let participation = u64::try_from(self.participation_count(session_id).await?)
+            .map_err(|_| bad("negative participation count"))?;
+        Ok(EvidenceFacts {
+            election_id,
+            election_name,
+            election_public_key,
+            signing_public_key_hex: self.signing_public_key_hex(election_id).await?,
+            position_id,
+            position_title,
+            session_id,
+            stage: Stage::One,
+            roll_hash,
+            registered_count,
+            candidates,
+            participation,
+            ballots: self.ballots_sorted(session_id).await?,
+            recorded_root: self.recorded_sealed_root(session_id).await?,
+            audit: self.audit_entries().await?,
+        })
     }
 
     /// Writes the tally, the signed evidence package and one `tally_computed`
