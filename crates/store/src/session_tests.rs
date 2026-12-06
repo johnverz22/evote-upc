@@ -2884,3 +2884,225 @@ async fn session_lookups_find_the_election_and_the_latest_closed_session() {
         None
     );
 }
+
+// ---- M7.2 decision 9: scope follows the roll as it was at opening ----------
+
+/// A closed, sealed session of a District-North-scoped position, whose one
+/// roll voter (from North, holding an active device) participated, so R4
+/// sees scope and nothing else.
+async fn north_scoped_session(dir: &Path) -> (Store, i64) {
+    use election_core::ballot::Choice;
+    let store = Store::open(dir).await.unwrap();
+    store.create_district("North").await.unwrap();
+    store.create_section("North", "Alpha").await.unwrap();
+    store.create_district("South").await.unwrap();
+    store.create_section("South", "Alpha").await.unwrap();
+    let department = store.create_department("Board").await.unwrap();
+    let election = store
+        .create_election("Test", "2026-12-06", ElectionScope::National)
+        .await
+        .unwrap();
+    store.start_registration(election).await.unwrap();
+    let position = store
+        .create_position(
+            election,
+            PositionInput {
+                department_id: department,
+                title: "North seat".into(),
+                scope: ElectionScope::District("North".into()),
+                min_license_rank: None,
+                min_age: None,
+                max_age: None,
+                sex_rule: "any".into(),
+                s1_seconds: 60,
+                s2_seconds: 60,
+            },
+        )
+        .await
+        .unwrap();
+    for n in 0..2 {
+        store
+            .add_outside_nominee(position, &format!("Nominee {n}"), None, "invited")
+            .await
+            .unwrap();
+    }
+    store.mark_position_ready(position).await.unwrap();
+    store
+        .add_roll_voter(
+            election,
+            roll::Voter {
+                first_name: "Ana".into(),
+                middle_name: None,
+                last_name: "Example".into(),
+                license_number: "L-1".into(),
+                birth_date: "1990-01-01".into(),
+                sex: "F".into(),
+                district: "North".into(),
+                section: "Alpha".into(),
+                license_level: None,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .import_election_public_key(election, &[7; 32])
+        .await
+        .unwrap();
+    store.open_election(election, "start").await.unwrap();
+    let started = store.start_session(position, Stage::One, 60).await.unwrap();
+
+    let mut conn = raw(dir).await;
+    let (voter,): (i64,) = sqlx::query_as("SELECT id FROM voters LIMIT 1")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO devices (election_id, voter_id, token_hash, pin_hash, enrolled_at, status)
+         VALUES (?, ?, 'tok', 'pin', '2026-01-01T00:00:00.000Z', 'active')",
+    )
+    .bind(election)
+    .bind(voter)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    seed_session(
+        dir,
+        &store,
+        started.session_id,
+        &[Choice::Abstain],
+        &[voter],
+    )
+    .await;
+    store
+        .close_session(started.session_id, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    store
+        .seal_session_ballots(started.session_id)
+        .await
+        .unwrap();
+    (store, started.session_id)
+}
+
+/// Moves the voter to district South (same-named section) and records the
+/// district correction that a real approval would have written.
+async fn correct_voter_to_south(dir: &Path, decided_at: &str) {
+    let mut conn = raw(dir).await;
+    let (voter,): (i64,) = sqlx::query_as("SELECT id FROM voters LIMIT 1")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    let (south,): (i64,) = sqlx::query_as("SELECT id FROM districts WHERE name = 'South'")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    let (south_alpha,): (i64,) =
+        sqlx::query_as("SELECT id FROM sections WHERE district_id = ? AND name = 'Alpha'")
+            .bind(south)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE voters SET district_id = ?, section_id = ? WHERE id = ?")
+        .bind(south)
+        .bind(south_alpha)
+        .bind(voter)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO voter_corrections
+             (voter_id, field, old_value, new_value, status, decided_at)
+         VALUES (?, 'district', 'North', 'South', 'approved', ?)",
+    )
+    .bind(voter)
+    .bind(decided_at)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_participant_outside_the_scope_raises_r4() {
+    use election_core::reconcile::R4Reason;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = north_scoped_session(dir.path()).await;
+
+    let mut conn = raw(dir.path()).await;
+    let (south,): (i64,) = sqlx::query_as("SELECT id FROM districts WHERE name = 'South'")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    let (south_alpha,): (i64,) =
+        sqlx::query_as("SELECT id FROM sections WHERE district_id = ? AND name = 'Alpha'")
+            .bind(south)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE voters SET district_id = ?, section_id = ?")
+        .bind(south)
+        .bind(south_alpha)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    let run = store
+        .reconcile_session(session, SpoolState::EMPTY)
+        .await
+        .unwrap();
+    assert!(run.allows_tally(), "an R4 flag never blocks the tally");
+    assert!(!run.allows_publish(false));
+    match run.r4 {
+        R4::Flagged(flags) => {
+            assert_eq!(flags.len(), 1);
+            assert_eq!(flags[0].reason, R4Reason::OutOfScope);
+        }
+        R4::Pass => panic!("a South voter is outside a North-scoped position"),
+    }
+}
+
+#[tokio::test]
+async fn a_voter_corrected_to_another_district_after_opening_does_not_raise_r4() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = north_scoped_session(dir.path()).await;
+    correct_voter_to_south(
+        dir.path(),
+        "2999-01-01T00:00:00.000Z", // decided after the session opened
+    )
+    .await;
+
+    let run = store
+        .reconcile_session(session, SpoolState::EMPTY)
+        .await
+        .unwrap();
+    assert_eq!(
+        run.r4,
+        R4::Pass,
+        "the voter was inside the scope when the session opened"
+    );
+    assert!(run.allows_publish(false));
+}
+
+#[tokio::test]
+async fn a_correction_approved_before_opening_is_not_rolled_back() {
+    use election_core::reconcile::R4Reason;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = north_scoped_session(dir.path()).await;
+    correct_voter_to_south(
+        dir.path(),
+        "2000-01-01T00:00:00.000Z", // decided before the session opened
+    )
+    .await;
+
+    let run = store
+        .reconcile_session(session, SpoolState::EMPTY)
+        .await
+        .unwrap();
+    match run.r4 {
+        R4::Flagged(flags) => {
+            assert_eq!(flags.len(), 1);
+            assert_eq!(flags[0].reason, R4Reason::OutOfScope);
+        }
+        R4::Pass => panic!("the voter was already in South when the session opened"),
+    }
+}

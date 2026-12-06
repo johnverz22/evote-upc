@@ -383,11 +383,11 @@ impl Store {
     /// id, for reconciliation check R4. Reads `main.db` only; ballots are never
     /// involved, so nothing here can link a voter to a ballot.
     ///
-    /// Scope is evaluated on the voter's roll values as stored now. M7
-    /// decision 9 asks for the values at opening, rebuilt from
-    /// `voter_corrections`; that needs `old_value` to be an id-resolvable
-    /// district or section, which the enrollment form does not guarantee, so
-    /// the rebuild is still open and a test must pin it when it lands.
+    /// Scope is evaluated on the voter's roll values as stored at opening
+    /// (M7 decision 9): district and section corrections approved after
+    /// opening are un-applied by [`district_section_at_opening`] before the
+    /// check, so a voter corrected to another district after opening is not
+    /// flagged.
     ///
     /// # Errors
     ///
@@ -411,13 +411,12 @@ impl Store {
             scope_section_id: Option<i64>,
             had_active_device: bool,
         }
-        let known: Option<(i64,)> = sqlx::query_as("SELECT id FROM position_sessions WHERE id = ?")
-            .bind(session_id)
-            .fetch_optional(&self.main_read)
-            .await?;
-        if known.is_none() {
-            return Err(StoreError::InvalidReference("unknown session".into()));
-        }
+        let (opened_at,): (String,) =
+            sqlx::query_as("SELECT opened_at FROM position_sessions WHERE id = ?")
+                .bind(session_id)
+                .fetch_optional(&self.main_read)
+                .await?
+                .ok_or_else(|| StoreError::InvalidReference("unknown session".into()))?;
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT pa.voter_id AS voter_id,
                     v.election_id AS voter_election_id,
@@ -451,12 +450,23 @@ impl Store {
                 row.scope_district_id,
                 row.scope_section_id,
             )?;
+            // Scope follows the roll as it was at opening (M7 decision 9):
+            // a district or section correction approved after opening is
+            // un-applied before the scope check.
+            let (district_id, section_id) = district_section_at_opening(
+                &mut conn,
+                row.voter_id,
+                row.district_id,
+                row.section_id,
+                &opened_at,
+            )
+            .await;
             let attrs = crate::build_voter_attrs(
                 row.voter_id,
                 &row.birth_date,
                 &row.sex,
-                row.district_id,
-                row.section_id,
+                district_id,
+                section_id,
                 None,
             )?;
             participants.push(election_core::reconcile::Participant {
@@ -1104,4 +1114,100 @@ impl Store {
             .session_command(|reply| SessionCommand::ElectUnopposed { position_id, reply })
             .await
     }
+}
+
+/// The district and section a voter had when a session opened (M7 decision 9).
+///
+/// `voter_corrections` is append-only and its decisions carry a `decided_at`,
+/// so the opening values are rebuilt by un-applying every approved district
+/// or section correction decided after `opened_at`, newest first — the exact
+/// reverse of how the writer applies them. A district correction moves the
+/// section to a same-named section of the new district, so the current
+/// section name is also the old one. A name that no longer resolves keeps the
+/// current value, so an unclear history flags the voter rather than hiding
+/// one. A read error also keeps the current values; the scope check stays
+/// fail-closed.
+async fn district_section_at_opening(
+    conn: &mut SqliteConnection,
+    voter_id: i64,
+    mut district_id: i64,
+    mut section_id: i64,
+    opened_at: &str,
+) -> (i64, i64) {
+    let rows: Vec<(String, Option<String>)> = match sqlx::query_as(
+        "SELECT field, old_value FROM voter_corrections
+         WHERE voter_id = ? AND status = 'approved'
+           AND field IN ('district', 'section') AND decided_at > ?
+         ORDER BY decided_at",
+    )
+    .bind(voter_id)
+    .bind(opened_at)
+    .fetch_all(&mut *conn)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return (district_id, section_id),
+    };
+    for (field, old_value) in rows.iter().rev() {
+        let Some(old) = old_value
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        match field.as_str() {
+            "district" => {
+                let old_district: Option<(i64,)> =
+                    sqlx::query_as("SELECT id FROM districts WHERE name = ? COLLATE NOCASE")
+                        .bind(old)
+                        .fetch_optional(&mut *conn)
+                        .await
+                        .ok()
+                        .flatten();
+                let Some((old_district,)) = old_district else {
+                    continue;
+                };
+                let section_name: Option<(String,)> =
+                    sqlx::query_as("SELECT name FROM sections WHERE id = ?")
+                        .bind(section_id)
+                        .fetch_optional(&mut *conn)
+                        .await
+                        .ok()
+                        .flatten();
+                let Some((section_name,)) = section_name else {
+                    continue;
+                };
+                let old_section: Option<(i64,)> = sqlx::query_as(
+                    "SELECT id FROM sections WHERE district_id = ? AND name = ? COLLATE NOCASE",
+                )
+                .bind(old_district)
+                .bind(&section_name)
+                .fetch_optional(&mut *conn)
+                .await
+                .ok()
+                .flatten();
+                if let Some((old_section,)) = old_section {
+                    district_id = old_district;
+                    section_id = old_section;
+                }
+            }
+            "section" => {
+                let old_section: Option<(i64,)> = sqlx::query_as(
+                    "SELECT id FROM sections WHERE district_id = ? AND name = ? COLLATE NOCASE",
+                )
+                .bind(district_id)
+                .bind(old)
+                .fetch_optional(&mut *conn)
+                .await
+                .ok()
+                .flatten();
+                if let Some((old_section,)) = old_section {
+                    section_id = old_section;
+                }
+            }
+            _ => {}
+        }
+    }
+    (district_id, section_id)
 }
