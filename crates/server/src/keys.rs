@@ -10,6 +10,7 @@ use anyhow::{Context, bail};
 use ed25519_dalek::SigningKey;
 use election_core::audit::sha256_hex;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
+use zeroize::Zeroizing;
 
 /// Documented scrypt log2 work factor (`N = 2^18`) for `election.key.age` and
 /// `signing.key.age`.
@@ -198,6 +199,84 @@ pub fn parse_public_key_hex(raw: &str) -> anyhow::Result<[u8; 32]> {
         .try_into()
         .map_err(|_| anyhow::anyhow!("public key must be 32 bytes (64 hex characters)"))?;
     Ok(array)
+}
+
+/// File name of the encrypted election private key on the USB stick.
+pub const ELECTION_KEY_FILE: &str = "election.key.age";
+/// File name of the encrypted signing private key on the USB stick.
+pub const SIGNING_KEY_FILE: &str = "signing.key.age";
+
+/// Why a private key could not be loaded from the key directory (M7
+/// decision 3). No variant carries the passphrase, key bytes or an `age`
+/// error text, so it is safe to show and to audit by [`KeyLoadError::reason`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum KeyLoadError {
+    /// The key file is missing or cannot be read (no USB stick, wrong path).
+    #[error("the key file {0} is missing or cannot be read")]
+    FileUnreadable(&'static str),
+    /// Wrong passphrase, or the file is not a valid `age` file.
+    #[error("wrong passphrase, or the key file is damaged")]
+    Decrypt,
+    /// The decrypted content is not a 32-byte key seed.
+    #[error("the key file does not hold a 32-byte key")]
+    BadLength,
+}
+
+impl KeyLoadError {
+    /// A fixed word for the counts-only audit entry.
+    #[must_use]
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::FileUnreadable(_) => "key_file_unreadable",
+            Self::Decrypt => "bad_passphrase",
+            Self::BadLength => "key_bad_length",
+        }
+    }
+}
+
+/// Reads one `age`-encrypted 32-byte seed from `key_dir`. Every buffer that
+/// holds plaintext key material is a `Zeroizing` value, dropped on every
+/// exit path.
+fn read_seed(
+    key_dir: &Path,
+    file: &'static str,
+    passphrase: &str,
+) -> Result<Zeroizing<[u8; 32]>, KeyLoadError> {
+    let ciphertext =
+        fs::read(key_dir.join(file)).map_err(|_| KeyLoadError::FileUnreadable(file))?;
+    let plaintext = Zeroizing::new(
+        decrypt_with_passphrase(&ciphertext, passphrase).map_err(|_| KeyLoadError::Decrypt)?,
+    );
+    if plaintext.len() != 32 {
+        return Err(KeyLoadError::BadLength);
+    }
+    let mut seed = Zeroizing::new([0_u8; 32]);
+    seed.copy_from_slice(&plaintext);
+    Ok(seed)
+}
+
+/// Loads the election private key (`election.key.age`) into memory. The
+/// caller drops it as soon as the count is done; it is never stored.
+///
+/// # Errors
+///
+/// See [`KeyLoadError`].
+pub fn load_election_secret(
+    key_dir: &Path,
+    passphrase: &str,
+) -> Result<crypto_box::SecretKey, KeyLoadError> {
+    let seed = read_seed(key_dir, ELECTION_KEY_FILE, passphrase)?;
+    Ok(crypto_box::SecretKey::from_bytes(*seed))
+}
+
+/// Loads the Ed25519 signing key (`signing.key.age`) into memory.
+///
+/// # Errors
+///
+/// See [`KeyLoadError`].
+pub fn load_signing_key(key_dir: &Path, passphrase: &str) -> Result<SigningKey, KeyLoadError> {
+    let seed = read_seed(key_dir, SIGNING_KEY_FILE, passphrase)?;
+    Ok(SigningKey::from_bytes(&seed))
 }
 
 #[cfg(test)]
@@ -390,5 +469,80 @@ mod tests {
             .unwrap();
         assert_eq!(backup_fp, summary.backup_fingerprint);
         assert_eq!(store.backup_recipient(eid).await.unwrap(), Some(recipient));
+    }
+
+    const FIXTURE_DIR: &str = "tests/fixtures";
+
+    fn fixture_dir() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIR)
+    }
+
+    #[test]
+    fn loaders_return_the_keys_behind_the_fixture_public_keys() {
+        let dir = fixture_dir();
+        let election = load_election_secret(&dir, FIXTURE_PASSPHRASE).unwrap();
+        let election_pub = parse_public_key_hex(
+            &fs::read_to_string(dir.join("election.pub")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(election.public_key().as_bytes(), &election_pub);
+
+        let signing = load_signing_key(&dir, FIXTURE_PASSPHRASE).unwrap();
+        let signing_pub = parse_public_key_hex(
+            &fs::read_to_string(dir.join("signing.pub")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(signing.verifying_key().to_bytes(), signing_pub);
+    }
+
+    #[test]
+    fn loaders_refuse_a_wrong_passphrase_without_echoing_it() {
+        let dir = fixture_dir();
+        let wrong = "wrong-invented-passphrase";
+        let election = load_election_secret(&dir, wrong).err().unwrap();
+        let signing = load_signing_key(&dir, wrong).err().unwrap();
+        assert_eq!(election, KeyLoadError::Decrypt);
+        assert_eq!(signing, KeyLoadError::Decrypt);
+        for error in [election, signing] {
+            assert!(!error.to_string().contains(wrong));
+            assert!(!format!("{error:?}").contains(wrong));
+            assert_eq!(error.reason(), "bad_passphrase");
+        }
+    }
+
+    #[test]
+    fn loaders_name_a_missing_key_file_and_a_short_key() {
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            load_election_secret(empty.path(), FIXTURE_PASSPHRASE)
+                .err()
+                .unwrap(),
+            KeyLoadError::FileUnreadable(ELECTION_KEY_FILE)
+        );
+        assert_eq!(
+            load_signing_key(empty.path(), FIXTURE_PASSPHRASE)
+                .err()
+                .unwrap(),
+            KeyLoadError::FileUnreadable(SIGNING_KEY_FILE)
+        );
+
+        let short = tempfile::tempdir().unwrap();
+        let encrypted = encrypt_with_passphrase(&[9_u8; 31], FIXTURE_PASSPHRASE).unwrap();
+        fs::write(short.path().join(ELECTION_KEY_FILE), encrypted).unwrap();
+        assert_eq!(
+            load_election_secret(short.path(), FIXTURE_PASSPHRASE)
+                .err()
+                .unwrap(),
+            KeyLoadError::BadLength
+        );
+
+        let garbage = tempfile::tempdir().unwrap();
+        fs::write(garbage.path().join(SIGNING_KEY_FILE), b"not an age file").unwrap();
+        assert_eq!(
+            load_signing_key(garbage.path(), FIXTURE_PASSPHRASE)
+                .err()
+                .unwrap(),
+            KeyLoadError::Decrypt
+        );
     }
 }

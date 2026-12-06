@@ -5,13 +5,27 @@
 //! nothing per ballot: the output is one number per nominee, the abstentions
 //! and the invalid ballots with a reason breakdown that carries no ballot id.
 //! Loading and dropping the key is the caller's job (decision 3).
+//!
+//! [`compute_tally`] is that caller for the facts of one session: it loads the
+//! two private keys from the key directory, counts, signs and drops both
+//! keys, all inside one blocking call with no `await` in between, so a key
+//! never sits in a future that can be parked or logged. [`run_tally`] wraps it
+//! with the refusal rules and the store write.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crypto_box::SecretKey;
 use election_core::ballot::{self, BallotError, Choice};
+use election_core::reconcile::Reconciliation;
 use evidence_format::TallyRecord;
-use store::SealedBallot;
+use store::{EvidenceFacts, SealedBallot, SpoolState, Store, StoreError, StoredTally, TallyWrite};
+use zeroize::Zeroizing;
+
+use crate::evidence::{AssembleError, assemble, tally_write};
+use crate::keys::{KeyLoadError, load_election_secret, load_signing_key};
+use crate::limits::SlidingWindowLimiter;
 
 /// The sealed box does not open under the election key.
 pub const REASON_DOES_NOT_OPEN: &str = "does_not_open";
@@ -74,6 +88,216 @@ pub fn count_ballots(
         invalid,
         invalid_reasons,
     }
+}
+
+/// Failed passphrase attempts allowed per window (M7 decision 3).
+pub const PASSPHRASE_MAX_FAILURES: usize = 5;
+/// The window the failed attempts are counted in.
+pub const PASSPHRASE_WINDOW: Duration = Duration::from_secs(15 * 60);
+/// How long the form stays locked after the last allowed failure.
+pub const PASSPHRASE_COOL_OFF: Duration = Duration::from_secs(15 * 60);
+/// The one limiter key: there is one key stick and one operator.
+const PASSPHRASE_LIMIT_KEY: &str = "key-passphrase";
+
+/// The limiter for failed key passphrases: 5 in 15 minutes (the M4 limiter).
+/// One instance lives for the whole run of the app.
+#[must_use]
+pub fn passphrase_limiter() -> SlidingWindowLimiter {
+    SlidingWindowLimiter::new(
+        PASSPHRASE_MAX_FAILURES,
+        PASSPHRASE_WINDOW,
+        PASSPHRASE_COOL_OFF,
+    )
+}
+
+/// Why a tally did not happen. None of these carries a passphrase, a key or a
+/// ballot, so each is safe to show to the operator.
+#[derive(Debug, thiserror::Error)]
+pub enum TallyError {
+    /// The session is unknown, still open, voided or otherwise cannot be
+    /// tallied yet. Carries the store's plain reason.
+    #[error("{0}")]
+    NotReady(String),
+    /// R1 to R3 did not all pass, so no ballot is opened (decision 8).
+    #[error("reconciliation R1 to R3 did not pass; no ballot was opened")]
+    NotReconciled(Box<Reconciliation>),
+    /// Too many wrong passphrases; try again after the cool-off.
+    #[error("too many failed passphrase attempts; try again later")]
+    Locked(Duration),
+    /// A key file could not be loaded.
+    #[error(transparent)]
+    Key(#[from] KeyLoadError),
+    /// The decrypted election key is not the election's registered key.
+    #[error("the election key on the stick does not match this election")]
+    ElectionKeyMismatch,
+    /// The package could not be built or signed (includes a signing key that
+    /// is not the imported one).
+    #[error(transparent)]
+    Assemble(#[from] AssembleError),
+    /// The blocking task that held the keys did not finish.
+    #[error("the tally task did not finish")]
+    TaskFailed,
+    /// A database error.
+    #[error(transparent)]
+    Store(StoreError),
+}
+
+impl TallyError {
+    /// The fixed word of the counts-only `key_load_failed` audit entry, for
+    /// the refusals that involve the key stick. `None` for the others.
+    #[must_use]
+    pub fn key_refusal_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Key(error) => Some(error.reason()),
+            Self::ElectionKeyMismatch => Some("election_key_mismatch"),
+            Self::Assemble(AssembleError::SigningKeyMismatch) => Some("signing_key_mismatch"),
+            _ => None,
+        }
+    }
+}
+
+/// What a tally request returned.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TallyOutcome {
+    /// The session had already been tallied: the stored result, and no
+    /// passphrase was asked for or used.
+    Existing(StoredTally),
+    /// The tally was computed and stored just now (unpublished).
+    Computed(StoredTally),
+}
+
+/// Loads both keys, counts, signs, and drops both keys; returns what the
+/// store writes. Synchronous on purpose (see the module note).
+///
+/// Order: both keys load first, then the election key must equal the
+/// election's registered public key, and only then is any ballot opened. The
+/// signing key is checked against the imported public key by
+/// [`assemble`](crate::evidence::assemble), which signs nothing on a mismatch.
+///
+/// # Errors
+///
+/// A key that cannot be loaded, a key that does not match, or anything
+/// [`assemble`](crate::evidence::assemble) refuses. Nothing is written here.
+pub fn compute_tally(
+    facts: &EvidenceFacts,
+    key_dir: &Path,
+    passphrase: &str,
+    binary_hash: &str,
+) -> Result<TallyWrite, TallyError> {
+    let election = load_election_secret(key_dir, passphrase)?;
+    let signing = load_signing_key(key_dir, passphrase)?;
+    if election.public_key().as_bytes().as_slice() != facts.election_public_key.as_slice() {
+        return Err(TallyError::ElectionKeyMismatch);
+    }
+    let session_id = u64::try_from(facts.session_id).map_err(|_| AssembleError::OutOfRange)?;
+    let nominees = facts
+        .candidates
+        .iter()
+        .map(|(id, _)| u64::try_from(*id).map_err(|_| AssembleError::OutOfRange))
+        .collect::<Result<Vec<_>, _>>()?;
+    let record = count_ballots(&facts.ballots, &election, session_id, &nominees);
+    drop(election);
+    // A session that passed R2 has no uncommitted spool record.
+    let package = assemble(facts, record, 0, binary_hash, &signing)?;
+    drop(signing);
+    Ok(tally_write(&package))
+}
+
+/// Runs the tally of one closed session for the operator.
+///
+/// 1. A session that already has a stored tally returns it and asks for
+///    nothing (`Existing`).
+/// 2. Otherwise the session must be closed and not voided, and R1 to R3 must
+///    pass (each run writes its `reconciliation` audit entry). Only then is
+///    the passphrase limiter consulted and the passphrase used.
+/// 3. A wrong passphrase counts one failure against 5 per 15 minutes. Every
+///    refusal that involves the key stick writes one `key_load_failed` audit
+///    entry with a fixed reason and the session number, and changes nothing
+///    else.
+/// 4. The keys are loaded, used and dropped on one blocking thread
+///    ([`compute_tally`]); the store write follows with no key in scope.
+///
+/// `spool` is [`SpoolState::EMPTY`] until the batch writer exists (M6.6).
+///
+/// # Errors
+///
+/// See [`TallyError`]. On any error nothing but the audit entries named
+/// above has been written.
+pub async fn run_tally(
+    store: &Store,
+    limiter: &SlidingWindowLimiter,
+    key_dir: PathBuf,
+    passphrase: Zeroizing<String>,
+    session_id: i64,
+    binary_hash: String,
+) -> Result<TallyOutcome, TallyError> {
+    if let Some(stored) = store
+        .stored_tally(session_id)
+        .await
+        .map_err(TallyError::Store)?
+    {
+        return Ok(TallyOutcome::Existing(stored));
+    }
+
+    // Read once only to refuse an unknown, open or voided session before the
+    // reconciliation writes anything about it.
+    let not_ready = |error: StoreError| match error {
+        StoreError::InvalidReference(reason) => TallyError::NotReady(reason),
+        other => TallyError::Store(other),
+    };
+    store.evidence_facts(session_id).await.map_err(not_ready)?;
+
+    let reconciliation = store
+        .reconcile_session(session_id, SpoolState::EMPTY)
+        .await
+        .map_err(TallyError::Store)?;
+    if !reconciliation.allows_tally() {
+        return Err(TallyError::NotReconciled(Box::new(reconciliation)));
+    }
+    // Read again after the run, so the audit slice inside the package ends
+    // with the `reconciliation` entry that cleared this tally.
+    let facts = store.evidence_facts(session_id).await.map_err(not_ready)?;
+
+    limiter
+        .check_at(PASSPHRASE_LIMIT_KEY, Instant::now())
+        .map_err(TallyError::Locked)?;
+
+    let computed = tokio::task::spawn_blocking(move || {
+        compute_tally(&facts, &key_dir, &passphrase, &binary_hash)
+    })
+    .await
+    .map_err(|_| TallyError::TaskFailed)?;
+
+    let write = match computed {
+        Ok(write) => write,
+        Err(error) => {
+            if matches!(error, TallyError::Key(KeyLoadError::Decrypt)) {
+                limiter.record_failure_at(PASSPHRASE_LIMIT_KEY, Instant::now());
+            }
+            if let Some(reason) = error.key_refusal_reason() {
+                store
+                    .append_audit(
+                        "operator",
+                        "key_load_failed",
+                        &format!("purpose=tally; session={session_id}; reason={reason}"),
+                    )
+                    .await
+                    .map_err(TallyError::Store)?;
+            }
+            return Err(error);
+        }
+    };
+
+    store
+        .record_tally(session_id, write)
+        .await
+        .map_err(TallyError::Store)?;
+    let stored = store
+        .stored_tally(session_id)
+        .await
+        .map_err(TallyError::Store)?
+        .ok_or_else(|| TallyError::NotReady("the tally was not stored".to_owned()))?;
+    Ok(TallyOutcome::Computed(stored))
 }
 
 #[cfg(test)]
@@ -182,5 +406,282 @@ mod tests {
         let tally = count_ballots(&[], &secret(), SESSION, &[7, 8]);
         assert_eq!(tally.votes, BTreeMap::from([(7, 0), (8, 0)]));
         assert_eq!((tally.abstain, tally.invalid), (0, 0));
+    }
+
+    use ed25519_dalek::SigningKey;
+    use election_core::audit::{AuditRecord, GENESIS_HASH, entry_hash};
+    use election_core::{merkle, session::Stage};
+
+    use crate::keys::{decrypt_with_passphrase, encrypt_with_passphrase, parse_public_key_hex};
+
+    const FIXTURE_PASSPHRASE: &str = "test-invented-passphrase";
+    const SESSION_ID: i64 = 9;
+
+    fn binary_hash() -> String {
+        "b1".repeat(32)
+    }
+
+    fn fixture_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+    }
+
+    fn fixture_pub(name: &str) -> [u8; 32] {
+        parse_public_key_hex(&std::fs::read_to_string(fixture_dir().join(name)).unwrap()).unwrap()
+    }
+
+    fn sealed_to_fixture(choice: Choice, tag: u8) -> SealedBallot {
+        let key = crypto_box::PublicKey::from(fixture_pub("election.pub"));
+        let plaintext = ballot::encode(SESSION, choice, &[tag; PADDING_LEN]);
+        SealedBallot {
+            inclusion_hash: ballot::inclusion_hash(&[tag; ballot::INCLUSION_CODE_LEN]),
+            sealed_payload: key.seal(&mut OsRng, &plaintext).unwrap(),
+        }
+    }
+
+    fn chain(count: usize) -> Vec<AuditRecord> {
+        let mut records = Vec::new();
+        let mut prev = GENESIS_HASH.to_owned();
+        for i in 0..count {
+            let at = format!("2026-12-06T08:00:{i:02}Z");
+            let detail = format!("n={i}");
+            let hash = entry_hash(&prev, &at, "system", "step", &detail);
+            records.push(AuditRecord {
+                id: i64::try_from(i).unwrap() + 1,
+                at,
+                actor: "system".to_owned(),
+                action: "step".to_owned(),
+                detail,
+                prev_hash: prev,
+                hash: hash.clone(),
+            });
+            prev = hash;
+        }
+        records
+    }
+
+    /// Facts for a sealed session whose ballots are sealed to the fixture
+    /// election key: nominee 1 twice, nominee 2 once, one abstention and one
+    /// block of garbage.
+    fn fixture_facts() -> EvidenceFacts {
+        let mut ballots = vec![
+            sealed_to_fixture(Choice::Nominee(1), 1),
+            sealed_to_fixture(Choice::Nominee(1), 2),
+            sealed_to_fixture(Choice::Nominee(2), 3),
+            sealed_to_fixture(Choice::Abstain, 4),
+            SealedBallot {
+                inclusion_hash: ballot::inclusion_hash(&[5_u8; ballot::INCLUSION_CODE_LEN]),
+                sealed_payload: vec![0_u8; ballot::SEALED_LEN],
+            },
+        ];
+        ballots.sort_by_key(|b| b.inclusion_hash);
+        let root = merkle::root_of_ballots(
+            ballots
+                .iter()
+                .map(|b| (&b.inclusion_hash, b.sealed_payload.as_slice())),
+        );
+        EvidenceFacts {
+            election_id: 1,
+            election_name: "Invented Election".to_owned(),
+            election_public_key: fixture_pub("election.pub").to_vec(),
+            signing_public_key_hex: Some(hex::encode(fixture_pub("signing.pub"))),
+            position_id: 4,
+            position_title: "Youth President".to_owned(),
+            session_id: SESSION_ID,
+            stage: Stage::One,
+            roll_hash: "1".repeat(64),
+            registered_count: 10,
+            candidates: vec![
+                (1, "Ana Invented".to_owned()),
+                (2, "Ben Invented".to_owned()),
+            ],
+            participation: 5,
+            ballots,
+            recorded_root: Some(root),
+            audit: chain(3),
+        }
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|window| window == needle)
+    }
+
+    #[test]
+    fn compute_tally_with_the_fixture_keys_gives_the_exact_counts() {
+        let write = compute_tally(
+            &fixture_facts(),
+            &fixture_dir(),
+            FIXTURE_PASSPHRASE,
+            &binary_hash(),
+        )
+        .unwrap();
+        assert_eq!(write.counts_json, r#"{"1":2,"2":1,"abstain":1,"invalid":1}"#);
+        assert_eq!(write.votes_total, 3);
+        assert_eq!(write.abstain, 1);
+        assert_eq!(write.invalid, 1);
+        assert_eq!(write.signature.len(), 64);
+        assert_eq!(write.merkle_root.len(), 64);
+        assert!(!write.package.is_empty());
+    }
+
+    #[test]
+    fn a_wrong_passphrase_is_refused_and_named_for_the_audit() {
+        let wrong = "wrong-invented-passphrase";
+        let error = compute_tally(&fixture_facts(), &fixture_dir(), wrong, &binary_hash())
+            .err()
+            .unwrap();
+        assert!(matches!(error, TallyError::Key(KeyLoadError::Decrypt)));
+        assert_eq!(error.key_refusal_reason(), Some("bad_passphrase"));
+        assert!(!error.to_string().contains(wrong));
+        assert!(!format!("{error:?}").contains(wrong));
+    }
+
+    #[test]
+    fn a_missing_key_stick_is_refused() {
+        let empty = tempfile::tempdir().unwrap();
+        let error = compute_tally(
+            &fixture_facts(),
+            empty.path(),
+            FIXTURE_PASSPHRASE,
+            &binary_hash(),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            error,
+            TallyError::Key(KeyLoadError::FileUnreadable(_))
+        ));
+        assert_eq!(error.key_refusal_reason(), Some("key_file_unreadable"));
+    }
+
+    #[test]
+    fn an_election_key_that_does_not_match_the_election_is_refused() {
+        let mut facts = fixture_facts();
+        facts.election_public_key = vec![5_u8; 32];
+        let error = compute_tally(&facts, &fixture_dir(), FIXTURE_PASSPHRASE, &binary_hash())
+            .err()
+            .unwrap();
+        assert!(matches!(error, TallyError::ElectionKeyMismatch));
+        assert_eq!(error.key_refusal_reason(), Some("election_key_mismatch"));
+    }
+
+    #[test]
+    fn a_signing_key_that_is_not_the_imported_one_signs_nothing() {
+        let mut facts = fixture_facts();
+        facts.signing_public_key_hex = Some("07".repeat(32));
+        let error = compute_tally(&facts, &fixture_dir(), FIXTURE_PASSPHRASE, &binary_hash())
+            .err()
+            .unwrap();
+        assert!(matches!(
+            error,
+            TallyError::Assemble(AssembleError::SigningKeyMismatch)
+        ));
+        assert_eq!(error.key_refusal_reason(), Some("signing_key_mismatch"));
+
+        facts.signing_public_key_hex = None;
+        let error = compute_tally(&facts, &fixture_dir(), FIXTURE_PASSPHRASE, &binary_hash())
+            .err()
+            .unwrap();
+        assert!(matches!(
+            error,
+            TallyError::Assemble(AssembleError::SigningKeyNotImported)
+        ));
+        assert_eq!(error.key_refusal_reason(), None);
+    }
+
+    #[test]
+    fn neither_key_nor_passphrase_appears_in_the_output() {
+        let dir = fixture_dir();
+        let facts = fixture_facts();
+        let write = compute_tally(&facts, &dir, FIXTURE_PASSPHRASE, &binary_hash()).unwrap();
+        let mut seeds = Vec::new();
+        for file in ["election.key.age", "signing.key.age"] {
+            let encrypted = std::fs::read(dir.join(file)).unwrap();
+            let seed = decrypt_with_passphrase(&encrypted, FIXTURE_PASSPHRASE).unwrap();
+            assert_eq!(seed.len(), 32);
+            seeds.push(seed);
+        }
+        let outputs: Vec<&[u8]> = vec![
+            write.counts_json.as_bytes(),
+            write.package.as_slice(),
+            write.merkle_root.as_bytes(),
+        ];
+        for seed in &seeds {
+            let seed_hex = hex::encode(seed);
+            for output in &outputs {
+                assert!(!contains(output, seed));
+                assert!(!contains(output, seed_hex.as_bytes()));
+            }
+        }
+        for output in &outputs {
+            assert!(!contains(output, FIXTURE_PASSPHRASE.as_bytes()));
+        }
+        // The key seeds really derive the fixture public keys, so the scan
+        // above looked for the right bytes.
+        let signing_seed: [u8; 32] = seeds[1].clone().try_into().unwrap();
+        let derived = SigningKey::from_bytes(&signing_seed).verifying_key();
+        assert_eq!(derived.to_bytes(), fixture_pub("signing.pub"));
+    }
+
+    #[test]
+    fn a_short_key_file_is_refused_before_any_ballot_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let short = encrypt_with_passphrase(&[1_u8; 31], FIXTURE_PASSPHRASE).unwrap();
+        std::fs::write(dir.path().join("election.key.age"), &short).unwrap();
+        std::fs::write(dir.path().join("signing.key.age"), &short).unwrap();
+        let error = compute_tally(
+            &fixture_facts(),
+            dir.path(),
+            FIXTURE_PASSPHRASE,
+            &binary_hash(),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(error, TallyError::Key(KeyLoadError::BadLength)));
+    }
+
+    #[test]
+    fn the_passphrase_limiter_locks_at_five_failures() {
+        let limiter = passphrase_limiter();
+        let now = Instant::now();
+        for _ in 0..4 {
+            limiter.record_failure_at(PASSPHRASE_LIMIT_KEY, now);
+        }
+        assert!(limiter.check_at(PASSPHRASE_LIMIT_KEY, now).is_ok());
+        limiter.record_failure_at(PASSPHRASE_LIMIT_KEY, now);
+        assert!(limiter.check_at(PASSPHRASE_LIMIT_KEY, now).is_err());
+        // The window and cool-off are 15 minutes (decision 3).
+        let later = now + PASSPHRASE_COOL_OFF + Duration::from_secs(1);
+        assert!(limiter.check_at(PASSPHRASE_LIMIT_KEY, later).is_ok());
+    }
+
+    #[tokio::test]
+    async fn run_tally_refuses_an_unknown_session_before_asking_for_the_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let limiter = passphrase_limiter();
+        let error = run_tally(
+            &store,
+            &limiter,
+            fixture_dir(),
+            Zeroizing::new(FIXTURE_PASSPHRASE.to_owned()),
+            404,
+            binary_hash(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(&error, TallyError::NotReady(reason) if reason == "unknown session"));
+        // No key audit entry and no limiter failure for a session that was
+        // never ready.
+        assert!(
+            store
+                .audit_entries()
+                .await
+                .unwrap()
+                .iter()
+                .all(|entry| entry.action != "key_load_failed")
+        );
+        let now = Instant::now();
+        assert!(limiter.check_at(PASSPHRASE_LIMIT_KEY, now).is_ok());
     }
 }

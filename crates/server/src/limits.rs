@@ -72,7 +72,7 @@ impl KeyState {
 
 /// Sliding-window failure counter with cool-off and a bounded key table.
 #[derive(Clone)]
-pub(crate) struct SlidingWindowLimiter {
+pub struct SlidingWindowLimiter {
     max_failures: usize,
     window: Duration,
     cool_off: Duration,
