@@ -62,6 +62,68 @@ pub struct AdminSettings {
     pub approve_enrollments: bool,
 }
 
+/// A roll voter record with its database ID and election ID.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VoterRecord {
+    pub id: i64,
+    pub election_id: i64,
+    pub voter: Voter,
+}
+
+/// A staged field correction collected during enrollment before the PIN commit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StagedCorrection {
+    pub field: String,
+    pub old_value: Option<String>,
+    pub new_value: Option<String>,
+}
+
+/// A stored voter device credential record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeviceRecord {
+    pub id: i64,
+    pub election_id: i64,
+    pub voter_id: i64,
+    pub token_hash: String,
+    pub pin_hash: String,
+    pub failed_attempts: i64,
+    pub locked_at: Option<String>,
+    pub enrolled_at: String,
+    pub status: String,
+    pub revoked_reason: Option<String>,
+    pub label: String,
+}
+
+/// Outcome of recording a PIN verification attempt on a device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PinAttemptResult {
+    Unlocked,
+    WrongPin { failed_attempts: i64, locked: bool },
+}
+
+/// One row in the operator's enrollment list.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnrollmentListRow {
+    pub device_id: i64,
+    pub voter_id: i64,
+    pub voter_name: String,
+    pub section: String,
+    pub enrolled_at: String,
+    pub label: String,
+    pub status: String,
+    pub failed_attempts: i64,
+    pub locked_at: Option<String>,
+    pub revoked_reason: Option<String>,
+}
+
+/// Summary and rows for `/operator/elections/{id}/enrollments`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnrollmentListSummary {
+    pub enrolled_count: usize,
+    pub roll_count: usize,
+    pub rows: Vec<EnrollmentListRow>,
+}
+
 /// A voter-reported roll correction in the operator queue.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CorrectionRecord {
@@ -269,6 +331,14 @@ impl Store {
                 }
             })
             .collect())
+    }
+
+    /// Returns the one live election (`registration` or `open`) served to voters, if any.
+    pub async fn voter_election(&self) -> Result<Option<ElectionSummary>, StoreError> {
+        let elections = self.elections().await?;
+        Ok(elections
+            .into_iter()
+            .find(|e| e.status == "registration" || e.status == "open"))
     }
 
     /// Creates the one operator account. The password hash is an Argon2id PHC
@@ -910,9 +980,326 @@ impl Store {
             .import_election_public_key(election_id, public_key)
             .await
     }
+
+    /// Finds a voter in `election_id` by normalized license number.
+    pub async fn find_voter_by_license(
+        &self,
+        election_id: i64,
+        normalized_license: &str,
+    ) -> Result<Option<VoterRecord>, StoreError> {
+        self.query_voter(
+            "SELECT v.id, v.election_id, v.first_name, v.middle_name, v.last_name,
+                    v.license_number, v.birth_date, v.sex, d.name AS district, s.name AS section,
+                    l.name AS license_level
+             FROM voters v
+             JOIN districts d ON d.id = v.district_id
+             JOIN sections s ON s.id = v.section_id
+             LEFT JOIN license_levels l ON l.id = v.license_level_id
+             WHERE v.election_id = ? AND v.license_number = ?",
+            election_id,
+            Some(normalized_license),
+        )
+        .await
+    }
+
+    /// Loads a voter by primary key.
+    pub async fn voter_by_id(&self, voter_id: i64) -> Result<Option<VoterRecord>, StoreError> {
+        self.query_voter(
+            "SELECT v.id, v.election_id, v.first_name, v.middle_name, v.last_name,
+                    v.license_number, v.birth_date, v.sex, d.name AS district, s.name AS section,
+                    l.name AS license_level
+             FROM voters v
+             JOIN districts d ON d.id = v.district_id
+             JOIN sections s ON s.id = v.section_id
+             LEFT JOIN license_levels l ON l.id = v.license_level_id
+             WHERE v.id = ?",
+            voter_id,
+            None,
+        )
+        .await
+    }
+
+    async fn query_voter(
+        &self,
+        sql: &'static str,
+        first_bind: i64,
+        second_bind: Option<&str>,
+    ) -> Result<Option<VoterRecord>, StoreError> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            id: i64,
+            election_id: i64,
+            first_name: String,
+            middle_name: Option<String>,
+            last_name: String,
+            license_number: String,
+            birth_date: String,
+            sex: String,
+            district: String,
+            section: String,
+            license_level: Option<String>,
+        }
+        let q = sqlx::query_as::<_, Row>(sql).bind(first_bind);
+        let q = if let Some(lic) = second_bind {
+            q.bind(lic)
+        } else {
+            q
+        };
+        let row = q.fetch_optional(&self.main_read).await?;
+        Ok(row.map(|r| VoterRecord {
+            id: r.id,
+            election_id: r.election_id,
+            voter: Voter {
+                first_name: r.first_name,
+                middle_name: r.middle_name,
+                last_name: r.last_name,
+                license_number: r.license_number,
+                birth_date: r.birth_date,
+                sex: r.sex,
+                district: r.district,
+                section: r.section,
+                license_level: r.license_level,
+            },
+        }))
+    }
+
+    /// Lists field names that currently have a pending correction for `voter_id`.
+    pub async fn pending_correction_fields(
+        &self,
+        voter_id: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT field FROM voter_corrections WHERE voter_id = ? AND status = 'pending'",
+        )
+        .bind(voter_id)
+        .fetch_all(&self.main_read)
+        .await?;
+        Ok(rows.into_iter().map(|(f,)| f).collect())
+    }
+
+    /// Returns true if `voter_id` already has a live (`active` or `pending_approval`) device.
+    pub async fn has_live_device(&self, voter_id: i64) -> Result<bool, StoreError> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM devices WHERE voter_id = ? AND status IN ('active', 'pending_approval') LIMIT 1",
+        )
+        .bind(voter_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        Ok(row.is_some())
+    }
+
+    /// Returns true if `normalized_license` is already used by another voter in `election_id`.
+    pub async fn license_exists_in_election(
+        &self,
+        election_id: i64,
+        normalized_license: &str,
+        exclude_voter_id: i64,
+    ) -> Result<bool, StoreError> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM voters WHERE election_id = ? AND license_number = ? AND id <> ? LIMIT 1",
+        )
+        .bind(election_id)
+        .bind(normalized_license)
+        .bind(exclude_voter_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        Ok(row.is_some())
+    }
+
+    /// Looks up a device by its SHA-256 token hash.
+    pub async fn device_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<DeviceRecord>, StoreError> {
+        self.query_device(
+            "SELECT id, election_id, voter_id, token_hash, pin_hash, failed_attempts,
+                    locked_at, enrolled_at, status, revoked_reason, label
+             FROM devices WHERE token_hash = ?",
+            None,
+            Some(token_hash),
+        )
+        .await
+    }
+
+    /// Looks up a device by primary key.
+    pub async fn device_by_id(&self, device_id: i64) -> Result<Option<DeviceRecord>, StoreError> {
+        self.query_device(
+            "SELECT id, election_id, voter_id, token_hash, pin_hash, failed_attempts,
+                    locked_at, enrolled_at, status, revoked_reason, label
+             FROM devices WHERE id = ?",
+            Some(device_id),
+            None,
+        )
+        .await
+    }
+
+    async fn query_device(
+        &self,
+        sql: &'static str,
+        id_bind: Option<i64>,
+        hash_bind: Option<&str>,
+    ) -> Result<Option<DeviceRecord>, StoreError> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            id: i64,
+            election_id: i64,
+            voter_id: i64,
+            token_hash: String,
+            pin_hash: String,
+            failed_attempts: i64,
+            locked_at: Option<String>,
+            enrolled_at: String,
+            status: String,
+            revoked_reason: Option<String>,
+            label: String,
+        }
+        let q = sqlx::query_as::<_, Row>(sql);
+        let q = match (id_bind, hash_bind) {
+            (Some(id), _) => q.bind(id),
+            (None, Some(h)) => q.bind(h),
+            (None, None) => unreachable!("query_device requires one bind"),
+        };
+        let row = q.fetch_optional(&self.main_read).await?;
+        Ok(row.map(|r| DeviceRecord {
+            id: r.id,
+            election_id: r.election_id,
+            voter_id: r.voter_id,
+            token_hash: r.token_hash,
+            pin_hash: r.pin_hash,
+            failed_attempts: r.failed_attempts,
+            locked_at: r.locked_at,
+            enrolled_at: r.enrolled_at,
+            status: r.status,
+            revoked_reason: r.revoked_reason,
+            label: r.label,
+        }))
+    }
+
+    /// Commits a voter's device enrollment and any staged corrections in one writer transaction.
+    /// Returns the assigned device status (`"active"` or `"pending_approval"`).
+    pub async fn enroll_device(
+        &self,
+        election_id: i64,
+        voter_id: i64,
+        token_hash: &str,
+        pin_hash: &str,
+        label: &str,
+        corrections: Vec<StagedCorrection>,
+    ) -> Result<String, StoreError> {
+        self.writer
+            .enroll_device(
+                election_id,
+                voter_id,
+                token_hash,
+                pin_hash,
+                label,
+                corrections,
+            )
+            .await
+    }
+
+    /// Records the result of a PIN verification attempt on an active, unlocked device.
+    pub async fn record_pin_attempt(
+        &self,
+        device_id: i64,
+        success: bool,
+    ) -> Result<PinAttemptResult, StoreError> {
+        self.writer.record_pin_attempt(device_id, success).await
+    }
+
+    /// Lists all enrolled devices and counts for the operator enrollments page.
+    pub async fn list_enrollments(
+        &self,
+        election_id: i64,
+    ) -> Result<EnrollmentListSummary, StoreError> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            device_id: i64,
+            voter_id: i64,
+            first_name: String,
+            middle_name: Option<String>,
+            last_name: String,
+            section: String,
+            enrolled_at: String,
+            label: String,
+            status: String,
+            failed_attempts: i64,
+            locked_at: Option<String>,
+            revoked_reason: Option<String>,
+        }
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT d.id AS device_id, d.voter_id, v.first_name, v.middle_name, v.last_name,
+                    s.name AS section, d.enrolled_at, d.label, d.status,
+                    d.failed_attempts, d.locked_at, d.revoked_reason
+             FROM devices d
+             JOIN voters v ON v.id = d.voter_id
+             JOIN sections s ON s.id = v.section_id
+             WHERE d.election_id = ?
+             ORDER BY d.id DESC",
+        )
+        .bind(election_id)
+        .fetch_all(&self.main_read)
+        .await?;
+
+        let (roll_count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM voters WHERE election_id = ?")
+                .bind(election_id)
+                .fetch_one(&self.main_read)
+                .await?;
+        let (enrolled_count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM devices
+             WHERE election_id = ? AND status IN ('active', 'pending_approval')",
+        )
+        .bind(election_id)
+        .fetch_one(&self.main_read)
+        .await?;
+
+        let rows = rows
+            .into_iter()
+            .map(|r| {
+                let voter_name = match r.middle_name.as_deref().filter(|m| !m.trim().is_empty()) {
+                    Some(mid) => format!("{} {} {}", r.first_name, mid, r.last_name),
+                    None => format!("{} {}", r.first_name, r.last_name),
+                };
+                EnrollmentListRow {
+                    device_id: r.device_id,
+                    voter_id: r.voter_id,
+                    voter_name,
+                    section: r.section,
+                    enrolled_at: r.enrolled_at,
+                    label: r.label,
+                    status: r.status,
+                    failed_attempts: r.failed_attempts,
+                    locked_at: r.locked_at,
+                    revoked_reason: r.revoked_reason,
+                }
+            })
+            .collect();
+
+        Ok(EnrollmentListSummary {
+            enrolled_count: usize::try_from(enrolled_count).unwrap_or(0),
+            roll_count: usize::try_from(roll_count).unwrap_or(0),
+            rows,
+        })
+    }
+
+    /// Approves a `pending_approval` device.
+    pub async fn approve_device(&self, device_id: i64) -> Result<(), StoreError> {
+        self.writer.approve_device(device_id).await
+    }
+
+    /// Revokes a device with a typed reason.
+    pub async fn revoke_device(&self, device_id: i64, reason: &str) -> Result<(), StoreError> {
+        self.writer.revoke_device(device_id, reason).await
+    }
+
+    /// Clears PIN lockout and failed attempt count on a non-revoked device.
+    pub async fn clear_device_lockout(&self, device_id: i64) -> Result<(), StoreError> {
+        self.writer.clear_device_lockout(device_id).await
+    }
 }
 
-pub(crate) fn parse_civil_date(raw: &str) -> Result<election_core::domain::CivilDate, StoreError> {
+pub fn parse_civil_date(raw: &str) -> Result<election_core::domain::CivilDate, StoreError> {
     let parts: Vec<&str> = raw.split('-').collect();
     if parts.len() != 3 {
         return Err(StoreError::InvalidReference(

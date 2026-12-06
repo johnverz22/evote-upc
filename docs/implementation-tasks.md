@@ -130,53 +130,53 @@ Decisions (settled here so none of them blocks work):
 15. **Device label.** A coarse label from the User-Agent by simple substring rules ("iPhone, Safari", "Android, Chrome", "Other"), at most 40 characters. The raw User-Agent is never stored.
 16. **Voting session.** M4.8 builds the unlocked voter session only (in memory, hashed 256-bit ID, 15 minutes idle). Binding an unlock to one position session and ending it after submit belong to M5.2 and M6.4.
 
-- [ ] M4.0 Foundations (new; no voter-visible behavior)
-  - [ ] Migration `0003_enrollment.sql`: `devices.label TEXT NOT NULL DEFAULT ''`; replace `devices_one_active` with a unique index on `voter_id` where status is `active` or `pending_approval`; trigger on `devices` insert rejecting a voter from another election; trigger making `election_id`, `voter_id`, `token_hash` and `pin_hash` immutable and `revoked` final; partial unique index `voter_corrections_one_pending` on `(voter_id, field)` where status is `pending`
-  - [ ] `election-core::pin`: `validate_pin(pin, birth_date)` per decision 8, with the exhaustive test and a property test that an accepted PIN is always 4 ASCII digits
-  - [ ] `Store::voter_election()` resolves the one live election; moving a second election into `registration` is refused with a clear error (add to the M3.3 transition if missing)
-  - [ ] `ClientIp` extractor from the peer address; `main.rs` serves with connect info; forwarded headers ignored and documented
-  - [ ] `server::limits`: sliding-window counters with cool-off, an injectable clock, the decision 4 table as constants, bounded memory
-  - [ ] Voter pages (`/`, `/enroll*`, `/vote*`) send `Cache-Control: no-store`; a test shows voter GET pages receive the CSRF cookie
-  - [ ] Write decisions 4 to 6 and 9 to 12 into plan section 5.2 so the plan stays the source of truth
-  - [ ] Tests: migration applies to a copy of a 0002 database; each trigger and index rejects its violation; limiter threshold, window aging, cool-off end, success clears nothing, memory cap fails closed
-- [ ] M4.1 Match on license number and birthdate with one generic failure message
-  - [ ] `GET/POST /enroll`; the landing page sends voters here, or to `/vote` when a valid credential is present
-  - [ ] Normalize the license with `roll::normalize_license`; parse the birthdate as `YYYY-MM-DD` with the shared date parser; compare against the roll of the live election only
-  - [ ] Failure, unknown license, wrong or malformed birthdate and empty input all give the same status and body
-  - [ ] Success with a live device already present shows "already enrolled, see the operator"; otherwise issue the ticket (decision 6) and redirect to `/enroll/confirm`
-  - [ ] Tests: wrong license and wrong birthdate responses are byte-identical apart from the CSRF token; draft and closed elections refuse; a voter of another election never matches; the logs contain no license number or birthdate
-- [ ] M4.2 Rate limits per IP, license number and globally; cool-off
-  - [ ] Wire the three match limiters from decision 4; a blocked request gets 429, `Retry-After` and one message
-  - [ ] Tests with the test clock: the sixth failure on one license is blocked even with the correct birthdate; an unknown license locks the same way as a real one; per-IP and global limits trip and recover; a success does not clear a counter; the cool-off ends on time
-- [ ] M4.3 Confirm record; edits become pending corrections
-  - [ ] `GET/POST /enroll/confirm`: show name, license number, birthdate, sex, district and section from the roll; "Confirm" or "Save changes and continue"
-  - [ ] Validate edits with the shared M2.2 rules on a candidate record, check district and section against the reference lists, and refuse a license number already used in the election
-  - [ ] Stage only changed fields as `(field, old, new)` in the ticket; fields with a pending correction are read-only with the "awaiting approval" note; the roll value stays in use everywhere
-  - [ ] Tests: unchanged confirm stages nothing; each field edit stages one row; invalid edits show reasons; a duplicate license is refused; a pending field cannot be edited again; nothing is written to `voter_corrections` before the PIN step
-- [ ] M4.4 4 digit PIN, obvious PINs rejected, Argon2id hashing
-  - [ ] `GET/POST /enroll/pin`: PIN twice; refuse a mismatch, non-digits and any `validate_pin` rejection with one message
-  - [ ] `PinHasher` with the semaphore and 503 rule from decision 9; the hash is held in the ticket and handed to M4.5
-  - [ ] Tests: a PIN verifies against its own hash and not another; a malformed stored hash never matches; the stored string is Argon2id PHC; load shedding returns 503 with `Retry-After`
-- [ ] M4.5 `CredentialStore` trait and cookie implementation; hash only; bound to election; 14-day cap (P5.3, S6)
-  - [ ] `CredentialStore` trait (`read`, `issue`, `clear`) and `CookieCredentialStore` for `evote_device`, with the project's cookie settings
-  - [ ] `Store::enroll_device`, one writer transaction: re-check election state and voter, refuse a live device, insert the staged corrections, insert the device (`pending_approval` when the `approve_enrollments` setting is on, otherwise `active`) with its label, write the `device_enrolled` audit entry
-  - [ ] `authenticate_device` returns a sealed outcome (valid, pending approval, locked, revoked, expired, wrong election, unknown); the 14-day cap uses an injected clock
-  - [ ] Confirmation page `/enroll/done` says enrolled or waiting for approval, and tells the voter to keep one normal browser and not clear site data (the spec's cookie-loss remedy)
-  - [ ] Tests: only the SHA-256 of the secret is in the database; cookie is HttpOnly and SameSite=Strict; a credential from another election is refused and its cookie cleared; the 14-day cap and closed election refuse; a forced failure while inserting corrections leaves no device; the ticket cannot be reused
-- [ ] M4.6 One active device; lockout after five wrong PINs; per-device, IP, voter and global limits
-  - [ ] Service function `unlock_attempt(device, pin)`: refuses locked and non-active devices before hashing, takes the per-device single-flight lock, then records the result through `Store::record_pin_attempt`
-  - [ ] Five wrong PINs lock the device and write `device_locked`; a correct PIN resets the count; the PIN limiters from decision 4 are applied
-  - [ ] Tests: the fifth wrong PIN locks and the sixth correct one is still refused; parallel attempts cannot exceed five; a second enrollment for an enrolled voter is refused at match and inside the commit; the lockout survives a store reopen
-- [ ] M4.7 Enrollment list: revoke, approve (optional setting), clear lockout
-  - [ ] `GET /operator/elections/{id}/enrollments`: time, device label, voter name and section, status (active, pending, locked, revoked), failed attempts; count of enrolled against the roll
-  - [ ] Revoke (typed reason), approve and clear lockout, each one writer transaction with its audit entry; revoked is final; actions refused on a closed election
-  - [ ] A revoked voter can enroll again; a live voter session for a revoked device stops on its next request
-  - [ ] Tests: each action changes only its row and writes one audit entry; revoke without a reason is refused; approve activates a pending device and respects the one-live index; the page needs the operator session
-- [ ] M4.8 PIN unlock and voting session with 15-minute idle expiry
-  - [ ] `VoterSessionStore` (in memory, hashed 256-bit ID, 15 minutes idle, rotated at unlock, cleared on restart) and the `evote_voter` cookie
-  - [ ] `GET/POST /vote/unlock`: needs a valid device credential, shows pending, locked and revoked states, calls `unlock_attempt`; `/vote` shows "No position is open" until M5 and M6
-  - [ ] Guard on `/vote/*` that re-reads the device on every request, so revoke, lockout and close act at once
-  - [ ] Tests: idle expiry with the test clock; session ID changes at unlock; a session never works with another device; a revoked device loses its session immediately; a restart clears sessions
+- [x] M4.0 Foundations (new; no voter-visible behavior)
+  - [x] Migration `0003_enrollment.sql`: `devices.label TEXT NOT NULL DEFAULT ''`; replace `devices_one_active` with a unique index on `voter_id` where status is `active` or `pending_approval`; trigger on `devices` insert rejecting a voter from another election; trigger making `election_id`, `voter_id`, `token_hash` and `pin_hash` immutable and `revoked` final; partial unique index `voter_corrections_one_pending` on `(voter_id, field)` where status is `pending`
+  - [x] `election-core::pin`: `validate_pin(pin, birth_date)` per decision 8, with the exhaustive test and a property test that an accepted PIN is always 4 ASCII digits
+  - [x] `Store::voter_election()` resolves the one live election; moving a second election into `registration` is refused with a clear error (add to the M3.3 transition if missing)
+  - [x] `ClientIp` extractor from the peer address; `main.rs` serves with connect info; forwarded headers ignored and documented
+  - [x] `server::limits`: sliding-window counters with cool-off, an injectable clock, the decision 4 table as constants, bounded memory
+  - [x] Voter pages (`/`, `/enroll*`, `/vote*`) send `Cache-Control: no-store`; a test shows voter GET pages receive the CSRF cookie
+  - [x] Write decisions 4 to 6 and 9 to 12 into plan section 5.2 so the plan stays the source of truth
+  - [x] Tests: migration applies to a copy of a 0002 database; each trigger and index rejects its violation; limiter threshold, window aging, cool-off end, success clears nothing, memory cap fails closed
+- [x] M4.1 Match on license number and birthdate with one generic failure message
+  - [x] `GET/POST /enroll`; the landing page sends voters here, or to `/vote` when a valid credential is present
+  - [x] Normalize the license with `roll::normalize_license`; parse the birthdate as `YYYY-MM-DD` with the shared date parser; compare against the roll of the live election only
+  - [x] Failure, unknown license, wrong or malformed birthdate and empty input all give the same status and body
+  - [x] Success with a live device already present shows "already enrolled, see the operator"; otherwise issue the ticket (decision 6) and redirect to `/enroll/confirm`
+  - [x] Tests: wrong license and wrong birthdate responses are byte-identical apart from the CSRF token; draft and closed elections refuse; a voter of another election never matches; the logs contain no license number or birthdate
+- [x] M4.2 Rate limits per IP, license number and globally; cool-off
+  - [x] Wire the three match limiters from decision 4; a blocked request gets 429, `Retry-After` and one message
+  - [x] Tests with the test clock: the sixth failure on one license is blocked even with the correct birthdate; an unknown license locks the same way as a real one; per-IP and global limits trip and recover; a success does not clear a counter; the cool-off ends on time
+- [x] M4.3 Confirm record; edits become pending corrections
+  - [x] `GET/POST /enroll/confirm`: show name, license number, birthdate, sex, district and section from the roll; "Confirm" or "Save changes and continue"
+  - [x] Validate edits with the shared M2.2 rules on a candidate record, check district and section against the reference lists, and refuse a license number already used in the election
+  - [x] Stage only changed fields as `(field, old, new)` in the ticket; fields with a pending correction are read-only with the "awaiting approval" note; the roll value stays in use everywhere
+  - [x] Tests: unchanged confirm stages nothing; each field edit stages one row; invalid edits show reasons; a duplicate license is refused; a pending field cannot be edited again; nothing is written to `voter_corrections` before the PIN step
+- [x] M4.4 4 digit PIN, obvious PINs rejected, Argon2id hashing
+  - [x] `GET/POST /enroll/pin`: PIN twice; refuse a mismatch, non-digits and any `validate_pin` rejection with one message
+  - [x] `PinHasher` with the semaphore and 503 rule from decision 9; the hash is held in the ticket and handed to M4.5
+  - [x] Tests: a PIN verifies against its own hash and not another; a malformed stored hash never matches; the stored string is Argon2id PHC; load shedding returns 503 with `Retry-After`
+- [x] M4.5 `CredentialStore` trait and cookie implementation; hash only; bound to election; 14-day cap (P5.3, S6)
+  - [x] `CredentialStore` trait (`read`, `issue`, `clear`) and `CookieCredentialStore` for `evote_device`, with the project's cookie settings
+  - [x] `Store::enroll_device`, one writer transaction: re-check election state and voter, refuse a live device, insert the staged corrections, insert the device (`pending_approval` when the `approve_enrollments` setting is on, otherwise `active`) with its label, write the `device_enrolled` audit entry
+  - [x] `authenticate_device` returns a sealed outcome (valid, pending approval, locked, revoked, expired, wrong election, unknown); the 14-day cap uses an injected clock
+  - [x] Confirmation page `/enroll/done` says enrolled or waiting for approval, and tells the voter to keep one normal browser and not clear site data (the spec's cookie-loss remedy)
+  - [x] Tests: only the SHA-256 of the secret is in the database; cookie is HttpOnly and SameSite=Strict; a credential from another election is refused and its cookie cleared; the 14-day cap and closed election refuse; a forced failure while inserting corrections leaves no device; the ticket cannot be reused
+- [x] M4.6 One active device; lockout after five wrong PINs; per-device, IP, voter and global limits
+  - [x] Service function `unlock_attempt(device, pin)`: refuses locked and non-active devices before hashing, takes the per-device single-flight lock, then records the result through `Store::record_pin_attempt`
+  - [x] Five wrong PINs lock the device and write `device_locked`; a correct PIN resets the count; the PIN limiters from decision 4 are applied
+  - [x] Tests: the fifth wrong PIN locks and the sixth correct one is still refused; parallel attempts cannot exceed five; a second enrollment for an enrolled voter is refused at match and inside the commit; the lockout survives a store reopen
+- [x] M4.7 Enrollment list: revoke, approve (optional setting), clear lockout
+  - [x] `GET /operator/elections/{id}/enrollments`: time, device label, voter name and section, status (active, pending, locked, revoked), failed attempts; count of enrolled against the roll
+  - [x] Revoke (typed reason), approve and clear lockout, each one writer transaction with its audit entry; revoked is final; actions refused on a closed election
+  - [x] A revoked voter can enroll again; a live voter session for a revoked device stops on its next request
+  - [x] Tests: each action changes only its row and writes one audit entry; revoke without a reason is refused; approve activates a pending device and respects the one-live index; the page needs the operator session
+- [x] M4.8 PIN unlock and voting session with 15-minute idle expiry
+  - [x] `VoterSessionStore` (in memory, hashed 256-bit ID, 15 minutes idle, rotated at unlock, cleared on restart) and the `evote_voter` cookie
+  - [x] `GET/POST /vote/unlock`: needs a valid device credential, shows pending, locked and revoked states, calls `unlock_attempt`; `/vote` shows "No position is open" until M5 and M6
+  - [x] Guard on `/vote/*` that re-reads the device on every request, so revoke, lockout and close act at once
+  - [x] Tests: idle expiry with the test clock; session ID changes at unlock; a session never works with another device; a revoked device loses its session immediately; a restart clears sessions
 
 **Done when:** a voter with a stale record enrolls, the correction waits for approval, and another election's credential is refused.
 

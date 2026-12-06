@@ -12,7 +12,10 @@ use roll::{ReferenceData, Voter, normalize_license, validate_voter};
 use sqlx::{Connection, SqliteConnection};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{AdminSettings, ElectionScope, PositionInput, StoreError, StoredVoter};
+use crate::{
+    AdminSettings, ElectionScope, PinAttemptResult, PositionInput, StagedCorrection, StoreError,
+    StoredVoter,
+};
 
 const QUEUE_CAPACITY: usize = 256;
 
@@ -171,6 +174,33 @@ enum Command {
         election_id: i64,
         public_key: Vec<u8>,
         reply: oneshot::Sender<Result<String, StoreError>>,
+    },
+    EnrollDevice {
+        election_id: i64,
+        voter_id: i64,
+        token_hash: String,
+        pin_hash: String,
+        label: String,
+        corrections: Vec<StagedCorrection>,
+        reply: oneshot::Sender<Result<String, StoreError>>,
+    },
+    RecordPinAttempt {
+        device_id: i64,
+        success: bool,
+        reply: oneshot::Sender<Result<PinAttemptResult, StoreError>>,
+    },
+    ApproveDevice {
+        device_id: i64,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    RevokeDevice {
+        device_id: i64,
+        reason: String,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    ClearDeviceLockout {
+        device_id: i64,
+        reply: oneshot::Sender<Result<(), StoreError>>,
     },
 }
 
@@ -578,6 +608,64 @@ impl WriterHandle {
         self.tx.try_send(command(reply)).map_err(map_send_error)?;
         response.await.map_err(|_| StoreError::WriterStopped)?
     }
+    pub(crate) async fn enroll_device(
+        &self,
+        election_id: i64,
+        voter_id: i64,
+        token_hash: &str,
+        pin_hash: &str,
+        label: &str,
+        corrections: Vec<StagedCorrection>,
+    ) -> Result<String, StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::EnrollDevice {
+                election_id,
+                voter_id,
+                token_hash: token_hash.to_owned(),
+                pin_hash: pin_hash.to_owned(),
+                label: label.to_owned(),
+                corrections,
+                reply,
+            })
+            .map_err(map_send_error)?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
+    }
+    pub(crate) async fn record_pin_attempt(
+        &self,
+        device_id: i64,
+        success: bool,
+    ) -> Result<PinAttemptResult, StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::RecordPinAttempt {
+                device_id,
+                success,
+                reply,
+            })
+            .map_err(map_send_error)?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
+    }
+    pub(crate) async fn approve_device(&self, device_id: i64) -> Result<(), StoreError> {
+        self.reference_command(|reply| Command::ApproveDevice { device_id, reply })
+            .await
+    }
+    pub(crate) async fn revoke_device(
+        &self,
+        device_id: i64,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        self.reference_command(|reply| Command::RevokeDevice {
+            device_id,
+            reason: reason.to_owned(),
+            reply,
+        })
+        .await
+    }
+    pub(crate) async fn clear_device_lockout(&self, device_id: i64) -> Result<(), StoreError> {
+        self.reference_command(|reply| Command::ClearDeviceLockout { device_id, reply })
+            .await
+    }
 }
 
 fn map_send_error(error: mpsc::error::TrySendError<Command>) -> StoreError {
@@ -822,6 +910,51 @@ async fn run(mut conn: SqliteConnection, mut rx: mpsc::Receiver<Command>) {
                 reply,
             } => {
                 let result = import_election_public_key(&mut conn, election_id, &public_key).await;
+                let _ = reply.send(result);
+            }
+            Command::EnrollDevice {
+                election_id,
+                voter_id,
+                token_hash,
+                pin_hash,
+                label,
+                corrections,
+                reply,
+            } => {
+                let result = enroll_device(
+                    &mut conn,
+                    election_id,
+                    voter_id,
+                    &token_hash,
+                    &pin_hash,
+                    &label,
+                    &corrections,
+                )
+                .await;
+                let _ = reply.send(result);
+            }
+            Command::RecordPinAttempt {
+                device_id,
+                success,
+                reply,
+            } => {
+                let result = record_pin_attempt(&mut conn, device_id, success).await;
+                let _ = reply.send(result);
+            }
+            Command::ApproveDevice { device_id, reply } => {
+                let result = approve_device(&mut conn, device_id).await;
+                let _ = reply.send(result);
+            }
+            Command::RevokeDevice {
+                device_id,
+                reason,
+                reply,
+            } => {
+                let result = revoke_device(&mut conn, device_id, &reason).await;
+                let _ = reply.send(result);
+            }
+            Command::ClearDeviceLockout { device_id, reply } => {
+                let result = clear_device_lockout(&mut conn, device_id).await;
                 let _ = reply.send(result);
             }
         }
@@ -1178,6 +1311,15 @@ async fn start_registration(
         .ok_or(StoreError::ElectionState)?
         .transition(EventAction::StartRegistration)
         .map_err(|_| StoreError::ElectionState)?;
+    let other_live: Option<(i64,)> = sqlx::query_as(
+        "SELECT id FROM elections WHERE status IN ('registration', 'open') AND id <> ? LIMIT 1",
+    )
+    .bind(election_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if other_live.is_some() {
+        return Err(StoreError::AnotherElectionLive);
+    }
     sqlx::query("UPDATE elections SET status = ? WHERE id = ?")
         .bind(next.as_str())
         .bind(election_id)
@@ -2757,4 +2899,321 @@ async fn import_election_public_key(
     .await?;
     tx.commit().await?;
     Ok(fingerprint)
+}
+
+async fn enroll_device(
+    conn: &mut SqliteConnection,
+    election_id: i64,
+    voter_id: i64,
+    token_hash: &str,
+    pin_hash: &str,
+    label: &str,
+    corrections: &[StagedCorrection],
+) -> Result<String, StoreError> {
+    let mut tx = conn.begin().await?;
+    let election_status: Option<(String,)> =
+        sqlx::query_as("SELECT status FROM elections WHERE id = ?")
+            .bind(election_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if !matches!(
+        election_status.as_ref().map(|r| r.0.as_str()),
+        Some("registration" | "open")
+    ) {
+        return Err(StoreError::ElectionState);
+    }
+
+    let voter_exists: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM voters WHERE id = ? AND election_id = ?")
+            .bind(voter_id)
+            .bind(election_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if voter_exists.is_none() {
+        return Err(StoreError::ElectionState);
+    }
+
+    let live_device: Option<(i64,)> = sqlx::query_as(
+        "SELECT id FROM devices WHERE voter_id = ? AND status IN ('active', 'pending_approval') LIMIT 1",
+    )
+    .bind(voter_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if live_device.is_some() {
+        return Err(StoreError::DeviceAlreadyLive);
+    }
+
+    let approve_setting: Option<(String,)> =
+        sqlx::query_as("SELECT value FROM settings WHERE key = 'approve_enrollments'")
+            .fetch_optional(&mut *tx)
+            .await?;
+    let status = if approve_setting.as_ref().is_some_and(|r| r.0 == "true") {
+        "pending_approval"
+    } else {
+        "active"
+    };
+
+    for correction in corrections {
+        let res = sqlx::query(
+            "INSERT INTO voter_corrections (voter_id, field, old_value, new_value, status)
+             VALUES (?, ?, ?, ?, 'pending')",
+        )
+        .bind(voter_id)
+        .bind(&correction.field)
+        .bind(correction.old_value.as_deref())
+        .bind(correction.new_value.as_deref())
+        .execute(&mut *tx)
+        .await;
+        if let Err(err) = res {
+            if err
+                .as_database_error()
+                .is_some_and(|e| e.is_unique_violation())
+            {
+                return Err(StoreError::InvalidReference(format!(
+                    "a correction for {} is already pending approval",
+                    correction.field
+                )));
+            }
+            return Err(err.into());
+        }
+    }
+
+    let insert_res = sqlx::query(
+        "INSERT INTO devices (election_id, voter_id, token_hash, pin_hash, enrolled_at, status, label)
+         VALUES (?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?, ?)",
+    )
+    .bind(election_id)
+    .bind(voter_id)
+    .bind(token_hash)
+    .bind(pin_hash)
+    .bind(status)
+    .bind(label)
+    .execute(&mut *tx)
+    .await;
+    let device_id = match insert_res {
+        Ok(done) => done.last_insert_rowid(),
+        Err(err)
+            if err
+                .as_database_error()
+                .is_some_and(|e| e.is_unique_violation()) =>
+        {
+            return Err(StoreError::DeviceAlreadyLive);
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    append_audit_in_tx(
+        &mut tx,
+        "voter",
+        "device_enrolled",
+        &format!(
+            "election_id={election_id}; voter_id={voter_id}; device_id={device_id}; status={status}; label={label}; corrections={}",
+            corrections.len()
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(status.to_owned())
+}
+
+async fn record_pin_attempt(
+    conn: &mut SqliteConnection,
+    device_id: i64,
+    success: bool,
+) -> Result<PinAttemptResult, StoreError> {
+    let mut tx = conn.begin().await?;
+    let row: Option<(i64, i64, String, i64, Option<String>, String)> = sqlx::query_as(
+        "SELECT election_id, voter_id, status, failed_attempts, locked_at, label
+         FROM devices WHERE id = ?",
+    )
+    .bind(device_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((election_id, voter_id, status, failed_attempts, locked_at, label)) = row else {
+        return Err(StoreError::DeviceNotFound);
+    };
+    if status == "revoked" {
+        return Err(StoreError::DeviceRevoked);
+    }
+    if status != "active" {
+        return Err(StoreError::DeviceState);
+    }
+    if locked_at.is_some() {
+        return Err(StoreError::DeviceLocked);
+    }
+
+    if success {
+        sqlx::query("UPDATE devices SET failed_attempts = 0 WHERE id = ?")
+            .bind(device_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(PinAttemptResult::Unlocked);
+    }
+
+    let next_attempts = failed_attempts + 1;
+    let locked = next_attempts >= 5;
+    if locked {
+        sqlx::query(
+            "UPDATE devices
+             SET failed_attempts = ?, locked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE id = ?",
+        )
+        .bind(next_attempts)
+        .bind(device_id)
+        .execute(&mut *tx)
+        .await?;
+        append_audit_in_tx(
+            &mut tx,
+            "system",
+            "device_locked",
+            &format!(
+                "election_id={election_id}; voter_id={voter_id}; device_id={device_id}; label={label}"
+            ),
+        )
+        .await?;
+    } else {
+        sqlx::query("UPDATE devices SET failed_attempts = ? WHERE id = ?")
+            .bind(next_attempts)
+            .bind(device_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(PinAttemptResult::WrongPin {
+        failed_attempts: next_attempts,
+        locked,
+    })
+}
+
+async fn approve_device(conn: &mut SqliteConnection, device_id: i64) -> Result<(), StoreError> {
+    let mut tx = conn.begin().await?;
+    let row: Option<(i64, i64, String, String, String)> = sqlx::query_as(
+        "SELECT d.election_id, d.voter_id, d.status, d.label, e.status
+         FROM devices d
+         JOIN elections e ON e.id = d.election_id
+         WHERE d.id = ?",
+    )
+    .bind(device_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((election_id, voter_id, status, label, election_status)) = row else {
+        return Err(StoreError::DeviceNotFound);
+    };
+    if matches!(election_status.as_str(), "closed" | "archived") {
+        return Err(StoreError::ElectionState);
+    }
+    if status != "pending_approval" {
+        return Err(StoreError::DeviceState);
+    }
+    let res = sqlx::query("UPDATE devices SET status = 'active' WHERE id = ?")
+        .bind(device_id)
+        .execute(&mut *tx)
+        .await;
+    if let Err(err) = res {
+        if err
+            .as_database_error()
+            .is_some_and(|e| e.is_unique_violation())
+        {
+            return Err(StoreError::DeviceAlreadyLive);
+        }
+        return Err(err.into());
+    }
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "device_approved",
+        &format!(
+            "election_id={election_id}; voter_id={voter_id}; device_id={device_id}; label={label}"
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn revoke_device(
+    conn: &mut SqliteConnection,
+    device_id: i64,
+    reason: &str,
+) -> Result<(), StoreError> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err(StoreError::ReasonRequired);
+    }
+    let mut tx = conn.begin().await?;
+    let row: Option<(i64, i64, String, String, String)> = sqlx::query_as(
+        "SELECT d.election_id, d.voter_id, d.status, d.label, e.status
+         FROM devices d
+         JOIN elections e ON e.id = d.election_id
+         WHERE d.id = ?",
+    )
+    .bind(device_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((election_id, voter_id, status, label, election_status)) = row else {
+        return Err(StoreError::DeviceNotFound);
+    };
+    if matches!(election_status.as_str(), "closed" | "archived") {
+        return Err(StoreError::ElectionState);
+    }
+    if status == "revoked" {
+        return Err(StoreError::DeviceRevoked);
+    }
+    sqlx::query("UPDATE devices SET status = 'revoked', revoked_reason = ? WHERE id = ?")
+        .bind(reason)
+        .bind(device_id)
+        .execute(&mut *tx)
+        .await?;
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "device_revoked",
+        &format!(
+            "election_id={election_id}; voter_id={voter_id}; device_id={device_id}; label={label}; reason={reason}"
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn clear_device_lockout(
+    conn: &mut SqliteConnection,
+    device_id: i64,
+) -> Result<(), StoreError> {
+    let mut tx = conn.begin().await?;
+    let row: Option<(i64, i64, String, String, String)> = sqlx::query_as(
+        "SELECT d.election_id, d.voter_id, d.status, d.label, e.status
+         FROM devices d
+         JOIN elections e ON e.id = d.election_id
+         WHERE d.id = ?",
+    )
+    .bind(device_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((election_id, voter_id, status, label, election_status)) = row else {
+        return Err(StoreError::DeviceNotFound);
+    };
+    if matches!(election_status.as_str(), "closed" | "archived") {
+        return Err(StoreError::ElectionState);
+    }
+    if status == "revoked" {
+        return Err(StoreError::DeviceRevoked);
+    }
+    sqlx::query("UPDATE devices SET failed_attempts = 0, locked_at = NULL WHERE id = ?")
+        .bind(device_id)
+        .execute(&mut *tx)
+        .await?;
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "device_lockout_cleared",
+        &format!(
+            "election_id={election_id}; voter_id={voter_id}; device_id={device_id}; label={label}"
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }

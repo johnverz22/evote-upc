@@ -14,17 +14,27 @@ use roll::{ExistingRoll, RowStatus, Voter, preview_import};
 use serde::Deserialize;
 use store::{ElectionScope, PositionInput, Store, StoreError};
 
+pub mod enrollment;
 pub mod keys;
+pub mod limits;
 pub mod operator;
 mod session;
+mod voter_web;
 mod web;
 
+use enrollment::{EnrollmentTicketStore, PerDeviceLocks, PinHasher, VoterSessionStore};
+use limits::RateLimiters;
 use session::{AuthenticatedOperator, SESSION_COOKIE, SessionStore};
 
 #[derive(Clone)]
-struct AppState {
-    store: Store,
-    sessions: SessionStore,
+pub(crate) struct AppState {
+    pub(crate) store: Store,
+    pub(crate) sessions: SessionStore,
+    pub(crate) limits: RateLimiters,
+    pub(crate) enroll_tickets: EnrollmentTicketStore,
+    pub(crate) pin_hasher: PinHasher,
+    pub(crate) device_locks: PerDeviceLocks,
+    pub(crate) voter_sessions: VoterSessionStore,
 }
 
 impl FromRef<AppState> for Store {
@@ -54,6 +64,11 @@ pub fn app_with_store(store: Store) -> Router {
     let state = AppState {
         store,
         sessions: SessionStore::new(),
+        limits: RateLimiters::new(),
+        enroll_tickets: EnrollmentTicketStore::new(),
+        pin_hasher: PinHasher::new(),
+        device_locks: PerDeviceLocks::new(),
+        voter_sessions: VoterSessionStore::new(),
     };
     let protected_operator = Router::new()
         .route("/operator/logout", post(logout_submit))
@@ -154,16 +169,62 @@ pub fn app_with_store(store: Store) -> Router {
             "/operator/elections/{id}/roll/import-xlsx/commit",
             post(import_excel_commit),
         )
+        .route(
+            "/operator/elections/{id}/enrollments",
+            get(voter_web::enrollments_page),
+        )
+        .route(
+            "/operator/elections/{id}/enrollments/{device_id}/approve",
+            post(voter_web::approve_enrollment),
+        )
+        .route(
+            "/operator/elections/{id}/enrollments/{device_id}/revoke",
+            post(voter_web::revoke_enrollment),
+        )
+        .route(
+            "/operator/elections/{id}/enrollments/{device_id}/clear-lockout",
+            post(voter_web::clear_enrollment_lockout),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_operator,
         ));
+
+    let protected_voter = Router::new()
+        .route("/vote", get(voter_web::vote_waiting_page))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            voter_web::require_voter_session,
+        ));
+
+    let voter_routes = Router::new()
+        .route("/", get(voter_web::voter_landing))
+        .route(
+            "/enroll",
+            get(voter_web::enroll_match_page).post(voter_web::enroll_match_submit),
+        )
+        .route(
+            "/enroll/confirm",
+            get(voter_web::enroll_confirm_page).post(voter_web::enroll_confirm_submit),
+        )
+        .route(
+            "/enroll/pin",
+            get(voter_web::enroll_pin_page).post(voter_web::enroll_pin_submit),
+        )
+        .route("/enroll/done", get(voter_web::enroll_done_page))
+        .route(
+            "/vote/unlock",
+            get(voter_web::vote_unlock_page).post(voter_web::vote_unlock_submit),
+        )
+        .merge(protected_voter)
+        .layer(middleware::from_fn(voter_web::no_store_headers));
 
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/assets/{*path}", get(asset))
         .route("/operator/login", get(login_page).post(login_submit))
         .merge(protected_operator)
+        .merge(voter_routes)
         .layer(middleware::from_fn(web::csrf))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
@@ -859,12 +920,13 @@ struct PositionForm {
     s2_seconds: i64,
 }
 
-fn store_error_response(error: StoreError, back_href: &str) -> Response {
+pub(crate) fn store_error_response(error: StoreError, back_href: &str) -> Response {
     let status = match error {
         StoreError::Busy => StatusCode::SERVICE_UNAVAILABLE,
         StoreError::DepartmentInUse
         | StoreError::PositionSessionStarted
         | StoreError::ElectionState
+        | StoreError::AnotherElectionLive
         | StoreError::OpenRequirementsNotMet(_)
         | StoreError::OpenSessionExists
         | StoreError::DuplicateNominee => StatusCode::CONFLICT,

@@ -1,0 +1,1740 @@
+//! Voter enrollment, PIN unlock, voting session guard, and operator enrollment
+//! management routes.
+
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Form,
+    extract::{ConnectInfo, FromRequestParts, Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
+    middleware::Next,
+    response::{Html, IntoResponse, Redirect, Response},
+};
+use election_core::{audit::sha256_hex, pin::validate_pin};
+use roll::{Voter, normalize_license, valid_iso_date, validate_voter};
+use serde::Deserialize;
+use store::{StagedCorrection, StoreError};
+
+use crate::{
+    AppState,
+    enrollment::{
+        CookieCredentialStore, CredentialStore, DeviceAuthOutcome, ENROLL_COOKIE,
+        PIN_BUSY_RETRY_AFTER, PinHashBusy, UnlockOutcome, VOTER_COOKIE, authenticate_device,
+        device_label, now_unix_secs, set_cookie, unlock_attempt,
+    },
+    escape_html, store_error_response, web,
+};
+
+const MATCH_ERROR_MSG: &str =
+    "We could not match those details. Check your license number and birthdate and try again.";
+const RATE_LIMIT_MSG: &str = "Too many attempts. Please wait and try again.";
+const PIN_FORM_ERROR_MSG: &str =
+    "Enter matching 4-digit PINs that avoid repeated digits, sequences, or your birthdate.";
+
+/// Extracts the client's socket IP address from `ConnectInfo<SocketAddr>`.
+///
+/// `X-Forwarded-For` and `Forwarded` headers are intentionally ignored until
+/// Caddy reverse-proxy support is added in M8.6.
+#[derive(Clone, Debug)]
+pub(crate) struct ClientIp(pub(crate) String);
+
+impl<S> FromRequestParts<S> for ClientIp
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| addr.ip().to_string())
+            .unwrap_or_else(|| "127.0.0.1".to_owned());
+        Ok(Self(ip))
+    }
+}
+
+/// Adds `Cache-Control: no-store` to voter-facing pages (`/`, `/enroll*`, `/vote*`).
+pub(crate) async fn no_store_headers(request: axum::extract::Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn too_many_requests(retry_after: Duration) -> Response {
+    let secs = retry_after.as_secs().max(1).to_string();
+    let mut headers = HeaderMap::new();
+    if let Ok(val) = HeaderValue::from_str(&secs) {
+        headers.insert(header::RETRY_AFTER, val);
+    }
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        headers,
+        web::page(
+            "Please wait",
+            &format!(
+                "<h1>Please wait</h1><p>{RATE_LIMIT_MSG}</p><p><a href=\"/enroll\">Back</a></p>"
+            ),
+        ),
+    )
+        .into_response()
+}
+
+fn service_busy() -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::RETRY_AFTER,
+        HeaderValue::from_static(PIN_BUSY_RETRY_AFTER),
+    );
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        headers,
+        web::page(
+            "Server busy",
+            "<h1>Server busy</h1><p>Please try again in a few seconds.</p>",
+        ),
+    )
+        .into_response()
+}
+
+pub(crate) async fn voter_landing(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let creds = CookieCredentialStore;
+    let secret = creds.read(&headers);
+    let live_id = match state.store.voter_election().await {
+        Ok(e) => e.map(|e| e.id),
+        Err(err) => return store_error_response(err, "/enroll"),
+    };
+    match authenticate_device(&state.store, live_id, secret.as_deref(), now_unix_secs()).await {
+        Ok(
+            DeviceAuthOutcome::Valid(_)
+            | DeviceAuthOutcome::PendingApproval(_)
+            | DeviceAuthOutcome::Locked(_),
+        ) => Redirect::to("/vote/unlock").into_response(),
+        Ok(
+            DeviceAuthOutcome::WrongElection
+            | DeviceAuthOutcome::Expired
+            | DeviceAuthOutcome::Revoked,
+        ) => {
+            let mut resp_headers = HeaderMap::new();
+            set_cookie(&mut resp_headers, creds.clear());
+            (resp_headers, Redirect::to("/enroll")).into_response()
+        }
+        Ok(DeviceAuthOutcome::Unknown) => Redirect::to("/enroll").into_response(),
+        Err(err) => store_error_response(err, "/enroll"),
+    }
+}
+
+fn render_enroll_match(election_name: &str, error: Option<&str>) -> Html<String> {
+    let err_html = error
+        .map(|msg| format!("<p role=\"alert\">{}</p>", escape_html(msg)))
+        .unwrap_or_default();
+    web::page(
+        "Voter Enrollment",
+        &format!(
+            "<h1>Voter Enrollment</h1>\
+             <p>{}</p>\
+             {err_html}\
+             <form method=\"post\" action=\"/enroll\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{{{{csrf}}}}\">\
+             <label>License number <input type=\"text\" name=\"license_number\" required autocomplete=\"off\"></label><br>\
+             <label>Birthdate (YYYY-MM-DD) <input type=\"text\" name=\"birth_date\" placeholder=\"YYYY-MM-DD\" required autocomplete=\"off\"></label><br>\
+             <button type=\"submit\">Continue</button>\
+             </form>",
+            escape_html(election_name),
+        ),
+    )
+}
+
+pub(crate) async fn enroll_match_page(State(state): State<AppState>) -> Response {
+    let live = match state.store.voter_election().await {
+        Ok(e) => e,
+        Err(err) => return store_error_response(err, "/enroll"),
+    };
+    let Some(election) = live else {
+        return web::page(
+            "Voter Enrollment",
+            "<h1>Voter Enrollment</h1><p>Enrollment is not open.</p>",
+        )
+        .into_response();
+    };
+    render_enroll_match(&election.name, None).into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MatchForm {
+    license_number: String,
+    birth_date: String,
+}
+
+pub(crate) async fn enroll_match_submit(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Form(form): Form<MatchForm>,
+) -> Response {
+    let live = match state.store.voter_election().await {
+        Ok(e) => e,
+        Err(err) => return store_error_response(err, "/enroll"),
+    };
+    let Some(election) = live else {
+        return (
+            StatusCode::FORBIDDEN,
+            web::page(
+                "Voter Enrollment",
+                "<h1>Voter Enrollment</h1><p>Enrollment is not open.</p>",
+            ),
+        )
+            .into_response();
+    };
+
+    let normalized_license = normalize_license(&form.license_number);
+    let license_hash = sha256_hex(normalized_license.as_bytes());
+    let now = Instant::now();
+    if let Err(retry_after) = state.limits.check_match_at(&client_ip, &license_hash, now) {
+        return too_many_requests(retry_after);
+    }
+
+    let birth_trimmed = form.birth_date.trim();
+    let matched_voter = if normalized_license.is_empty() || !valid_iso_date(birth_trimmed) {
+        None
+    } else {
+        match state
+            .store
+            .find_voter_by_license(election.id, &normalized_license)
+            .await
+        {
+            Ok(Some(voter)) if voter.voter.birth_date == birth_trimmed => Some(voter),
+            Ok(_) => None,
+            Err(err) => return store_error_response(err, "/enroll"),
+        }
+    };
+
+    let Some(voter) = matched_voter else {
+        state
+            .limits
+            .record_match_failure_at(&client_ip, &license_hash, now);
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            render_enroll_match(&election.name, Some(MATCH_ERROR_MSG)),
+        )
+            .into_response();
+    };
+
+    match state.store.has_live_device(voter.id).await {
+        Ok(true) => {
+            return (
+                StatusCode::CONFLICT,
+                web::page(
+                    "Already Enrolled",
+                    "<h1>Already Enrolled</h1>\
+                     <p>This voter is already enrolled, please see the operator.</p>\
+                     <p><a href=\"/enroll\">Back</a></p>",
+                ),
+            )
+                .into_response();
+        }
+        Ok(false) => {}
+        Err(err) => return store_error_response(err, "/enroll"),
+    }
+
+    let birth_date = match store::parse_civil_date(&voter.voter.birth_date) {
+        Ok(d) => d,
+        Err(err) => return store_error_response(err, "/enroll"),
+    };
+    let ticket = state
+        .enroll_tickets
+        .issue(election.id, voter.id, birth_date);
+    let mut headers = HeaderMap::new();
+    set_cookie(&mut headers, web::set_cookie_header(ENROLL_COOKIE, &ticket));
+    (headers, Redirect::to("/enroll/confirm")).into_response()
+}
+
+fn render_confirm_page(
+    voter: &Voter,
+    pending_fields: &[String],
+    errors: &[String],
+) -> Html<String> {
+    let err_html = if errors.is_empty() {
+        String::new()
+    } else {
+        let items: String = errors
+            .iter()
+            .map(|e| format!("<li>{}</li>", escape_html(e)))
+            .collect();
+        format!("<ul role=\"alert\">{items}</ul>")
+    };
+    let field_input = |name: &str, label: &str, value: &str, required: bool| -> String {
+        let is_pending = pending_fields.iter().any(|f| f == name);
+        let req = if required { " required" } else { "" };
+        if is_pending {
+            format!(
+                "<label>{label} <input type=\"text\" name=\"{name}\" value=\"{}\" readonly></label> <span>awaiting approval</span><br>",
+                escape_html(value)
+            )
+        } else {
+            format!(
+                "<label>{label} <input type=\"text\" name=\"{name}\" value=\"{}\"{req}></label><br>",
+                escape_html(value)
+            )
+        }
+    };
+
+    let body = format!(
+        "<h1>Confirm Your Record</h1>\
+         <p>Confirm your details or update any errors before choosing your PIN.</p>\
+         {err_html}\
+         <form method=\"post\" action=\"/enroll/confirm\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{{{{csrf}}}}\">{}{}{}{}{}{}{}{}\
+         <button type=\"submit\">Confirm / Save changes and continue</button>\
+         </form>",
+        field_input("first_name", "First name", &voter.first_name, true),
+        field_input(
+            "middle_name",
+            "Middle name",
+            voter.middle_name.as_deref().unwrap_or(""),
+            false,
+        ),
+        field_input("last_name", "Last name", &voter.last_name, true),
+        field_input(
+            "license_number",
+            "License number",
+            &voter.license_number,
+            true
+        ),
+        field_input(
+            "birth_date",
+            "Birthdate (YYYY-MM-DD)",
+            &voter.birth_date,
+            true
+        ),
+        field_input("sex", "Sex (M/F)", &voter.sex, true),
+        field_input("district", "District", &voter.district, true),
+        field_input("section", "Section", &voter.section, true),
+    );
+    web::page("Confirm Record", &body)
+}
+
+pub(crate) async fn enroll_confirm_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(token) = web::cookie_value(&headers, ENROLL_COOKIE) else {
+        return Redirect::to("/enroll").into_response();
+    };
+    let Some(ticket) = state.enroll_tickets.get(&token) else {
+        return Redirect::to("/enroll").into_response();
+    };
+    let voter = match state.store.voter_by_id(ticket.voter_id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return Redirect::to("/enroll").into_response(),
+        Err(err) => return store_error_response(err, "/enroll"),
+    };
+    let pending = match state.store.pending_correction_fields(ticket.voter_id).await {
+        Ok(p) => p,
+        Err(err) => return store_error_response(err, "/enroll"),
+    };
+    render_confirm_page(&voter.voter, &pending, &[]).into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ConfirmForm {
+    first_name: String,
+    middle_name: Option<String>,
+    last_name: String,
+    license_number: String,
+    birth_date: String,
+    sex: String,
+    district: String,
+    section: String,
+}
+
+pub(crate) async fn enroll_confirm_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<ConfirmForm>,
+) -> Response {
+    let Some(token) = web::cookie_value(&headers, ENROLL_COOKIE) else {
+        return Redirect::to("/enroll").into_response();
+    };
+    let Some(ticket) = state.enroll_tickets.get(&token) else {
+        return Redirect::to("/enroll").into_response();
+    };
+    let voter_rec = match state.store.voter_by_id(ticket.voter_id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return Redirect::to("/enroll").into_response(),
+        Err(err) => return store_error_response(err, "/enroll"),
+    };
+    let pending = match state.store.pending_correction_fields(ticket.voter_id).await {
+        Ok(p) => p,
+        Err(err) => return store_error_response(err, "/enroll"),
+    };
+    let refs = match state.store.roll_reference_data().await {
+        Ok(r) => r,
+        Err(err) => return store_error_response(err, "/enroll"),
+    };
+
+    let is_pending = |field: &str| pending.iter().any(|p| p == field);
+    let roll = &voter_rec.voter;
+
+    let candidate = Voter {
+        first_name: if is_pending("first_name") {
+            roll.first_name.clone()
+        } else {
+            form.first_name.trim().to_owned()
+        },
+        middle_name: if is_pending("middle_name") {
+            roll.middle_name.clone()
+        } else {
+            form.middle_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        },
+        last_name: if is_pending("last_name") {
+            roll.last_name.clone()
+        } else {
+            form.last_name.trim().to_owned()
+        },
+        license_number: if is_pending("license_number") {
+            roll.license_number.clone()
+        } else {
+            normalize_license(&form.license_number)
+        },
+        birth_date: if is_pending("birth_date") {
+            roll.birth_date.clone()
+        } else {
+            form.birth_date.trim().to_owned()
+        },
+        sex: if is_pending("sex") {
+            roll.sex.clone()
+        } else {
+            form.sex.trim().to_owned()
+        },
+        district: if is_pending("district") {
+            roll.district.clone()
+        } else {
+            form.district.trim().to_owned()
+        },
+        section: if is_pending("section") {
+            roll.section.clone()
+        } else {
+            form.section.trim().to_owned()
+        },
+        license_level: roll.license_level.clone(),
+    };
+
+    let mut errors: Vec<String> = validate_voter(&candidate, &refs)
+        .into_iter()
+        .map(|e| format!("{}: {}", e.field, e.reason))
+        .collect();
+
+    if candidate.license_number != roll.license_number && !candidate.license_number.is_empty() {
+        match state
+            .store
+            .license_exists_in_election(
+                ticket.election_id,
+                &candidate.license_number,
+                ticket.voter_id,
+            )
+            .await
+        {
+            Ok(true) => errors.push("license_number: already used in this election".to_owned()),
+            Ok(false) => {}
+            Err(err) => return store_error_response(err, "/enroll/confirm"),
+        }
+    }
+
+    if !errors.is_empty() {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            render_confirm_page(&candidate, &pending, &errors),
+        )
+            .into_response();
+    }
+
+    let mut staged = Vec::new();
+    let mut push_if_changed = |field: &str, old: Option<&str>, new: Option<&str>| {
+        if !is_pending(field) && old != new {
+            staged.push(StagedCorrection {
+                field: field.to_owned(),
+                old_value: old.map(str::to_owned),
+                new_value: new.map(str::to_owned),
+            });
+        }
+    };
+    push_if_changed(
+        "first_name",
+        Some(&roll.first_name),
+        Some(&candidate.first_name),
+    );
+    push_if_changed(
+        "middle_name",
+        roll.middle_name.as_deref().filter(|s| !s.is_empty()),
+        candidate.middle_name.as_deref().filter(|s| !s.is_empty()),
+    );
+    push_if_changed(
+        "last_name",
+        Some(&roll.last_name),
+        Some(&candidate.last_name),
+    );
+    push_if_changed(
+        "license_number",
+        Some(&roll.license_number),
+        Some(&candidate.license_number),
+    );
+    push_if_changed(
+        "birth_date",
+        Some(&roll.birth_date),
+        Some(&candidate.birth_date),
+    );
+    push_if_changed("sex", Some(&roll.sex), Some(&candidate.sex));
+    push_if_changed("district", Some(&roll.district), Some(&candidate.district));
+    push_if_changed("section", Some(&roll.section), Some(&candidate.section));
+
+    if !state.enroll_tickets.set_corrections(&token, staged) {
+        return Redirect::to("/enroll").into_response();
+    }
+    Redirect::to("/enroll/pin").into_response()
+}
+
+fn render_pin_page(error: Option<&str>) -> Html<String> {
+    let err_html = error
+        .map(|msg| format!("<p role=\"alert\">{}</p>", escape_html(msg)))
+        .unwrap_or_default();
+    web::page(
+        "Choose PIN",
+        &format!(
+            "<h1>Choose a 4-Digit PIN</h1>\
+             <p>You will enter this PIN to unlock your device when voting.</p>\
+             {err_html}\
+             <form method=\"post\" action=\"/enroll/pin\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{{{{csrf}}}}\">\
+             <label>PIN <input type=\"password\" name=\"pin\" inputmode=\"numeric\" maxlength=\"4\" required autocomplete=\"new-password\"></label><br>\
+             <label>Confirm PIN <input type=\"password\" name=\"pin_confirm\" inputmode=\"numeric\" maxlength=\"4\" required autocomplete=\"new-password\"></label><br>\
+             <button type=\"submit\">Complete Enrollment</button>\
+             </form>"
+        ),
+    )
+}
+
+pub(crate) async fn enroll_pin_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(token) = web::cookie_value(&headers, ENROLL_COOKIE) else {
+        return Redirect::to("/enroll").into_response();
+    };
+    if state.enroll_tickets.get(&token).is_none() {
+        return Redirect::to("/enroll").into_response();
+    }
+    render_pin_page(None).into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PinSetupForm {
+    pin: String,
+    pin_confirm: String,
+}
+
+pub(crate) async fn enroll_pin_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<PinSetupForm>,
+) -> Response {
+    let Some(token) = web::cookie_value(&headers, ENROLL_COOKIE) else {
+        return Redirect::to("/enroll").into_response();
+    };
+    let Some(ticket) = state.enroll_tickets.get(&token) else {
+        return Redirect::to("/enroll").into_response();
+    };
+
+    if form.pin != form.pin_confirm || validate_pin(&form.pin, ticket.birth_date).is_err() {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            render_pin_page(Some(PIN_FORM_ERROR_MSG)),
+        )
+            .into_response();
+    }
+
+    let pin_hash = match state.pin_hasher.hash_pin(&form.pin).await {
+        Ok(h) => h,
+        Err(PinHashBusy) => return service_busy(),
+    };
+
+    // Consume the single-use ticket only after PIN validation and hashing succeed.
+    let Some(ticket) = state.enroll_tickets.take(&token) else {
+        return Redirect::to("/enroll").into_response();
+    };
+
+    let secret = web::new_token();
+    let token_hash = sha256_hex(secret.as_bytes());
+    let label = device_label(
+        headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok()),
+    );
+
+    let mut resp_headers = HeaderMap::new();
+    set_cookie(&mut resp_headers, web::clear_cookie_header(ENROLL_COOKIE));
+
+    match state
+        .store
+        .enroll_device(
+            ticket.election_id,
+            ticket.voter_id,
+            &token_hash,
+            &pin_hash,
+            &label,
+            ticket.staged_corrections,
+        )
+        .await
+    {
+        Ok(_status) => {
+            set_cookie(&mut resp_headers, CookieCredentialStore.issue(&secret));
+            (resp_headers, Redirect::to("/enroll/done")).into_response()
+        }
+        Err(StoreError::DeviceAlreadyLive) => (
+            StatusCode::CONFLICT,
+            resp_headers,
+            web::page(
+                "Already Enrolled",
+                "<h1>Already Enrolled</h1><p>This voter is already enrolled, please see the operator.</p>",
+            ),
+        )
+            .into_response(),
+        Err(StoreError::ElectionState) => (
+            StatusCode::FORBIDDEN,
+            resp_headers,
+            web::page(
+                "Enrollment Closed",
+                "<h1>Enrollment Closed</h1><p>Enrollment is not open.</p>",
+            ),
+        )
+            .into_response(),
+        Err(err) => (resp_headers, store_error_response(err, "/enroll")).into_response(),
+    }
+}
+
+pub(crate) async fn enroll_done_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let creds = CookieCredentialStore;
+    let secret = creds.read(&headers);
+    let live_id = match state.store.voter_election().await {
+        Ok(e) => e.map(|e| e.id),
+        Err(err) => return store_error_response(err, "/enroll"),
+    };
+    match authenticate_device(&state.store, live_id, secret.as_deref(), now_unix_secs()).await {
+        Ok(DeviceAuthOutcome::Valid(_)) => web::page(
+            "Enrollment Complete",
+            "<h1>Device Enrolled</h1>\
+             <p>Your phone is enrolled for this election.</p>\
+             <p>Keep using this same normal browser and do not clear site data, or you will need the operator to revoke this device so you can enroll again.</p>\
+             <p><a href=\"/vote/unlock\">Continue to voting</a></p>",
+        )
+        .into_response(),
+        Ok(DeviceAuthOutcome::PendingApproval(_)) => web::page(
+            "Waiting for Approval",
+            "<h1>Enrollment Submitted</h1>\
+             <p>Your enrollment is waiting for operator approval before you can vote.</p>\
+             <p>Keep using this same normal browser and do not clear site data.</p>",
+        )
+        .into_response(),
+        Ok(DeviceAuthOutcome::WrongElection | DeviceAuthOutcome::Expired | DeviceAuthOutcome::Revoked) => {
+            let mut resp_headers = HeaderMap::new();
+            set_cookie(&mut resp_headers, creds.clear());
+            (resp_headers, Redirect::to("/enroll")).into_response()
+        }
+        Ok(_) => Redirect::to("/enroll").into_response(),
+        Err(err) => store_error_response(err, "/enroll"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Voting unlock & session guard (M4.6 & M4.8)
+// ---------------------------------------------------------------------------
+
+fn render_unlock_page(error: Option<&str>) -> Html<String> {
+    let err_html = error
+        .map(|msg| format!("<p role=\"alert\">{}</p>", escape_html(msg)))
+        .unwrap_or_default();
+    web::page(
+        "Unlock Voting",
+        &format!(
+            "<h1>Unlock with Your PIN</h1>\
+             {err_html}\
+             <form method=\"post\" action=\"/vote/unlock\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{{{{csrf}}}}\">\
+             <label>4-digit PIN <input type=\"password\" name=\"pin\" inputmode=\"numeric\" maxlength=\"4\" required autocomplete=\"current-password\"></label><br>\
+             <button type=\"submit\">Unlock</button>\
+             </form>"
+        ),
+    )
+}
+
+pub(crate) async fn vote_unlock_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let creds = CookieCredentialStore;
+    let secret = creds.read(&headers);
+    let live_id = match state.store.voter_election().await {
+        Ok(e) => e.map(|e| e.id),
+        Err(err) => return store_error_response(err, "/enroll"),
+    };
+    match authenticate_device(&state.store, live_id, secret.as_deref(), now_unix_secs()).await {
+        Ok(DeviceAuthOutcome::Valid(_)) => render_unlock_page(None).into_response(),
+        Ok(DeviceAuthOutcome::PendingApproval(_)) => web::page(
+            "Waiting for Approval",
+            "<h1>Waiting for Approval</h1><p>Your enrollment is waiting for operator approval.</p>",
+        )
+        .into_response(),
+        Ok(DeviceAuthOutcome::Locked(_)) => web::page(
+            "Device Locked",
+            "<h1>Device Locked</h1><p>Too many wrong PIN attempts. Please see the operator to clear the lockout.</p>",
+        )
+        .into_response(),
+        Ok(DeviceAuthOutcome::Revoked) => {
+            let mut resp_headers = HeaderMap::new();
+            set_cookie(&mut resp_headers, creds.clear());
+            set_cookie(&mut resp_headers, web::clear_cookie_header(VOTER_COOKIE));
+            (
+                resp_headers,
+                web::page(
+                    "Device Revoked",
+                    "<h1>Device Revoked</h1><p>This device has been revoked. Please <a href=\"/enroll\">enroll again</a> or see the operator.</p>",
+                ),
+            )
+                .into_response()
+        }
+        Ok(DeviceAuthOutcome::WrongElection | DeviceAuthOutcome::Expired) => {
+            let mut resp_headers = HeaderMap::new();
+            set_cookie(&mut resp_headers, creds.clear());
+            set_cookie(&mut resp_headers, web::clear_cookie_header(VOTER_COOKIE));
+            (resp_headers, Redirect::to("/enroll")).into_response()
+        }
+        Ok(DeviceAuthOutcome::Unknown) => Redirect::to("/enroll").into_response(),
+        Err(err) => store_error_response(err, "/enroll"),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct UnlockForm {
+    pin: String,
+}
+
+pub(crate) async fn vote_unlock_submit(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+    Form(form): Form<UnlockForm>,
+) -> Response {
+    let creds = CookieCredentialStore;
+    let secret = creds.read(&headers);
+    let live_id = match state.store.voter_election().await {
+        Ok(e) => e.map(|e| e.id),
+        Err(err) => return store_error_response(err, "/vote/unlock"),
+    };
+    let device = match authenticate_device(
+        &state.store,
+        live_id,
+        secret.as_deref(),
+        now_unix_secs(),
+    )
+    .await
+    {
+        Ok(DeviceAuthOutcome::Valid(d)) => d,
+        Ok(DeviceAuthOutcome::PendingApproval(_)) => {
+            return (
+                StatusCode::FORBIDDEN,
+                web::page(
+                    "Waiting for Approval",
+                    "<h1>Waiting for Approval</h1><p>Your enrollment is waiting for operator approval.</p>",
+                ),
+            )
+                .into_response();
+        }
+        Ok(DeviceAuthOutcome::Locked(_)) => {
+            return (
+                StatusCode::FORBIDDEN,
+                web::page(
+                    "Device Locked",
+                    "<h1>Device Locked</h1><p>Too many wrong PIN attempts. Please see the operator to clear the lockout.</p>",
+                ),
+            )
+                .into_response();
+        }
+        Ok(DeviceAuthOutcome::Revoked) => {
+            let mut resp_headers = HeaderMap::new();
+            set_cookie(&mut resp_headers, creds.clear());
+            set_cookie(&mut resp_headers, web::clear_cookie_header(VOTER_COOKIE));
+            return (
+                StatusCode::FORBIDDEN,
+                resp_headers,
+                web::page(
+                    "Device Revoked",
+                    "<h1>Device Revoked</h1><p>This device has been revoked. Please <a href=\"/enroll\">enroll again</a> or see the operator.</p>",
+                ),
+            )
+                .into_response();
+        }
+        Ok(DeviceAuthOutcome::WrongElection | DeviceAuthOutcome::Expired) => {
+            let mut resp_headers = HeaderMap::new();
+            set_cookie(&mut resp_headers, creds.clear());
+            set_cookie(&mut resp_headers, web::clear_cookie_header(VOTER_COOKIE));
+            return (resp_headers, Redirect::to("/enroll")).into_response();
+        }
+        Ok(DeviceAuthOutcome::Unknown) => return Redirect::to("/enroll").into_response(),
+        Err(err) => return store_error_response(err, "/vote/unlock"),
+    };
+
+    match unlock_attempt(
+        &state.store,
+        &state.pin_hasher,
+        &state.limits,
+        &state.device_locks,
+        device.id,
+        &client_ip,
+        &form.pin,
+    )
+    .await
+    {
+        Ok(UnlockOutcome::Unlocked) => {
+            let prev = web::cookie_value(&headers, VOTER_COOKIE);
+            let session_tok = state.voter_sessions.create(
+                device.id,
+                device.voter_id,
+                device.election_id,
+                prev.as_deref(),
+            );
+            let mut resp_headers = HeaderMap::new();
+            set_cookie(
+                &mut resp_headers,
+                web::set_cookie_header(VOTER_COOKIE, &session_tok),
+            );
+            (resp_headers, Redirect::to("/vote")).into_response()
+        }
+        Ok(UnlockOutcome::WrongPin { locked: true, .. } | UnlockOutcome::Locked) => (
+            StatusCode::FORBIDDEN,
+            web::page(
+                "Device Locked",
+                "<h1>Device Locked</h1><p>Too many wrong PIN attempts. Please see the operator to clear the lockout.</p>",
+            ),
+        )
+            .into_response(),
+        Ok(UnlockOutcome::WrongPin { locked: false, .. }) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            render_unlock_page(Some("Incorrect PIN. Try again.")),
+        )
+            .into_response(),
+        Ok(UnlockOutcome::RateLimited(retry_after)) => too_many_requests(retry_after),
+        Ok(UnlockOutcome::Busy) => service_busy(),
+        Ok(UnlockOutcome::Revoked) => {
+            let mut resp_headers = HeaderMap::new();
+            set_cookie(&mut resp_headers, creds.clear());
+            set_cookie(&mut resp_headers, web::clear_cookie_header(VOTER_COOKIE));
+            (
+                StatusCode::FORBIDDEN,
+                resp_headers,
+                web::page(
+                    "Device Revoked",
+                    "<h1>Device Revoked</h1><p>This device has been revoked.</p>",
+                ),
+            )
+                .into_response()
+        }
+        Ok(UnlockOutcome::NotActive) => (
+            StatusCode::FORBIDDEN,
+            web::page(
+                "Not Active",
+                "<h1>Not Active</h1><p>Your device is not active.</p>",
+            ),
+        )
+            .into_response(),
+        Err(err) => store_error_response(err, "/vote/unlock"),
+    }
+}
+
+/// Guard middleware for `/vote/*` (excluding `/vote/unlock`): re-reads the
+/// device credential on every request and verifies the unlocked voter session.
+pub(crate) async fn require_voter_session(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let creds = CookieCredentialStore;
+    let secret = creds.read(request.headers());
+    let live_id = match state.store.voter_election().await {
+        Ok(e) => e.map(|e| e.id),
+        Err(err) => return store_error_response(err, "/vote/unlock"),
+    };
+    let device = match authenticate_device(
+        &state.store,
+        live_id,
+        secret.as_deref(),
+        now_unix_secs(),
+    )
+    .await
+    {
+        Ok(DeviceAuthOutcome::Valid(d)) => d,
+        Ok(
+            DeviceAuthOutcome::Revoked
+            | DeviceAuthOutcome::WrongElection
+            | DeviceAuthOutcome::Expired,
+        ) => {
+            if let Some(tok) = web::cookie_value(request.headers(), VOTER_COOKIE) {
+                state.voter_sessions.remove(&tok);
+            }
+            let mut resp_headers = HeaderMap::new();
+            set_cookie(&mut resp_headers, creds.clear());
+            set_cookie(&mut resp_headers, web::clear_cookie_header(VOTER_COOKIE));
+            return (resp_headers, Redirect::to("/enroll")).into_response();
+        }
+        Ok(DeviceAuthOutcome::PendingApproval(_) | DeviceAuthOutcome::Locked(_)) => {
+            if let Some(tok) = web::cookie_value(request.headers(), VOTER_COOKIE) {
+                state.voter_sessions.remove(&tok);
+            }
+            let mut resp_headers = HeaderMap::new();
+            set_cookie(&mut resp_headers, web::clear_cookie_header(VOTER_COOKIE));
+            return (resp_headers, Redirect::to("/vote/unlock")).into_response();
+        }
+        Ok(DeviceAuthOutcome::Unknown) => return Redirect::to("/enroll").into_response(),
+        Err(err) => return store_error_response(err, "/vote/unlock"),
+    };
+
+    let Some(voter_tok) = web::cookie_value(request.headers(), VOTER_COOKIE) else {
+        return Redirect::to("/vote/unlock").into_response();
+    };
+    if state
+        .voter_sessions
+        .authenticate(&voter_tok, device.id)
+        .is_none()
+    {
+        return Redirect::to("/vote/unlock").into_response();
+    }
+
+    next.run(request).await
+}
+
+pub(crate) async fn vote_waiting_page() -> Html<String> {
+    web::page("Voting", "<h1>Voting</h1><p>No position is open.</p>")
+}
+
+// ---------------------------------------------------------------------------
+// Operator enrollment list & device actions (M4.7)
+// ---------------------------------------------------------------------------
+
+pub(crate) async fn enrollments_page(
+    State(state): State<AppState>,
+    Path(election_id): Path<i64>,
+) -> Response {
+    let summary = match state.store.list_enrollments(election_id).await {
+        Ok(s) => s,
+        Err(err) => return store_error_response(err, "/operator/elections"),
+    };
+
+    let mut rows_html = String::new();
+    for row in &summary.rows {
+        let display_status = if row.status != "revoked" && row.locked_at.is_some() {
+            "locked"
+        } else {
+            row.status.as_str()
+        };
+        let mut actions = String::new();
+        if row.status == "pending_approval" {
+            actions.push_str(&format!(
+                "<form method=\"post\" action=\"/operator/elections/{election_id}/enrollments/{}/approve\">\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{{{{csrf}}}}\">\
+                 <button type=\"submit\">Approve</button></form> ",
+                row.device_id
+            ));
+        }
+        if row.status != "revoked" && row.locked_at.is_some() {
+            actions.push_str(&format!(
+                "<form method=\"post\" action=\"/operator/elections/{election_id}/enrollments/{}/clear-lockout\">\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{{{{csrf}}}}\">\
+                 <button type=\"submit\">Clear lockout</button></form> ",
+                row.device_id
+            ));
+        }
+        if row.status != "revoked" {
+            actions.push_str(&format!(
+                "<form method=\"post\" action=\"/operator/elections/{election_id}/enrollments/{}/revoke\">\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{{{{csrf}}}}\">\
+                 <input type=\"text\" name=\"reason\" placeholder=\"Reason\" required>\
+                 <button type=\"submit\">Revoke</button></form>",
+                row.device_id
+            ));
+        } else if let Some(reason) = &row.revoked_reason {
+            actions.push_str(&format!("Revoked: {}", escape_html(reason)));
+        }
+        rows_html.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{actions}</td></tr>",
+            escape_html(&row.enrolled_at),
+            escape_html(&row.label),
+            escape_html(&row.voter_name),
+            escape_html(&row.section),
+            escape_html(display_status),
+            row.failed_attempts,
+        ));
+    }
+
+    web::page(
+        "Enrollments",
+        &format!(
+            "<h1>Enrollments</h1>\
+             <p>Enrolled: {} / {}</p>\
+             <table><thead><tr><th>Enrolled</th><th>Device</th><th>Voter</th><th>Section</th><th>Status</th><th>Failed PINs</th><th>Actions</th></tr></thead>\
+             <tbody>{rows_html}</tbody></table>\
+             <p><a href=\"/operator/elections\">Back to elections</a></p>",
+            summary.enrolled_count, summary.roll_count
+        ),
+    )
+    .into_response()
+}
+
+pub(crate) async fn approve_enrollment(
+    State(state): State<AppState>,
+    Path((election_id, device_id)): Path<(i64, i64)>,
+) -> Response {
+    let back = format!("/operator/elections/{election_id}/enrollments");
+    match state.store.approve_device(device_id).await {
+        Ok(()) => Redirect::to(&back).into_response(),
+        Err(err) => store_error_response(err, &back),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RevokeForm {
+    reason: String,
+}
+
+pub(crate) async fn revoke_enrollment(
+    State(state): State<AppState>,
+    Path((election_id, device_id)): Path<(i64, i64)>,
+    Form(form): Form<RevokeForm>,
+) -> Response {
+    let back = format!("/operator/elections/{election_id}/enrollments");
+    match state.store.revoke_device(device_id, &form.reason).await {
+        Ok(()) => Redirect::to(&back).into_response(),
+        Err(err) => store_error_response(err, &back),
+    }
+}
+
+pub(crate) async fn clear_enrollment_lockout(
+    State(state): State<AppState>,
+    Path((election_id, device_id)): Path<(i64, i64)>,
+) -> Response {
+    let back = format!("/operator/elections/{election_id}/enrollments");
+    match state.store.clear_device_lockout(device_id).await {
+        Ok(()) => Redirect::to(&back).into_response(),
+        Err(err) => store_error_response(err, &back),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode, header},
+    };
+    use election_core::audit::sha256_hex;
+    use roll::Voter;
+    use store::{AdminSettings, ElectionScope, Store};
+    use tower::ServiceExt;
+
+    use crate::{app_with_store, operator};
+
+    fn cookie_pair(res: &axum::response::Response, name: &str) -> Option<String> {
+        res.headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|raw| {
+                let first = raw.split(';').next()?.trim();
+                let (k, v) = first.split_once('=')?;
+                (k == name && !v.is_empty()).then(|| format!("{k}={v}"))
+            })
+    }
+
+    fn raw_set_cookie(res: &axum::response::Response, name: &str) -> Option<String> {
+        res.headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|raw| raw.trim_start().starts_with(&format!("{name}=")))
+            .map(str::to_owned)
+    }
+
+    async fn body_string(res: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    async fn seed_store_with_voter() -> (tempfile::TempDir, Store, i64, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let op = operator::NewOperator::generate("admin", "correct-horse-battery-staple").unwrap();
+        store
+            .create_operator(&op.username, &op.password_hash, &op.totp_secret)
+            .await
+            .unwrap();
+        store.create_district("North").await.unwrap();
+        store.create_section("North", "Alpha").await.unwrap();
+        store.create_section("North", "Beta").await.unwrap();
+        let eid = store
+            .create_election("General 2026", "2026-10-15", ElectionScope::National)
+            .await
+            .unwrap();
+        store
+            .add_roll_voter(
+                eid,
+                Voter {
+                    first_name: "Ana".into(),
+                    middle_name: None,
+                    last_name: "Reyes".into(),
+                    license_number: "LIC-100".into(),
+                    birth_date: "1990-04-27".into(),
+                    sex: "F".into(),
+                    district: "North".into(),
+                    section: "Alpha".into(),
+                    license_level: None,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .add_roll_voter(
+                eid,
+                Voter {
+                    first_name: "Ben".into(),
+                    middle_name: None,
+                    last_name: "Cruz".into(),
+                    license_number: "LIC-200".into(),
+                    birth_date: "1988-05-12".into(),
+                    sex: "M".into(),
+                    district: "North".into(),
+                    section: "Beta".into(),
+                    license_level: None,
+                },
+            )
+            .await
+            .unwrap();
+        (dir, store, eid, op.totp_secret)
+    }
+
+    async fn get_csrf(app: &axum::Router) -> (String, String) {
+        let res = app
+            .clone()
+            .oneshot(Request::get("/enroll").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            res.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let pair = cookie_pair(&res, "evote_csrf").unwrap();
+        let token = pair.split_once('=').unwrap().1.to_owned();
+        (pair, token)
+    }
+
+    #[tokio::test]
+    async fn match_has_no_oracle_refuses_draft_closed_and_rate_limits() {
+        let (_dir, store, eid, _) = seed_store_with_voter().await;
+        let app = app_with_store(store.clone());
+
+        // Draft election refuses enrollment.
+        let (csrf_cookie, csrf_token) = get_csrf(&app).await;
+        let draft_res = app
+            .clone()
+            .oneshot(
+                Request::post("/enroll")
+                    .header(header::COOKIE, &csrf_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&license_number=LIC-100&birth_date=1990-04-27"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(draft_res.status(), StatusCode::FORBIDDEN);
+        assert!(
+            body_string(draft_res)
+                .await
+                .contains("Enrollment is not open")
+        );
+
+        // Start registration -> match failures have byte-identical bodies apart from CSRF.
+        store.start_registration(eid).await.unwrap();
+        let wrong_lic = app
+            .clone()
+            .oneshot(
+                Request::post("/enroll")
+                    .header(header::COOKIE, &csrf_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&license_number=NOPE-999&birth_date=1990-04-27"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let wrong_dob = app
+            .clone()
+            .oneshot(
+                Request::post("/enroll")
+                    .header(header::COOKIE, &csrf_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&license_number=LIC-100&birth_date=1999-01-01"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_lic.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(wrong_dob.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body_string(wrong_lic).await, body_string(wrong_dob).await);
+
+        // 4 more wrong attempts on LIC-100 (total 5) lock LIC-100 even with the right birthdate.
+        for _ in 0..4 {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::post("/enroll")
+                        .header(header::COOKIE, &csrf_cookie)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(format!(
+                            "csrf={csrf_token}&license_number=LIC-100&birth_date=1999-01-01"
+                        )))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let blocked = app
+            .clone()
+            .oneshot(
+                Request::post("/enroll")
+                    .header(header::COOKIE, &csrf_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&license_number=LIC-100&birth_date=1990-04-27"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(blocked.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    #[tokio::test]
+    async fn confirm_stages_edits_without_db_write_and_pin_lockout_survives_reopen() {
+        let (dir, store, eid, _) = seed_store_with_voter().await;
+        store.start_registration(eid).await.unwrap();
+        let app = app_with_store(store.clone());
+        let (csrf_cookie, csrf_token) = get_csrf(&app).await;
+
+        // 1. Match LIC-100.
+        let m = app
+            .clone()
+            .oneshot(
+                Request::post("/enroll")
+                    .header(header::COOKIE, &csrf_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&license_number=lic-100&birth_date=1990-04-27"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(m.status(), StatusCode::SEE_OTHER);
+        let enroll_cookie = cookie_pair(&m, "evote_enroll").unwrap();
+        let cookies = format!("{csrf_cookie}; {enroll_cookie}");
+
+        // 2. Duplicate license in confirm is refused.
+        let dup = app
+            .clone()
+            .oneshot(
+                Request::post("/enroll/confirm")
+                    .header(header::COOKIE, &cookies)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&first_name=Ana&middle_name=&last_name=Reyes&license_number=LIC-200&birth_date=1990-04-27&sex=F&district=North&section=Alpha"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(store.corrections(eid).await.unwrap().is_empty());
+
+        // 3. Valid confirm with unchanged fields stages nothing in DB before PIN step.
+        let ok_confirm = app
+            .clone()
+            .oneshot(
+                Request::post("/enroll/confirm")
+                    .header(header::COOKIE, &cookies)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&first_name=Ana&middle_name=&last_name=Reyes&license_number=LIC-100&birth_date=1990-04-27&sex=F&district=North&section=Alpha"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_confirm.status(), StatusCode::SEE_OTHER);
+        assert!(store.corrections(eid).await.unwrap().is_empty());
+
+        // 4. Obvious PIN (birth year 1990) rejected; valid PIN 4829 succeeds.
+        let bad_pin = app
+            .clone()
+            .oneshot(
+                Request::post("/enroll/pin")
+                    .header(header::COOKIE, &cookies)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&pin=1990&pin_confirm=1990"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_pin.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let good_pin = app
+            .clone()
+            .oneshot(
+                Request::post("/enroll/pin")
+                    .header(header::COOKIE, &cookies)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&pin=4829&pin_confirm=4829"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(good_pin.status(), StatusCode::SEE_OTHER);
+        let raw_device_hdr = raw_set_cookie(&good_pin, "evote_device").unwrap();
+        assert!(raw_device_hdr.contains("HttpOnly"));
+        assert!(raw_device_hdr.contains("SameSite=Strict"));
+        let device_cookie = cookie_pair(&good_pin, "evote_device").unwrap();
+        let secret = device_cookie.split_once('=').unwrap().1;
+        let stored_dev = store
+            .device_by_token_hash(&sha256_hex(secret.as_bytes()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored_dev.pin_hash.starts_with("$argon2id$"));
+
+        // Ticket cannot be reused.
+        let reuse = app
+            .clone()
+            .oneshot(
+                Request::post("/enroll/pin")
+                    .header(header::COOKIE, &cookies)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&pin=4829&pin_confirm=4829"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reuse.status(), StatusCode::SEE_OTHER);
+        assert_eq!(reuse.headers().get(header::LOCATION).unwrap(), "/enroll");
+
+        // 5. Five wrong PINs lock the device; 6th correct PIN is refused even after store reopen.
+        let unlock_cookies = format!("{csrf_cookie}; {device_cookie}");
+        for attempt in 1..=5 {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::post("/vote/unlock")
+                        .header(header::COOKIE, &unlock_cookies)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(format!("csrf={csrf_token}&pin=9051")))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if attempt < 5 {
+                assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            } else {
+                assert_eq!(res.status(), StatusCode::FORBIDDEN);
+            }
+        }
+
+        // Reopen store and router (simulating server restart): lockout survives.
+        drop(app);
+        drop(store);
+        let reopened_store = Store::open(dir.path()).await.unwrap();
+        let reopened_app = app_with_store(reopened_store);
+        let sixth = reopened_app
+            .oneshot(
+                Request::post("/vote/unlock")
+                    .header(header::COOKIE, &unlock_cookies)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("csrf={csrf_token}&pin=4829")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sixth.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn enrollment_checkpoint() {
+        let (_dir, store, eid, totp_secret) = seed_store_with_voter().await;
+        store.start_registration(eid).await.unwrap();
+        let app = app_with_store(store.clone());
+
+        // Sign in as operator.
+        let (csrf_cookie, csrf_token) = get_csrf(&app).await;
+        let now = u64::try_from(crate::enrollment::now_unix_secs()).unwrap_or(0);
+        let totp = crate::operator::generate_totp(&totp_secret, "admin", now);
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::post("/operator/login")
+                    .header(header::COOKIE, &csrf_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&username=admin&password=correct-horse-battery-staple&totp={totp}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let op_session = cookie_pair(&login_res, "evote_session").unwrap();
+        let op_cookies = format!("{csrf_cookie}; {op_session}");
+
+        // Voter matches, edits last_name and section, and sets PIN 4829.
+        let m = app
+            .clone()
+            .oneshot(
+                Request::post("/enroll")
+                    .header(header::COOKIE, &csrf_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&license_number=LIC-100&birth_date=1990-04-27"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let enroll_cookie = cookie_pair(&m, "evote_enroll").unwrap();
+        let voter_enroll_cookies = format!("{csrf_cookie}; {enroll_cookie}");
+
+        let confirm = app
+            .clone()
+            .oneshot(
+                Request::post("/enroll/confirm")
+                    .header(header::COOKIE, &voter_enroll_cookies)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&first_name=Ana&middle_name=&last_name=Santos&license_number=LIC-100&birth_date=1990-04-27&sex=F&district=North&section=Beta"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(confirm.status(), StatusCode::SEE_OTHER);
+
+        let pin_res = app
+            .clone()
+            .oneshot(
+                Request::post("/enroll/pin")
+                    .header(header::COOKIE, &voter_enroll_cookies)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&pin=4829&pin_confirm=4829"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pin_res.status(), StatusCode::SEE_OTHER);
+        let device_cookie = cookie_pair(&pin_res, "evote_device").unwrap();
+
+        // Pending corrections appear in queue while roll still shows old values.
+        let queue_page = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/operator/elections/{eid}/corrections"))
+                    .header(header::COOKIE, &op_cookies)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let queue_html = body_string(queue_page).await;
+        assert!(queue_html.contains("Reyes"));
+        assert!(queue_html.contains("Santos"));
+        assert!(queue_html.contains("Alpha"));
+        assert!(queue_html.contains("Beta"));
+
+        let roll_before = store.roll_voters(eid).await.unwrap();
+        let ana_before = roll_before
+            .iter()
+            .find(|v| v.license_number == "LIC-100")
+            .unwrap();
+        assert_eq!(ana_before.last_name, "Reyes");
+        assert_eq!(ana_before.section, "Alpha");
+
+        // Operator approves both corrections (via store step-up or direct store call for TOTP step uniqueness).
+        let corrections = store.corrections(eid).await.unwrap();
+        assert_eq!(corrections.len(), 2);
+        for c in corrections {
+            store
+                .decide_correction(c.id, true, "Verified ID")
+                .await
+                .unwrap();
+        }
+        let roll_after = store.roll_voters(eid).await.unwrap();
+        let ana_after = roll_after
+            .iter()
+            .find(|v| v.license_number == "LIC-100")
+            .unwrap();
+        assert_eq!(ana_after.last_name, "Santos");
+        assert_eq!(ana_after.section, "Beta");
+
+        // Unlock with PIN -> enters /vote ("No position is open").
+        let unlock = app
+            .clone()
+            .oneshot(
+                Request::post("/vote/unlock")
+                    .header(header::COOKIE, format!("{csrf_cookie}; {device_cookie}"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("csrf={csrf_token}&pin=4829")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unlock.status(), StatusCode::SEE_OTHER);
+        let voter_session = cookie_pair(&unlock, "evote_voter").unwrap();
+        let vote_page = app
+            .clone()
+            .oneshot(
+                Request::get("/vote")
+                    .header(
+                        header::COOKIE,
+                        format!("{csrf_cookie}; {device_cookie}; {voter_session}"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vote_page.status(), StatusCode::OK);
+        assert!(body_string(vote_page).await.contains("No position is open"));
+
+        // Variant: operator revokes device -> live voter session stops immediately and voter can re-enroll.
+        let enrollments = store.list_enrollments(eid).await.unwrap();
+        let ana_dev_id = enrollments.rows[0].device_id;
+        let revoke_no_reason = app
+            .clone()
+            .oneshot(
+                Request::post(format!(
+                    "/operator/elections/{eid}/enrollments/{ana_dev_id}/revoke"
+                ))
+                .header(header::COOKIE, &op_cookies)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf={csrf_token}&reason=   ")))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoke_no_reason.status(), StatusCode::BAD_REQUEST);
+
+        let revoke_ok = app
+            .clone()
+            .oneshot(
+                Request::post(format!(
+                    "/operator/elections/{eid}/enrollments/{ana_dev_id}/revoke"
+                ))
+                .header(header::COOKIE, &op_cookies)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf={csrf_token}&reason=Lost+phone")))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoke_ok.status(), StatusCode::SEE_OTHER);
+
+        let vote_after_revoke = app
+            .clone()
+            .oneshot(
+                Request::get("/vote")
+                    .header(
+                        header::COOKIE,
+                        format!("{csrf_cookie}; {device_cookie}; {voter_session}"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vote_after_revoke.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            vote_after_revoke.headers().get(header::LOCATION).unwrap(),
+            "/enroll"
+        );
+
+        // Variant: approve_enrollments on -> new enrollment for Ben starts pending_approval, then operator approves.
+        store
+            .update_admin_settings(AdminSettings {
+                s1_default_seconds: 60,
+                s2_default_seconds: 60,
+                approve_enrollments: true,
+            })
+            .await
+            .unwrap();
+        let m_ben = app
+            .clone()
+            .oneshot(
+                Request::post("/enroll")
+                    .header(header::COOKIE, &csrf_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&license_number=LIC-200&birth_date=1988-05-12"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let ben_enroll = cookie_pair(&m_ben, "evote_enroll").unwrap();
+        let ben_cookies = format!("{csrf_cookie}; {ben_enroll}");
+        app.clone()
+            .oneshot(
+                Request::post("/enroll/confirm")
+                    .header(header::COOKIE, &ben_cookies)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&first_name=Ben&middle_name=&last_name=Cruz&license_number=LIC-200&birth_date=1988-05-12&sex=M&district=North&section=Beta"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let ben_pin = app
+            .clone()
+            .oneshot(
+                Request::post("/enroll/pin")
+                    .header(header::COOKIE, &ben_cookies)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&pin=7391&pin_confirm=7391"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let ben_device = cookie_pair(&ben_pin, "evote_device").unwrap();
+
+        let done_pending = app
+            .clone()
+            .oneshot(
+                Request::get("/enroll/done")
+                    .header(header::COOKIE, format!("{csrf_cookie}; {ben_device}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            body_string(done_pending)
+                .await
+                .contains("waiting for operator approval")
+        );
+
+        let ben_dev_id = store
+            .list_enrollments(eid)
+            .await
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|r| r.status == "pending_approval")
+            .unwrap()
+            .device_id;
+        let approve_res = app
+            .clone()
+            .oneshot(
+                Request::post(format!(
+                    "/operator/elections/{eid}/enrollments/{ben_dev_id}/approve"
+                ))
+                .header(header::COOKIE, &op_cookies)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf={csrf_token}")))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approve_res.status(), StatusCode::SEE_OTHER);
+
+        // Close eid and start a second election: Ben's credential from closed eid is refused in the new live one.
+        let dep = store.create_department("Board").await.unwrap();
+        store
+            .create_position(
+                eid,
+                store::PositionInput {
+                    department_id: dep,
+                    title: "Chair".into(),
+                    scope: ElectionScope::National,
+                    min_license_rank: None,
+                    min_age: None,
+                    max_age: None,
+                    sex_rule: "any".into(),
+                    s1_seconds: 60,
+                    s2_seconds: 60,
+                },
+            )
+            .await
+            .unwrap();
+        let dummy_key = [7u8; 32];
+        store
+            .import_election_public_key(eid, &dummy_key)
+            .await
+            .unwrap();
+        store.open_election(eid, "Open").await.unwrap();
+        store.close_election(eid, "Done").await.unwrap();
+
+        let eid2 = store
+            .create_election("Second", "2026-11-01", ElectionScope::National)
+            .await
+            .unwrap();
+        store.start_registration(eid2).await.unwrap();
+
+        let stale_unlock = app
+            .oneshot(
+                Request::get("/vote/unlock")
+                    .header(header::COOKIE, format!("{csrf_cookie}; {ben_device}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_unlock.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            stale_unlock.headers().get(header::LOCATION).unwrap(),
+            "/enroll"
+        );
+        assert!(
+            raw_set_cookie(&stale_unlock, "evote_device")
+                .unwrap()
+                .contains("Max-Age=0")
+        );
+    }
+}

@@ -1367,3 +1367,219 @@ async fn corrections_queue_high_risk_decisions_and_post_opening_r_invariant() {
             .any(|e| e.action == "correction_approved" && e.detail.contains("Moved to South/Beta"))
     );
 }
+
+#[tokio::test]
+async fn migration_0003_applies_to_0002_db_and_enforces_triggers_and_indexes() {
+    use sqlx::sqlite::SqliteConnectOptions;
+
+    let dir = tempfile::tempdir().unwrap();
+    let main_path = dir.path().join(crate::MAIN_DB);
+    let ballots_path = dir.path().join(crate::BALLOTS_DB);
+
+    // Seed a 0002 database before Store::open applies 0003_enrollment.sql.
+    {
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&main_path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        let m0001 = include_str!("../migrations/main/0001_audit_log.sql");
+        let m0002 = include_str!("../migrations/main/0002_schema.sql");
+        let mig_dir = tempfile::tempdir().unwrap();
+        std::fs::write(mig_dir.path().join("0001_audit_log.sql"), m0001).unwrap();
+        std::fs::write(mig_dir.path().join("0002_schema.sql"), m0002).unwrap();
+        let m2 = sqlx::migrate::Migrator::new(mig_dir.path()).await.unwrap();
+        m2.run(&mut conn).await.unwrap();
+    }
+    // Also initialize ballots.db with 0001 so Store::open succeeds.
+    {
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&ballots_path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        let mig_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            mig_dir.path().join("0001_ballots.sql"),
+            include_str!("../migrations/ballots/0001_ballots.sql"),
+        )
+        .unwrap();
+        let mb = sqlx::migrate::Migrator::new(mig_dir.path()).await.unwrap();
+        mb.run(&mut conn).await.unwrap();
+    }
+
+    // Store::open applies 0003_enrollment.sql on top of the 0002 database.
+    let store = Store::open(dir.path()).await.unwrap();
+    store.create_district("North").await.unwrap();
+    store.create_section("North", "Alpha").await.unwrap();
+    let e1 = store
+        .create_election("E1", "2026-10-15", ElectionScope::National)
+        .await
+        .unwrap();
+    let e2 = store
+        .create_election("E2", "2026-10-16", ElectionScope::National)
+        .await
+        .unwrap();
+    store
+        .add_roll_voter(
+            e1,
+            Voter {
+                first_name: "Ana".into(),
+                middle_name: None,
+                last_name: "Reyes".into(),
+                license_number: "LIC-1".into(),
+                birth_date: "1990-01-01".into(),
+                sex: "F".into(),
+                district: "North".into(),
+                section: "Alpha".into(),
+                license_level: None,
+            },
+        )
+        .await
+        .unwrap();
+    let (voter_id,): (i64,) = sqlx::query_as("SELECT id FROM voters WHERE election_id = ?")
+        .bind(e1)
+        .fetch_one(&store.main_read)
+        .await
+        .unwrap();
+
+    // Open a direct write connection to test 0003 triggers and indexes.
+    let mut write_conn = SqliteConnectOptions::new()
+        .filename(&main_path)
+        .connect()
+        .await
+        .unwrap();
+
+    // 1. Trigger devices_voter_same_election rejects voter from another election.
+    let wrong_election = sqlx::query(
+        "INSERT INTO devices (election_id, voter_id, token_hash, pin_hash, enrolled_at, status, label)
+         VALUES (?, ?, 'tok0', 'pin0', '2026-10-15T00:00:00Z', 'active', 'Other')",
+    )
+    .bind(e2)
+    .bind(voter_id)
+    .execute(&mut write_conn)
+    .await;
+    assert!(wrong_election.is_err());
+
+    // 2. Insert a pending_approval device, then verify devices_one_live rejects a second live device.
+    sqlx::query(
+        "INSERT INTO devices (election_id, voter_id, token_hash, pin_hash, enrolled_at, status, label)
+         VALUES (?, ?, 'tok1', 'pin1', '2026-10-15T00:00:00Z', 'pending_approval', 'iPhone, Safari')",
+    )
+    .bind(e1)
+    .bind(voter_id)
+    .execute(&mut write_conn)
+    .await
+    .unwrap();
+
+    let second_live = sqlx::query(
+        "INSERT INTO devices (election_id, voter_id, token_hash, pin_hash, enrolled_at, status, label)
+         VALUES (?, ?, 'tok2', 'pin2', '2026-10-15T00:00:00Z', 'active', 'Android, Chrome')",
+    )
+    .bind(e1)
+    .bind(voter_id)
+    .execute(&mut write_conn)
+    .await;
+    assert!(second_live.is_err());
+
+    // 3. Trigger devices_immutable_and_revoked_final rejects changing immutable columns.
+    assert!(
+        sqlx::query("UPDATE devices SET token_hash = 'tamper' WHERE token_hash = 'tok1'")
+            .execute(&mut write_conn)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE devices SET pin_hash = 'tamper' WHERE token_hash = 'tok1'")
+            .execute(&mut write_conn)
+            .await
+            .is_err()
+    );
+
+    // Revoke tok1 (valid update) -> subsequent update is rejected.
+    sqlx::query(
+        "UPDATE devices SET status = 'revoked', revoked_reason = 'Lost' WHERE token_hash = 'tok1'",
+    )
+    .execute(&mut write_conn)
+    .await
+    .unwrap();
+    assert!(
+        sqlx::query(
+            "UPDATE devices SET status = 'active', revoked_reason = NULL WHERE token_hash = 'tok1'"
+        )
+        .execute(&mut write_conn)
+        .await
+        .is_err()
+    );
+
+    // After revocation, a new live device for the same voter is allowed.
+    sqlx::query(
+        "INSERT INTO devices (election_id, voter_id, token_hash, pin_hash, enrolled_at, status, label)
+         VALUES (?, ?, 'tok3', 'pin3', '2026-10-15T00:01:00Z', 'active', 'Android, Chrome')",
+    )
+    .bind(e1)
+    .bind(voter_id)
+    .execute(&mut write_conn)
+    .await
+    .unwrap();
+
+    // 4. Index voter_corrections_one_pending rejects a second pending correction for the same field.
+    sqlx::query(
+        "INSERT INTO voter_corrections (voter_id, field, old_value, new_value, status)
+         VALUES (?, 'last_name', 'Reyes', 'Santos', 'pending')",
+    )
+    .bind(voter_id)
+    .execute(&mut write_conn)
+    .await
+    .unwrap();
+    let dup_pending = sqlx::query(
+        "INSERT INTO voter_corrections (voter_id, field, old_value, new_value, status)
+         VALUES (?, 'last_name', 'Reyes', 'Cruz', 'pending')",
+    )
+    .bind(voter_id)
+    .execute(&mut write_conn)
+    .await;
+    assert!(dup_pending.is_err());
+
+    // Different field is allowed.
+    sqlx::query(
+        "INSERT INTO voter_corrections (voter_id, field, old_value, new_value, status)
+         VALUES (?, 'first_name', 'Ana', 'Anna', 'pending')",
+    )
+    .bind(voter_id)
+    .execute(&mut write_conn)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn voter_election_and_single_live_election_rule() {
+    let (_dir, store) = open_temp().await;
+    assert!(store.voter_election().await.unwrap().is_none());
+
+    let e1 = store
+        .create_election("First", "2026-10-15", ElectionScope::National)
+        .await
+        .unwrap();
+    let e2 = store
+        .create_election("Second", "2026-10-16", ElectionScope::National)
+        .await
+        .unwrap();
+
+    // Draft is not live.
+    assert!(store.voter_election().await.unwrap().is_none());
+
+    // Moving e1 to registration makes it the live voter election.
+    store.start_registration(e1).await.unwrap();
+    let live = store.voter_election().await.unwrap().unwrap();
+    assert_eq!(live.id, e1);
+    assert_eq!(live.status, "registration");
+
+    // Moving e2 into registration while e1 is live is refused.
+    assert!(matches!(
+        store.start_registration(e2).await,
+        Err(crate::StoreError::AnotherElectionLive)
+    ));
+}

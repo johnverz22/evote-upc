@@ -5,4 +5,5 @@
 
 pub mod audit;
 pub mod domain;
+pub mod pin;
 pub mod rules;

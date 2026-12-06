@@ -52,8 +52,22 @@ pub enum StoreError {
     OpenSessionExists,
     #[error("election does not exist or is not in the required state")]
     ElectionState,
+    #[error("another election is already in registration or open")]
+    AnotherElectionLive,
     #[error("an operator account already exists")]
     OperatorExists,
     #[error("TOTP code has already been used")]
     TotpStepReused,
+    #[error("this voter already has an active or pending device")]
+    DeviceAlreadyLive,
+    #[error("device not found")]
+    DeviceNotFound,
+    #[error("device has been revoked")]
+    DeviceRevoked,
+    #[error("device is locked")]
+    DeviceLocked,
+    #[error("device is not in the required state")]
+    DeviceState,
+    #[error("license number is already used in this election")]
+    DuplicateLicense,
 }
