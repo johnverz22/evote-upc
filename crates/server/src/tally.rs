@@ -488,7 +488,9 @@ mod tests {
             position_title: "Youth President".to_owned(),
             session_id: SESSION_ID,
             stage: Stage::One,
-            roll_hash: "1".repeat(64),
+            // A mixed value: the fixture election seed is [0x11; 32], so an
+            // all-"1" roll hash would falsely trip the seed-scan test.
+            roll_hash: "deadbeef".repeat(8),
             registered_count: 10,
             candidates: vec![
                 (1, "Ana Invented".to_owned()),
@@ -502,7 +504,9 @@ mod tests {
     }
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-        haystack.windows(needle.len()).any(|window| window == needle)
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
     }
 
     #[test]
@@ -514,7 +518,10 @@ mod tests {
             &binary_hash(),
         )
         .unwrap();
-        assert_eq!(write.counts_json, r#"{"1":2,"2":1,"abstain":1,"invalid":1}"#);
+        assert_eq!(
+            write.counts_json,
+            r#"{"1":2,"2":1,"abstain":1,"invalid":1}"#
+        );
         assert_eq!(write.votes_total, 3);
         assert_eq!(write.abstain, 1);
         assert_eq!(write.invalid, 1);

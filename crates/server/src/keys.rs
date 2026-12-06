@@ -481,17 +481,13 @@ mod tests {
     fn loaders_return_the_keys_behind_the_fixture_public_keys() {
         let dir = fixture_dir();
         let election = load_election_secret(&dir, FIXTURE_PASSPHRASE).unwrap();
-        let election_pub = parse_public_key_hex(
-            &fs::read_to_string(dir.join("election.pub")).unwrap(),
-        )
-        .unwrap();
+        let election_pub =
+            parse_public_key_hex(&fs::read_to_string(dir.join("election.pub")).unwrap()).unwrap();
         assert_eq!(election.public_key().as_bytes(), &election_pub);
 
         let signing = load_signing_key(&dir, FIXTURE_PASSPHRASE).unwrap();
-        let signing_pub = parse_public_key_hex(
-            &fs::read_to_string(dir.join("signing.pub")).unwrap(),
-        )
-        .unwrap();
+        let signing_pub =
+            parse_public_key_hex(&fs::read_to_string(dir.join("signing.pub")).unwrap()).unwrap();
         assert_eq!(signing.verifying_key().to_bytes(), signing_pub);
     }
 
