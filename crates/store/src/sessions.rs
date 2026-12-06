@@ -682,12 +682,11 @@ impl Store {
 
     /// Refuses a session that does not exist, is still open or was voided.
     async fn require_closed_session(&self, session_id: i64) -> Result<(), StoreError> {
-        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT closed_at, voided_at FROM position_sessions WHERE id = ?",
-        )
-        .bind(session_id)
-        .fetch_optional(&self.main_read)
-        .await?;
+        let row: Option<(Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT closed_at, voided_at FROM position_sessions WHERE id = ?")
+                .bind(session_id)
+                .fetch_optional(&self.main_read)
+                .await?;
         match row {
             None => Err(StoreError::InvalidReference("unknown session".into())),
             Some((None, _)) => Err(StoreError::InvalidReference(

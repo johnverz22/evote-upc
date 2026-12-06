@@ -2731,7 +2731,9 @@ async fn nothing_to_acknowledge_on_a_clean_session_and_nothing_on_an_open_one() 
         Err(StoreError::InvalidReference(_))
     ));
     assert!(matches!(
-        store.record_r5_note(open_session, "operator", "too early").await,
+        store
+            .record_r5_note(open_session, "operator", "too early")
+            .await,
         Err(StoreError::InvalidReference(_))
     ));
 }
@@ -2811,7 +2813,11 @@ async fn an_r5_note_is_recorded_listed_and_bounded() {
     assert!(store.r5_notes(session + 1).await.unwrap().is_empty());
 
     let before = audit_len(&store).await;
-    for bad in [String::new(), "   ".to_owned(), "x".repeat(R5_NOTE_MAX_CHARS + 1)] {
+    for bad in [
+        String::new(),
+        "   ".to_owned(),
+        "x".repeat(R5_NOTE_MAX_CHARS + 1),
+    ] {
         assert!(matches!(
             store.record_r5_note(session, "operator", &bad).await,
             Err(StoreError::InvalidReference(_))
