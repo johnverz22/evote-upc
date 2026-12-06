@@ -791,6 +791,20 @@ pub(crate) async fn vote_unlock_submit(
         Err(err) => return store_error_response(err, "/vote/unlock"),
     };
 
+    // A voter can unlock only while a session is open, and the unlock is bound
+    // to that session (M5 decision 15). Refused before any PIN work is done.
+    let Some(position_session_id) = state.controller.open_session_id() else {
+        return (
+            StatusCode::CONFLICT,
+            web::page(
+                "No position is open",
+                "<h1>No position is open</h1><p>Unlock your device when a position opens. \
+                 <a href=\"/vote/unlock\">Try again</a></p>",
+            ),
+        )
+            .into_response();
+    };
+
     match unlock_attempt(
         &state.store,
         &state.pin_hasher,
@@ -808,6 +822,7 @@ pub(crate) async fn vote_unlock_submit(
                 device.id,
                 device.voter_id,
                 device.election_id,
+                position_session_id,
                 prev.as_deref(),
             );
             let mut resp_headers = HeaderMap::new();
@@ -908,12 +923,18 @@ pub(crate) async fn require_voter_session(
     let Some(voter_tok) = web::cookie_value(request.headers(), VOTER_COOKIE) else {
         return Redirect::to("/vote/unlock").into_response();
     };
-    if state
-        .voter_sessions
-        .authenticate(&voter_tok, device.id)
-        .is_none()
-    {
+    let Some(voter_session) = state.voter_sessions.authenticate(&voter_tok, device.id) else {
         return Redirect::to("/vote/unlock").into_response();
+    };
+    // The unlock ends with the session it was bound to (S5, M5 decision 15).
+    if !state
+        .controller
+        .is_running(voter_session.position_session_id)
+    {
+        state.voter_sessions.remove(&voter_tok);
+        let mut resp_headers = HeaderMap::new();
+        set_cookie(&mut resp_headers, web::clear_cookie_header(VOTER_COOKIE));
+        return (resp_headers, Redirect::to("/vote/unlock")).into_response();
     }
 
     next.run(request).await
@@ -1046,7 +1067,59 @@ mod tests {
     use store::{AdminSettings, ElectionScope, Store};
     use tower::ServiceExt;
 
-    use crate::{app_with_store, operator};
+    use crate::controller::SessionController;
+    use crate::{app_with_controller, app_with_store, operator};
+
+    /// Opens the election with one contested position (the roll is frozen from here).
+    async fn open_with_position(store: &Store, eid: i64) -> i64 {
+        let department = store
+            .create_department("Unlock rehearsal board")
+            .await
+            .unwrap();
+        let position = store
+            .create_position(
+                eid,
+                store::PositionInput {
+                    department_id: department,
+                    title: "President".into(),
+                    scope: ElectionScope::National,
+                    min_license_rank: None,
+                    min_age: None,
+                    max_age: None,
+                    sex_rule: "any".into(),
+                    s1_seconds: 60,
+                    s2_seconds: 60,
+                },
+            )
+            .await
+            .unwrap();
+        for name in ["First", "Second"] {
+            store
+                .add_outside_nominee(position, name, None, "invited")
+                .await
+                .unwrap();
+        }
+        store.mark_position_ready(position).await.unwrap();
+        store
+            .import_election_public_key(eid, &[7; 32])
+            .await
+            .unwrap();
+        store.open_election(eid, "start").await.unwrap();
+        position
+    }
+
+    async fn start_running(controller: &SessionController, position: i64) -> i64 {
+        controller.confirm_clock("admin").await.unwrap();
+        controller
+            .override_backup("admin", "rehearsal")
+            .await
+            .unwrap();
+        controller
+            .start(position, election_core::session::Stage::One, 3600)
+            .await
+            .unwrap()
+            .session_id
+    }
 
     fn cookie_pair(res: &axum::response::Response, name: &str) -> Option<String> {
         res.headers()
@@ -1242,7 +1315,8 @@ mod tests {
     async fn confirm_stages_edits_without_db_write_and_pin_lockout_survives_reopen() {
         let (dir, store, eid, _) = seed_store_with_voter().await;
         store.start_registration(eid).await.unwrap();
-        let app = app_with_store(store.clone(), crate::clock::Clocks::system());
+        let controller = SessionController::new(store.clone(), crate::clock::Clocks::system());
+        let app = app_with_controller(controller.clone());
         let (csrf_cookie, csrf_token) = get_csrf(&app).await;
 
         // 1. Match LIC-100.
@@ -1357,6 +1431,9 @@ mod tests {
         assert_eq!(reuse.headers().get(header::LOCATION).unwrap(), "/enroll");
 
         // 5. Five wrong PINs lock the device; 6th correct PIN is refused even after store reopen.
+        // Unlocking needs a running session (M5 decision 15).
+        let position = open_with_position(&store, eid).await;
+        start_running(&controller, position).await;
         let unlock_cookies = format!("{csrf_cookie}; {device_cookie}");
         for attempt in 1..=5 {
             let res = app
@@ -1381,7 +1458,14 @@ mod tests {
         drop(app);
         drop(store);
         let reopened_store = Store::open(dir.path()).await.unwrap();
-        let reopened_app = app_with_store(reopened_store, crate::clock::Clocks::system());
+        reopened_store
+            .void_position(position, "restart")
+            .await
+            .unwrap();
+        let reopened_controller =
+            SessionController::new(reopened_store.clone(), crate::clock::Clocks::system());
+        start_running(&reopened_controller, position).await;
+        let reopened_app = app_with_controller(reopened_controller);
         let sixth = reopened_app
             .oneshot(
                 Request::post("/vote/unlock")
@@ -1399,7 +1483,8 @@ mod tests {
     async fn enrollment_checkpoint() {
         let (_dir, store, eid, totp_secret) = seed_store_with_voter().await;
         store.start_registration(eid).await.unwrap();
-        let app = app_with_store(store.clone(), crate::clock::Clocks::system());
+        let controller = SessionController::new(store.clone(), crate::clock::Clocks::system());
+        let app = app_with_controller(controller.clone());
 
         // Sign in as operator.
         let (csrf_cookie, csrf_token) = get_csrf(&app).await;
@@ -1511,7 +1596,24 @@ mod tests {
         assert_eq!(ana_after.last_name, "Santos");
         assert_eq!(ana_after.section, "Beta");
 
-        // Unlock with PIN -> enters /vote ("No position is open").
+        // With no session running the unlock is refused (M5 decision 15).
+        let refused = app
+            .clone()
+            .oneshot(
+                Request::post("/vote/unlock")
+                    .header(header::COOKIE, format!("{csrf_cookie}; {device_cookie}"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("csrf={csrf_token}&pin=4829")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert!(body_string(refused).await.contains("No position is open"));
+
+        // Unlock with PIN while a session runs -> enters /vote.
+        let position = open_with_position(&store, eid).await;
+        let session_id = start_running(&controller, position).await;
         let unlock = app
             .clone()
             .oneshot(
@@ -1540,6 +1642,44 @@ mod tests {
             .unwrap();
         assert_eq!(vote_page.status(), StatusCode::OK);
         assert!(body_string(vote_page).await.contains("No position is open"));
+
+        // The unlock ends with the session it was bound to.
+        controller.void(position, "rehearsal").await.unwrap();
+        assert!(!controller.is_running(session_id));
+        let after_void = app
+            .clone()
+            .oneshot(
+                Request::get("/vote")
+                    .header(
+                        header::COOKIE,
+                        format!("{csrf_cookie}; {device_cookie}; {voter_session}"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_void.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            after_void.headers().get(header::LOCATION).unwrap(),
+            "/vote/unlock"
+        );
+        // Unlocking again at the next session works and is bound to the new one.
+        let next = start_running(&controller, position).await;
+        assert_ne!(next, session_id);
+        let again = app
+            .clone()
+            .oneshot(
+                Request::post("/vote/unlock")
+                    .header(header::COOKIE, format!("{csrf_cookie}; {device_cookie}"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("csrf={csrf_token}&pin=4829")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(again.status(), StatusCode::SEE_OTHER);
+        let voter_session = cookie_pair(&again, "evote_voter").unwrap();
 
         // Variant: operator revokes device -> live voter session stops immediately and voter can re-enroll.
         let enrollments = store.list_enrollments(eid).await.unwrap();
@@ -1685,30 +1825,8 @@ mod tests {
         assert_eq!(approve_res.status(), StatusCode::SEE_OTHER);
 
         // Close eid and start a second election: Ben's credential from closed eid is refused in the new live one.
-        let dep = store.create_department("Board").await.unwrap();
-        store
-            .create_position(
-                eid,
-                store::PositionInput {
-                    department_id: dep,
-                    title: "Chair".into(),
-                    scope: ElectionScope::National,
-                    min_license_rank: None,
-                    min_age: None,
-                    max_age: None,
-                    sex_rule: "any".into(),
-                    s1_seconds: 60,
-                    s2_seconds: 60,
-                },
-            )
-            .await
-            .unwrap();
-        let dummy_key = [7u8; 32];
-        store
-            .import_election_public_key(eid, &dummy_key)
-            .await
-            .unwrap();
-        store.open_election(eid, "Open").await.unwrap();
+        // The election was opened for the unlock above; end its running session first.
+        controller.void(position, "Done").await.unwrap();
         store.close_election(eid, "Done").await.unwrap();
 
         let eid2 = store

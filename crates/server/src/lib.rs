@@ -14,6 +14,7 @@ use roll::{ExistingRoll, RowStatus, Voter, preview_import};
 use serde::Deserialize;
 use store::{ElectionScope, PositionInput, Store, StoreError};
 
+mod actions;
 pub mod clock;
 pub mod console;
 pub mod controller;
@@ -79,18 +80,47 @@ pub fn app_with_store(store: Store, clocks: Clocks) -> Router {
 
 /// Like [`app_with_store`], for a caller that also drives the controller.
 pub fn app_with_controller(controller: SessionController) -> Router {
-    let state = AppState {
-        store: controller.store().clone(),
-        controller,
-        sessions: SessionStore::new(),
-        limits: RateLimiters::new(),
-        enroll_tickets: EnrollmentTicketStore::new(),
-        pin_hasher: PinHasher::new(),
-        device_locks: PerDeviceLocks::new(),
-        voter_sessions: VoterSessionStore::new(),
-    };
+    router(AppState::new(controller))
+}
+
+impl AppState {
+    fn new(controller: SessionController) -> Self {
+        Self {
+            store: controller.store().clone(),
+            controller,
+            sessions: SessionStore::new(),
+            limits: RateLimiters::new(),
+            enroll_tickets: EnrollmentTicketStore::new(),
+            pin_hasher: PinHasher::new(),
+            device_locks: PerDeviceLocks::new(),
+            voter_sessions: VoterSessionStore::new(),
+        }
+    }
+}
+
+fn router(state: AppState) -> Router {
     let protected_operator = Router::new()
         .route("/operator/logout", post(logout_submit))
+        .route(
+            "/operator/elections/{id}/positions/{position_id}/start",
+            get(actions::start_page).post(actions::start_submit),
+        )
+        .route(
+            "/operator/elections/{id}/positions/{position_id}/void",
+            get(actions::void_page).post(actions::void_submit),
+        )
+        .route(
+            "/operator/elections/{id}/positions/{position_id}/elect-unopposed",
+            post(actions::elect_unopposed),
+        )
+        .route(
+            "/operator/elections/{id}/sessions/{session_id}/close",
+            post(actions::close_now),
+        )
+        .route(
+            "/operator/elections/{id}/sessions/{session_id}/extend",
+            get(actions::extend_page).post(actions::extend_submit),
+        )
         .route("/operator/elections/{id}/console", get(console::page))
         .route("/operator/elections/{id}/console/live", get(console::live))
         .route("/operator/startup", get(startup::page))

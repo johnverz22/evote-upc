@@ -12,6 +12,8 @@ use axum::{
 use election_core::session::Stage;
 use store::{PositionRecord, SessionRecord, StoreError};
 
+use election_core::rules::PositionState;
+
 use crate::controller::{PublicPhase, SessionController};
 use crate::startup::GateRefusal;
 use crate::{escape_html, store_error_response, web};
@@ -48,7 +50,6 @@ fn start_block(
     position: &PositionRecord,
     all: &[PositionRecord],
 ) -> Option<StartBlock> {
-    use election_core::rules::PositionState;
     if !election_open {
         return Some(StartBlock::ElectionNotOpen);
     }
@@ -123,10 +124,28 @@ fn session_panel(
             PublicPhase::Waiting => "starting".to_owned(),
         }
     };
+    let base = format!("/operator/elections/{}", session.election_id);
+    let void = format!(
+        "<a href=\"{base}/positions/{}/void\">Void</a>",
+        session.position_id
+    );
+    let actions = if session.suspended_at.is_some() {
+        // Resume arrives with M5.4; until then a suspended session can only be voided.
+        void
+    } else if public.phase == PublicPhase::Open {
+        format!(
+            "<form method=post action=\"{base}/sessions/{}/close\"><button>Close now</button></form> \
+             <a href=\"{base}/sessions/{}/extend\">Extend</a> {void}",
+            session.id, session.id
+        )
+    } else {
+        void
+    };
     format!(
         "<p><strong>{title}</strong>, stage {stage}</p>\
          <p>Status: {status}</p>\
-         <p>Voters who have taken part: <strong>{turnout}</strong></p>"
+         <p>Voters who have taken part: <strong>{turnout}</strong></p>\
+         <p>{actions}</p>"
     )
 }
 
@@ -187,20 +206,31 @@ async fn live_html(
         "<h2>Positions</h2><p>Until winners can be recorded (milestone 7), a closed position \
          blocks every other start. In a rehearsal, void it to move on.</p>\
          <table><thead><tr><th>Position</th><th>Scope</th><th>State</th><th>R</th>\
-         <th>Nominees</th><th>Start</th></tr></thead><tbody>",
+         <th>Nominees</th><th>Actions</th></tr></thead><tbody>",
     );
     for position in &positions {
         let r = position
             .registered_count
             .map_or_else(|| "not fixed".to_owned(), |r| r.to_string());
-        let start = match start_block(election_open, gate, position, &positions) {
+        let base = format!(
+            "/operator/elections/{election_id}/positions/{}",
+            position.id
+        );
+        let parsed = PositionState::parse(&position.state);
+        let mut start = match start_block(election_open, gate, position, &positions) {
+            None => format!("<a href=\"{base}/start\">Start</a>"),
+            Some(StartBlock::Unopposed) if election_open => format!(
+                "<form method=post action=\"{base}/elect-unopposed\">\
+                 <button>Elect unopposed</button></form>"
+            ),
             Some(block) => format!(
                 "<button type=button disabled>Start</button> <small>{}</small>",
                 block.text()
             ),
-            None => "<button type=button disabled>Start</button> <small>available soon</small>"
-                .to_owned(),
         };
+        if parsed.is_some_and(election_core::session::is_unfinished) {
+            start.push_str(&format!(" <a href=\"{base}/void\">Void</a>"));
+        }
         out.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{r}</td><td>{}</td><td>{start}</td></tr>",
             escape_html(&position.title),
@@ -254,7 +284,7 @@ pub(crate) async fn live(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use axum::{
         Router,
         body::Body,
@@ -267,16 +297,19 @@ mod tests {
     use super::*;
 
     use crate::clock::Clocks;
-    use crate::{app_with_controller, operator};
+    use crate::operator;
 
-    struct Fixture {
-        _dir: tempfile::TempDir,
-        store: Store,
-        controller: SessionController,
-        app: Router,
-        cookies: String,
-        election: i64,
-        positions: [i64; 3],
+    pub(crate) struct Fixture {
+        pub(crate) _dir: tempfile::TempDir,
+        pub(crate) store: Store,
+        pub(crate) controller: SessionController,
+        pub(crate) clock: std::sync::Arc<crate::clock::ManualClock>,
+        pub(crate) app: Router,
+        pub(crate) sessions: crate::session::SessionStore,
+        pub(crate) cookies: String,
+        pub(crate) csrf: String,
+        pub(crate) election: i64,
+        pub(crate) positions: [i64; 3],
     }
 
     fn cookie_pair(response: &Response, name: &str) -> String {
@@ -293,7 +326,7 @@ mod tests {
 
     /// Two contested positions and one unopposed one; the election is left in
     /// registration unless `open` is set.
-    async fn fixture(open: bool) -> Fixture {
+    pub(crate) async fn fixture(open: bool) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).await.unwrap();
         let account = operator::NewOperator::generate("admin", "correct horse battery").unwrap();
@@ -365,9 +398,11 @@ mod tests {
                 .unwrap();
             store.open_election(election, "start").await.unwrap();
         }
-        let (clocks, _) = Clocks::manual();
+        let (clocks, clock) = Clocks::manual();
         let controller = SessionController::new(store.clone(), clocks);
-        let app = app_with_controller(controller.clone());
+        let state = crate::AppState::new(controller.clone());
+        let sessions = state.sessions.clone();
+        let app = crate::router(state);
         let login = app
             .clone()
             .oneshot(Request::get("/operator/login").body(Body::empty()).unwrap())
@@ -394,14 +429,72 @@ mod tests {
             _dir: dir,
             store,
             controller,
+            clock,
             app,
+            sessions,
             cookies,
+            csrf: token,
             election,
             positions,
         }
     }
 
-    async fn fetch(fixture: &Fixture, uri: &str) -> (StatusCode, String) {
+    impl Fixture {
+        /// POSTs a form with the CSRF field added; returns status, `Location` and body.
+        pub(crate) async fn post(&self, uri: &str, form: &str) -> (StatusCode, String, String) {
+            let response = self
+                .app
+                .clone()
+                .oneshot(
+                    Request::post(uri)
+                        .header(header::COOKIE, &self.cookies)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(format!("csrf={}&{form}", self.csrf)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .map(|v| v.to_str().unwrap().to_owned())
+                .unwrap_or_default();
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 256)
+                .await
+                .unwrap();
+            (
+                status,
+                location,
+                String::from_utf8_lossy(&body).into_owned(),
+            )
+        }
+
+        /// Grants a fresh step-up on the operator session, which rotates its cookie.
+        /// The TOTP exchange itself is covered in `lib.rs`; real codes can be used only
+        /// once per 30-second step, so repeated step-ups here go to the session store.
+        pub(crate) async fn step_up(&mut self) {
+            let token = self
+                .cookies
+                .split("; ")
+                .find_map(|pair| pair.strip_prefix("evote_session="))
+                .unwrap()
+                .to_owned();
+            let rotated = self.sessions.grant_step_up(&token).expect("live session");
+            self.cookies = format!("evote_csrf={}; evote_session={rotated}", self.csrf);
+        }
+
+        /// Passes the start-up gate for a rehearsal.
+        pub(crate) async fn pass_gate(&self) {
+            self.controller.confirm_clock("admin").await.unwrap();
+            self.controller
+                .override_backup("admin", "rehearsal")
+                .await
+                .unwrap();
+        }
+    }
+
+    pub(crate) async fn fetch(fixture: &Fixture, uri: &str) -> (StatusCode, String) {
         let response = fixture
             .app
             .clone()
@@ -420,7 +513,7 @@ mod tests {
         (status, String::from_utf8_lossy(&body).into_owned())
     }
 
-    fn console(fixture: &Fixture) -> String {
+    pub(crate) fn console(fixture: &Fixture) -> String {
         format!("/operator/elections/{}/console", fixture.election)
     }
 
@@ -458,7 +551,7 @@ mod tests {
         assert!(body.contains("<td>ready</td><td>1</td><td>2</td>"));
         assert!(body.contains("Start-up checks incomplete"));
         assert_eq!(body.matches("start-up checks incomplete").count(), 2);
-        assert!(body.contains("unopposed: elect unopposed instead"));
+        assert!(body.contains("Elect unopposed"));
         assert!(body.contains("hx-trigger=\"every 2s\""));
         assert!(body.contains("blocks every other start"));
 
@@ -478,6 +571,8 @@ mod tests {
         assert!(live.contains("Position 0</strong>, stage 1"));
         assert!(live.contains("open, time left 1:30"));
         assert!(live.contains("<td>stage 1 open</td>"));
+        assert!(live.contains("Close now") && live.contains(">Extend</a>"));
+        assert!(live.contains("/void\">Void</a>"));
         assert!(live.contains("another position is unfinished"));
         assert!(live.contains("Voters who have taken part: <strong>0</strong>"));
 

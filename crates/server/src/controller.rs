@@ -492,6 +492,26 @@ impl SessionController {
         Ok(self.inner.store.elect_unopposed(position_id).await?)
     }
 
+    /// The session a voter may unlock for: open, not suspended, not closing.
+    #[must_use]
+    pub fn open_session_id(&self) -> Option<i64> {
+        let now = self.now_ms();
+        let state = lock(&self.inner.state);
+        let active = state.active.as_ref().filter(|active| !active.suspended)?;
+        session::admit_submit(now, active.timer.deadline()).then_some(active.session_id)
+    }
+
+    /// Whether `session_id` is still the running session (open or closing).
+    /// A voter unlock bound to any other session no longer works.
+    #[must_use]
+    pub fn is_running(&self, session_id: i64) -> bool {
+        let state = lock(&self.inner.state);
+        state
+            .active
+            .as_ref()
+            .is_some_and(|active| active.session_id == session_id && !active.suspended)
+    }
+
     /// Admits a submit to the open session, if the deadline has not passed.
     #[must_use]
     pub fn admit_submit(&self) -> Option<SubmitPermit> {

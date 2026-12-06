@@ -1,0 +1,509 @@
+//! Operator actions on positions and sessions: start, close now, extend, void
+//! and elect unopposed (`docs/implementation-tasks.md` M5.2, decisions 5 to 8).
+//!
+//! Rules live in `election-core` and the store; these handlers only check the
+//! operator's step-up and reason, call the controller and show one clear reason
+//! when it refuses.
+
+use axum::{
+    Extension, Form,
+    extract::{Path, State},
+    http::StatusCode,
+    response::{Html, IntoResponse, Redirect, Response},
+};
+use election_core::rules::PositionState;
+use election_core::session::{self, Stage};
+use serde::Deserialize;
+use store::PositionRecord;
+
+use crate::controller::ControllerError;
+use crate::session::AuthenticatedOperator;
+use crate::{AppState, escape_html, require_step_up_and_reason, store_error_response, web};
+
+fn console_href(election_id: i64) -> String {
+    format!("/operator/elections/{election_id}/console")
+}
+
+/// One clear reason for a refused action, with a way back to the console.
+fn refusal(error: ControllerError, election_id: i64) -> Response {
+    let back = console_href(election_id);
+    match error {
+        ControllerError::Store(error) => store_error_response(error, &back),
+        other => (
+            StatusCode::CONFLICT,
+            Html(format!(
+                "<p>{}</p><p><a href=\"{back}\">Back to the console</a></p>",
+                escape_html(&other.to_string())
+            )),
+        )
+            .into_response(),
+    }
+}
+
+fn not_found() -> Response {
+    StatusCode::NOT_FOUND.into_response()
+}
+
+async fn position_of(
+    state: &AppState,
+    election_id: i64,
+    position_id: i64,
+) -> Result<Option<PositionRecord>, Response> {
+    match state.store.positions(election_id).await {
+        Ok(rows) => Ok(rows.into_iter().find(|p| p.id == position_id)),
+        Err(error) => Err(store_error_response(error, &console_href(election_id))),
+    }
+}
+
+fn stage_of(position: &PositionRecord) -> Option<Stage> {
+    match PositionState::parse(&position.state)? {
+        PositionState::Ready => Some(Stage::One),
+        PositionState::Stage2Ready => Some(Stage::Two),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct StartForm {
+    seconds: i64,
+}
+
+pub(crate) async fn start_page(
+    State(state): State<AppState>,
+    Path((election_id, position_id)): Path<(i64, i64)>,
+) -> Response {
+    let position = match position_of(&state, election_id, position_id).await {
+        Ok(Some(position)) => position,
+        Ok(None) => return not_found(),
+        Err(response) => return response,
+    };
+    let Some(stage) = stage_of(&position) else {
+        return refusal(
+            ControllerError::Store(store::StoreError::PositionState),
+            election_id,
+        );
+    };
+    let seconds = if stage == Stage::One {
+        position.s1_seconds
+    } else {
+        position.s2_seconds
+    };
+    let delay = state.store.ballot_delay_max_seconds().await.unwrap_or(20);
+    let warning = if seconds < delay + 30 {
+        format!(
+            "<p role=\"alert\">This is short: the ballot delay can be up to {delay} seconds, \
+             which leaves voters little time. Consider at least {} seconds.</p>",
+            delay + 30
+        )
+    } else {
+        String::new()
+    };
+    web::page(
+        "Start a position",
+        &format!(
+            "<h1>Start {}</h1><p>Stage {}. Voting opens at once for every unlocked voter.</p>{warning}\
+             <form method=post action=\"/operator/elections/{election_id}/positions/{position_id}/start\">\
+             <label>Duration in seconds ({} to {}) \
+             <input name=seconds type=number min={} max={} value=\"{seconds}\" required></label>\
+             <button>Start</button></form><p><a href=\"{}\">Cancel</a></p>",
+            escape_html(&position.title),
+            stage.number(),
+            session::MIN_DURATION_SECONDS,
+            session::MAX_DURATION_SECONDS,
+            session::MIN_DURATION_SECONDS,
+            session::MAX_DURATION_SECONDS,
+            console_href(election_id),
+        ),
+    )
+    .into_response()
+}
+
+pub(crate) async fn start_submit(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+    Path((election_id, position_id)): Path<(i64, i64)>,
+    Form(form): Form<StartForm>,
+) -> Response {
+    let position = match position_of(&state, election_id, position_id).await {
+        Ok(Some(position)) => position,
+        Ok(None) => return not_found(),
+        Err(response) => return response,
+    };
+    let Some(stage) = stage_of(&position) else {
+        return refusal(
+            ControllerError::Store(store::StoreError::PositionState),
+            election_id,
+        );
+    };
+    match state
+        .controller
+        .start(position_id, stage, form.seconds)
+        .await
+    {
+        Ok(started) => {
+            tracing::info!(operator = %operator.username, session = started.session_id, "session started");
+            Redirect::to(&console_href(election_id)).into_response()
+        }
+        Err(error) => refusal(error, election_id),
+    }
+}
+
+pub(crate) async fn close_now(
+    State(state): State<AppState>,
+    Path((election_id, session_id)): Path<(i64, i64)>,
+) -> Response {
+    match state.controller.close_now(session_id).await {
+        Ok(()) => Redirect::to(&console_href(election_id)).into_response(),
+        Err(error) => refusal(error, election_id),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ExtendForm {
+    seconds: i64,
+    reason: String,
+}
+
+pub(crate) async fn extend_page(Path((election_id, session_id)): Path<(i64, i64)>) -> Response {
+    let here = format!("/operator/elections/{election_id}/sessions/{session_id}/extend");
+    web::page(
+        "Extend the session",
+        &format!(
+            "<h1>Extend the session</h1>\
+             <p>Adds time to the deadline. This needs a fresh TOTP code and a reason, and is recorded.</p>\
+             <p><a href=\"/operator/step-up?next={here}\">Verify TOTP first</a></p>\
+             <form method=post action=\"{here}\">\
+             <label>Seconds to add ({} to {}) <input name=seconds type=number min={} max={} value=30 required></label>\
+             <label>Reason <input name=reason required></label>\
+             <button>Extend</button></form><p><a href=\"{}\">Cancel</a></p>",
+            session::MIN_EXTEND_SECONDS,
+            session::MAX_EXTEND_SECONDS,
+            session::MIN_EXTEND_SECONDS,
+            session::MAX_EXTEND_SECONDS,
+            console_href(election_id),
+        ),
+    )
+    .into_response()
+}
+
+pub(crate) async fn extend_submit(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+    Path((election_id, session_id)): Path<(i64, i64)>,
+    Form(form): Form<ExtendForm>,
+) -> Response {
+    let here = format!("/operator/elections/{election_id}/sessions/{session_id}/extend");
+    let reason = match require_step_up_and_reason(&state, &operator, &form.reason, &here) {
+        Ok(reason) => reason,
+        Err(response) => return response,
+    };
+    match state
+        .controller
+        .extend(session_id, form.seconds, reason)
+        .await
+    {
+        Ok(()) => Redirect::to(&console_href(election_id)).into_response(),
+        Err(error) => refusal(error, election_id),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ReasonOnly {
+    reason: String,
+}
+
+pub(crate) async fn void_page(
+    State(state): State<AppState>,
+    Path((election_id, position_id)): Path<(i64, i64)>,
+) -> Response {
+    let position = match position_of(&state, election_id, position_id).await {
+        Ok(Some(position)) => position,
+        Ok(None) => return not_found(),
+        Err(response) => return response,
+    };
+    let here = format!("/operator/elections/{election_id}/positions/{position_id}/void");
+    let effect = if PositionState::parse(&position.state).is_some_and(session::is_unfinished) {
+        "Every session of this position is marked void and its votes are kept but not counted. \
+         The position returns to ready, so the vote starts again at stage 1."
+    } else {
+        "This position has nothing to void."
+    };
+    web::page(
+        "Void a position",
+        &format!(
+            "<h1>Void {}</h1><p>{effect}</p>\
+             <p>This needs a fresh TOTP code and a reason, and is recorded.</p>\
+             <p><a href=\"/operator/step-up?next={here}\">Verify TOTP first</a></p>\
+             <form method=post action=\"{here}\">\
+             <label>Reason <input name=reason required></label>\
+             <button>Void</button></form><p><a href=\"{}\">Cancel</a></p>",
+            escape_html(&position.title),
+            console_href(election_id),
+        ),
+    )
+    .into_response()
+}
+
+pub(crate) async fn void_submit(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+    Path((election_id, position_id)): Path<(i64, i64)>,
+    Form(form): Form<ReasonOnly>,
+) -> Response {
+    let here = format!("/operator/elections/{election_id}/positions/{position_id}/void");
+    let reason = match require_step_up_and_reason(&state, &operator, &form.reason, &here) {
+        Ok(reason) => reason,
+        Err(response) => return response,
+    };
+    match state.controller.void(position_id, reason).await {
+        Ok(()) => Redirect::to(&console_href(election_id)).into_response(),
+        Err(error) => refusal(error, election_id),
+    }
+}
+
+pub(crate) async fn elect_unopposed(
+    State(state): State<AppState>,
+    Path((election_id, position_id)): Path<(i64, i64)>,
+) -> Response {
+    match state.controller.elect_unopposed(position_id).await {
+        Ok(_) => Redirect::to(&console_href(election_id)).into_response(),
+        Err(error) => refusal(error, election_id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+    use election_core::session::Stage;
+
+    use crate::console::tests::{Fixture, fetch, fixture};
+
+    fn base(f: &Fixture, position: i64) -> String {
+        format!("/operator/elections/{}/positions/{position}", f.election)
+    }
+
+    async fn state_of(f: &Fixture, position: i64) -> String {
+        f.store
+            .positions(f.election)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == position)
+            .unwrap()
+            .state
+    }
+
+    async fn audit_actions(f: &Fixture) -> Vec<String> {
+        f.store
+            .recent_audit(50)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.action)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn parallel_starts_open_one_session_and_a_second_position_waits() {
+        let f = fixture(true).await;
+        let [first, second, _] = f.positions;
+        let uri = format!("{}/start", base(&f, first));
+
+        // The dialog is pre-filled from the position; the gate refuses a start at first.
+        let (status, dialog) = fetch(&f, &uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(dialog.contains("value=\"60\""));
+        let (status, _, body) = f.post(&uri, "seconds=60").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body.contains("clock"));
+        assert_eq!(state_of(&f, first).await, "ready");
+
+        f.pass_gate().await;
+        let (one, two) = tokio::join!(f.post(&uri, "seconds=60"), f.post(&uri, "seconds=60"));
+        let mut statuses = [one.0, two.0];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::SEE_OTHER, StatusCode::CONFLICT]);
+        assert_eq!(state_of(&f, first).await, "s1_open");
+
+        // Another position cannot start while the first is open.
+        let (status, _, body) = f
+            .post(&format!("{}/start", base(&f, second)), "seconds=60")
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(!body.is_empty());
+        assert_eq!(state_of(&f, second).await, "ready");
+        // Bad durations are refused.
+        let (status, ..) = f
+            .post(&format!("{}/start", base(&f, second)), "seconds=5")
+            .await;
+        assert_ne!(status, StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn a_session_closes_at_zero_and_a_closed_position_blocks_until_voided() {
+        let mut f = fixture(true).await;
+        let [first, second, _] = f.positions;
+        f.pass_gate().await;
+        f.post(&format!("{}/start", base(&f, first)), "seconds=60")
+            .await;
+
+        // A submit admitted before zero finishes inside the grace; one after is refused.
+        let permit = f.controller.admit_submit().expect("open");
+        f.clock.advance_ms(60_000);
+        f.controller.tick().await.unwrap();
+        assert!(f.controller.admit_submit().is_none());
+        assert_eq!(state_of(&f, first).await, "s1_open", "still draining");
+        assert!(permit.may_commit());
+        drop(permit);
+        f.controller.tick().await.unwrap();
+        assert_eq!(state_of(&f, first).await, "s1_closed");
+
+        // Closed positions block every other start until voided.
+        let start_second = format!("{}/start", base(&f, second));
+        assert_eq!(
+            f.post(&start_second, "seconds=60").await.0,
+            StatusCode::CONFLICT
+        );
+        f.step_up().await;
+        let (status, ..) = f
+            .post(&format!("{}/void", base(&f, first)), "reason=rerun")
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(state_of(&f, first).await, "ready");
+        assert_eq!(
+            f.post(&start_second, "seconds=60").await.0,
+            StatusCode::SEE_OTHER
+        );
+    }
+
+    #[tokio::test]
+    async fn close_now_needs_no_step_up_and_stops_submits_at_once() {
+        let f = fixture(true).await;
+        f.pass_gate().await;
+        let started = f
+            .controller
+            .start(f.positions[0], Stage::One, 60)
+            .await
+            .unwrap();
+        let uri = format!(
+            "/operator/elections/{}/sessions/{}/close",
+            f.election, started.session_id
+        );
+        let (status, ..) = f.post(&uri, "").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(f.controller.admit_submit().is_none());
+        assert!(!f.controller.is_running(started.session_id));
+        assert_eq!(state_of(&f, f.positions[0]).await, "s1_closed");
+        assert!(audit_actions(&f).await.iter().any(|a| a.contains("close")));
+        // Closing again is refused with a reason.
+        assert_eq!(f.post(&uri, "").await.0, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn extend_needs_step_up_and_a_reason_and_moves_the_deadline() {
+        let mut f = fixture(true).await;
+        f.pass_gate().await;
+        let started = f
+            .controller
+            .start(f.positions[0], Stage::One, 60)
+            .await
+            .unwrap();
+        let uri = format!(
+            "/operator/elections/{}/sessions/{}/extend",
+            f.election, started.session_id
+        );
+        assert_eq!(f.controller.public_state().remaining_ms, 60_000);
+
+        let (status, ..) = f.post(&uri, "seconds=30&reason=slow+wifi").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "no step-up");
+        f.step_up().await;
+        let (status, ..) = f.post(&uri, "seconds=30&reason=+").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "no reason");
+        let (status, ..) = f.post(&uri, "seconds=30&reason=slow+wifi").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(f.controller.public_state().remaining_ms, 90_000);
+        assert!(audit_actions(&f).await.contains(&"session_extended".into()));
+        let extended = f.store.unfinished_session().await.unwrap().unwrap();
+        assert_eq!(extended.extended_seconds, 30);
+
+        // Out-of-range lengths are refused, and so is an extension at zero.
+        f.step_up().await;
+        assert_ne!(
+            f.post(&uri, "seconds=5&reason=x").await.0,
+            StatusCode::SEE_OTHER
+        );
+        f.step_up().await;
+        f.clock.advance_ms(90_000);
+        let (status, ..) = f.post(&uri, "seconds=30&reason=late").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(f.controller.public_state().remaining_ms, 0);
+    }
+
+    #[tokio::test]
+    async fn void_needs_step_up_and_a_reason() {
+        let mut f = fixture(true).await;
+        f.pass_gate().await;
+        f.controller
+            .start(f.positions[0], Stage::One, 60)
+            .await
+            .unwrap();
+        let uri = format!("{}/void", base(&f, f.positions[0]));
+        let (status, page) = fetch(&f, &uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("stage 1"));
+
+        assert_eq!(
+            f.post(&uri, "reason=oops").await.0,
+            StatusCode::FORBIDDEN,
+            "no step-up"
+        );
+        f.step_up().await;
+        assert_eq!(
+            f.post(&uri, "reason=").await.0,
+            StatusCode::BAD_REQUEST,
+            "no reason"
+        );
+        assert_eq!(state_of(&f, f.positions[0]).await, "s1_open");
+        // The refused attempt without a reason did not use up the step-up.
+        let (status, ..) = f.post(&uri, "reason=oops").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(state_of(&f, f.positions[0]).await, "ready");
+        assert!(f.controller.admit_submit().is_none());
+        assert!(f.store.unfinished_session().await.unwrap().is_none());
+        // Each step-up pays for one action only.
+        assert_eq!(f.post(&uri, "reason=again").await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn an_unopposed_position_cannot_start_and_can_be_elected() {
+        let mut f = fixture(true).await;
+        let unopposed = f.positions[2];
+        f.pass_gate().await;
+        let (status, ..) = f
+            .post(&format!("{}/start", base(&f, unopposed)), "seconds=60")
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (_, console) = fetch(&f, &crate::console::tests::console(&f)).await;
+        assert!(console.contains("Elect unopposed"));
+        let (status, ..) = f
+            .post(&format!("{}/elect-unopposed", base(&f, unopposed)), "")
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(state_of(&f, unopposed).await, "elected");
+        // A contested position cannot be elected this way.
+        assert_eq!(
+            f.post(&format!("{}/elect-unopposed", base(&f, f.positions[0])), "")
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        // An elected position cannot be voided.
+        f.step_up().await;
+        let (status, ..) = f
+            .post(&format!("{}/void", base(&f, unopposed)), "reason=undo")
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(state_of(&f, unopposed).await, "elected");
+    }
+}

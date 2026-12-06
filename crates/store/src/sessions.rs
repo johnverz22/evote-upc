@@ -121,6 +121,15 @@ impl Store {
         Ok((store, StartupReport { audit_entries }))
     }
 
+    /// The largest random ballot delay in seconds (decision 14); 20 if unset.
+    pub async fn ballot_delay_max_seconds(&self) -> Result<i64, StoreError> {
+        let value: Option<(String,)> =
+            sqlx::query_as("SELECT value FROM settings WHERE key = 'ballot_delay_max_seconds'")
+                .fetch_optional(&self.main_read)
+                .await?;
+        Ok(value.and_then(|(v,)| v.parse().ok()).unwrap_or(20))
+    }
+
     /// The one open or suspended session, if any.
     pub async fn unfinished_session(&self) -> Result<Option<SessionRecord>, StoreError> {
         Ok(sqlx::query_as(

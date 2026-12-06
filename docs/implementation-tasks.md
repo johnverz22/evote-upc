@@ -218,14 +218,14 @@ Decisions (settled here so none of them blocks work):
   - [x] `GET .../console/live`: the live fragment, refreshed by `htmx` every 2 s; the countdown is shown from the server's remaining time and is display only
   - [x] Start buttons are disabled with the reason ("another position is unfinished", "start-up checks incomplete", "unopposed", "election not open") and the decision 18 note
   - [x] Tests: needs the operator session; shows states and `R`; the turnout count follows seeded participation rows; no field of a voter or a ballot appears in the page; with the election not open the console says so
-- [ ] M5.2 Start, close, extend, void, with monotonic deadline and 10-second commit grace (S15); duration pre-filled from position or admin default (60 s)
-  - [ ] **Start**: dialog with stage and editable duration (decision 5); `POST .../positions/{id}/start`; the controller arms the monotonic deadline after the commit and before the first state push; a refused start gives one clear reason
-  - [ ] **Close now** and automatic close at zero through `tick`; the Draining phase and permit rules of decision 4
-  - [ ] **Extend** with step-up and reason; adds seconds to the deadline and to `extended_seconds`; refused after the deadline, while draining or suspended
-  - [ ] **Void** with step-up and reason (decision 7), from any unfinished state; a confirm page that names the effect
-  - [ ] **Elect unopposed** (decision 8)
-  - [ ] Bind the unlock to the open session (decision 15) and make the voter guard re-check it on every request
-  - [ ] Tests (manual clock): two parallel Start requests yield exactly one open session; a second position cannot start while the first is open, closed or awaiting review, and can after a void; at zero the session closes without any request, and a submit permit taken before zero finishes inside the grace while one taken after is refused; extend moves the deadline and is audited; extend at or after zero is refused; void from each state returns the position to `ready` and keeps the session row flagged; void of an elected position is refused; a single-nominee position cannot start and can be elected; step-up is required exactly for extend, void and resume; a voter session bound to a closed session stops working
+- [x] M5.2 Start, close, extend, void, with monotonic deadline and 10-second commit grace (S15); duration pre-filled from position or admin default (60 s)
+  - [x] **Start**: dialog with stage and editable duration (decision 5); `POST .../positions/{id}/start`; the controller arms the monotonic deadline after the commit and before the first state push; a refused start gives one clear reason
+  - [x] **Close now** and automatic close at zero through `tick`; the Draining phase and permit rules of decision 4
+  - [x] **Extend** with step-up and reason; adds seconds to the deadline and to `extended_seconds`; refused after the deadline, while draining or suspended
+  - [x] **Void** with step-up and reason (decision 7), from any unfinished state; a confirm page that names the effect
+  - [x] **Elect unopposed** (decision 8)
+  - [x] Bind the unlock to the open session (decision 15) and make the voter guard re-check it on every request
+  - [x] Tests (manual clock): two parallel Start requests yield exactly one open session; a second position cannot start while the first is open, closed or awaiting review, and can after a void; at zero the session closes without any request, and a submit permit taken before zero finishes inside the grace while one taken after is refused; extend moves the deadline and is audited; extend at or after zero is refused; void from each state returns the position to `ready` and keeps the session row flagged; void of an elected position is refused; a single-nominee position cannot start and can be elected; step-up is required exactly for extend, void and resume; a voter session bound to a closed session stops working
 - [ ] M5.3 SSE push with jittered polling fallback; 0 to 20 s ballot delay
   - [ ] `GET /session/events` and `GET /session/state` (decision 13); the version number increases on every change; `Cache-Control: no-store`
   - [ ] Embedded script `session-live.js` (no inline script, strict CSP): SSE with backoff, polling fallback with jitter, a local countdown from `performance.now()`, the random ballot delay of decision 14; a `<noscript>` refresh link

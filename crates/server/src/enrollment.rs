@@ -503,6 +503,8 @@ pub(crate) struct VoterSession {
     pub(crate) voter_id: i64,
     #[allow(dead_code)]
     pub(crate) election_id: i64,
+    /// The position session this unlock is bound to (M5 decision 15).
+    pub(crate) position_session_id: i64,
     last_seen: Instant,
 }
 
@@ -521,12 +523,14 @@ impl VoterSessionStore {
         device_id: i64,
         voter_id: i64,
         election_id: i64,
+        position_session_id: i64,
         previous_token: Option<&str>,
     ) -> String {
         self.create_at(
             device_id,
             voter_id,
             election_id,
+            position_session_id,
             previous_token,
             Instant::now(),
         )
@@ -537,6 +541,7 @@ impl VoterSessionStore {
         device_id: i64,
         voter_id: i64,
         election_id: i64,
+        position_session_id: i64,
         previous_token: Option<&str>,
         now: Instant,
     ) -> String {
@@ -553,6 +558,7 @@ impl VoterSessionStore {
                 device_id,
                 voter_id,
                 election_id,
+                position_session_id,
                 last_seen: now,
             },
         );
@@ -637,13 +643,13 @@ mod tests {
     fn voter_session_idle_expiry_rotation_and_device_binding() {
         let store = VoterSessionStore::new();
         let t0 = Instant::now();
-        let tok1 = store.create_at(10, 100, 1, None, t0);
+        let tok1 = store.create_at(10, 100, 1, 7, None, t0);
         assert!(store.authenticate_at(&tok1, 10, t0).is_some());
         // Session never works with another device.
         assert!(store.authenticate_at(&tok1, 11, t0).is_none());
 
         // Rotation invalidates tok1.
-        let tok2 = store.create_at(10, 100, 1, Some(&tok1), t0);
+        let tok2 = store.create_at(10, 100, 1, 7, Some(&tok1), t0);
         assert_ne!(tok1, tok2);
         assert!(store.authenticate_at(&tok1, 10, t0).is_none());
         assert!(store.authenticate_at(&tok2, 10, t0).is_some());
