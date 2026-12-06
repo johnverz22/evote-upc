@@ -225,6 +225,7 @@ mod tests {
         http::{Request, StatusCode, header},
     };
     use election_core::session::Stage;
+    use sqlx::ConnectOptions;
     use tower::ServiceExt;
 
     use crate::console::tests::{Fixture, fixture};
@@ -520,8 +521,25 @@ mod tests {
         assert!(body.contains("not closed"));
         assert!(open.audit("key_load_failed").await.is_empty());
 
-        // Closed but never sealed: R3 fails, so no ballot is opened.
-        let unsealed = setup(true, false, Some(key_dir())).await;
+        // Closed, then an extra ballot appears outside the app: R3 fails, so
+        // no ballot is opened.
+        let unsealed = setup(true, true, Some(key_dir())).await;
+        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(unsealed.f._dir.path().join(store::BALLOTS_DB))
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO ballots (id, position_session_id, sealed_payload, inclusion_hash)
+             VALUES (?, ?, x'01', ?)",
+        )
+        .bind([7_u8; 16].as_slice())
+        .bind(unsealed.session)
+        .bind([7_u8; 32].as_slice())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let runs_before = unsealed.audit("reconciliation").await.len();
         let (status, _, _, body) = unsealed.post(PASSPHRASE).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(body.contains("R3 FAIL"), "{body}");
@@ -535,7 +553,7 @@ mod tests {
                 .is_none()
         );
         assert!(unsealed.audit("key_load_failed").await.is_empty());
-        assert_eq!(unsealed.audit("reconciliation").await.len(), 1);
+        assert_eq!(unsealed.audit("reconciliation").await.len(), runs_before + 1);
         // The refusal did not count against the passphrase limiter.
         for _ in 0..4 {
             assert_eq!(unsealed.post(PASSPHRASE).await.0, StatusCode::CONFLICT);

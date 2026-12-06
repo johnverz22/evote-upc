@@ -798,6 +798,13 @@ impl SessionController {
                     lock(&this.inner.final_batches).extend(pending[done..].iter().copied());
                     return Err(error.into());
                 }
+                // Then seal the ballots and run R1 to R4 once (M7.2). The
+                // sealing and the run are safe to repeat, so a failure keeps
+                // the session queued like a failed batch.
+                if let Err(error) = this.inner.store.close_reconciliation(*session_id).await {
+                    lock(&this.inner.final_batches).extend(pending[done..].iter().copied());
+                    return Err(error.into());
+                }
             }
             Ok(())
         })
@@ -1213,9 +1220,12 @@ mod tests {
         assert!(store.verify_audit_chain().await.is_ok());
         let actions = audit_actions(&store).await;
         assert!(actions.iter().any(|a| a == "session_resumed"));
-        // The close sequence ends with one counts-only entry (M6.6).
-        assert_eq!(actions[0], "session_ballots_committed");
-        assert_eq!(actions[1], "session_closed");
+        // The close sequence: the final batch (one counts-only entry, M6.6),
+        // then the seal and one reconciliation run (M7.2).
+        assert_eq!(actions[0], "reconciliation");
+        assert_eq!(actions[1], "ballots_sealed");
+        assert_eq!(actions[2], "session_ballots_committed");
+        assert_eq!(actions[3], "session_closed");
     }
 
     #[tokio::test]

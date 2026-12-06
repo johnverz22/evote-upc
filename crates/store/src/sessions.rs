@@ -104,7 +104,8 @@ pub struct StoredTally {
 /// spool exist (M6.6) callers pass [`SpoolState::EMPTY`]; R2 then passes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SpoolState {
-    /// Spool segment files still present for the session.
+    /// Spooled records still in the session's spool files (the empty segment
+    /// the batch writer leaves behind does not count).
     pub segments_remaining: u64,
     /// Spooled records whose inclusion hash is not in `ballots.db`.
     pub spooled_not_committed: u64,
@@ -581,6 +582,44 @@ impl Store {
             .append_audit("system", "reconciliation", &detail)
             .await?;
         Ok(result)
+    }
+
+    /// What the spool still holds for a session. With `rerun`, the batch
+    /// writer runs once more first when records are left over (R2, M7
+    /// decision 8); without it nothing is written, which is what a page that
+    /// only displays the state uses.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Busy`] when the writer queue is full, a spool error, or a
+    /// database error.
+    pub async fn spool_state(
+        &self,
+        session_id: i64,
+        rerun: bool,
+    ) -> Result<SpoolState, StoreError> {
+        self.writer.spool_state(session_id, rerun).await
+    }
+
+    /// The step that follows a close, after the final batch (M7 decision 2):
+    /// reads the spool state (re-running the batch writer once if records are
+    /// left), seals the ballots when the spool is empty, and runs R1 to R4,
+    /// leaving one `ballots_sealed` entry (unless the spool was not empty) and
+    /// one `reconciliation` entry. Safe to repeat.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::spool_state`], [`Store::seal_session_ballots`] and
+    /// [`Store::reconcile_session`].
+    pub async fn close_reconciliation(
+        &self,
+        session_id: i64,
+    ) -> Result<election_core::reconcile::Reconciliation, StoreError> {
+        let spool = self.spool_state(session_id, true).await?;
+        if spool == SpoolState::EMPTY {
+            self.seal_session_ballots(session_id).await?;
+        }
+        self.reconcile_session(session_id, spool).await
     }
 
     /// The election a session belongs to, if the session exists.

@@ -20,10 +20,15 @@ use store::SpoolState;
 
 use crate::{AppState, escape_html, require_reason, store_error_response, web};
 
-/// Until the batch writer and spool exist (M6.6) the spool is empty and R2
-/// passes (`SpoolState::EMPTY`); M6.6 replaces this one function.
-fn spool_state() -> SpoolState {
-    SpoolState::EMPTY
+/// The spool state R2 uses. The page only displays it (`rerun` false, nothing
+/// is written); **Run again**, an acknowledgement and the tally re-run the
+/// batch writer once first.
+async fn spool_state(
+    state: &AppState,
+    session_id: i64,
+    rerun: bool,
+) -> Result<SpoolState, store::StoreError> {
+    state.store.spool_state(session_id, rerun).await
 }
 
 /// The operator actor name recorded for these actions.
@@ -71,11 +76,11 @@ pub(crate) async fn page(
         return response;
     }
     let back = console_href(election_id);
-    let report = match state
-        .store
-        .reconciliation_report(session_id, spool_state())
-        .await
-    {
+    let spool = match spool_state(&state, session_id, false).await {
+        Ok(spool) => spool,
+        Err(error) => return store_error_response(error, &back),
+    };
+    let report = match state.store.reconciliation_report(session_id, spool).await {
         Ok(report) => report,
         Err(error) => return store_error_response(error, &back),
     };
@@ -222,11 +227,11 @@ pub(crate) async fn run(
     if let Err(response) = belongs(&state, election_id, session_id).await {
         return response;
     }
-    match state
-        .store
-        .reconcile_session(session_id, spool_state())
-        .await
-    {
+    let spool = match spool_state(&state, session_id, true).await {
+        Ok(spool) => spool,
+        Err(error) => return store_error_response(error, &console_href(election_id)),
+    };
+    match state.store.reconcile_session(session_id, spool).await {
         Ok(_) => Redirect::to(&href(election_id, session_id)).into_response(),
         Err(error) => store_error_response(error, &console_href(election_id)),
     }
@@ -250,9 +255,13 @@ pub(crate) async fn acknowledge(
         Ok(reason) => reason,
         Err(response) => return response,
     };
+    let spool = match spool_state(&state, session_id, true).await {
+        Ok(spool) => spool,
+        Err(error) => return store_error_response(error, &href(election_id, session_id)),
+    };
     match state
         .store
-        .acknowledge_r4(session_id, ACTOR, reason, spool_state())
+        .acknowledge_r4(session_id, ACTOR, reason, spool)
         .await
     {
         Ok(_) => Redirect::to(&href(election_id, session_id)).into_response(),
@@ -293,6 +302,7 @@ mod tests {
         http::{Request, StatusCode},
     };
     use election_core::session::Stage;
+    use sqlx::ConnectOptions;
     use tower::ServiceExt;
 
     use crate::console::tests::{Fixture, fetch, fixture};
@@ -305,9 +315,10 @@ mod tests {
         parse_public_key_hex(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
-    /// An open election with the first position's session closed, and sealed
-    /// unless `sealed` is false. Nobody voted, so R1 to R4 pass when sealed.
-    async fn closed_session(sealed: bool) -> (Fixture, i64) {
+    /// An open election with the first position's session closed. The close
+    /// sequence has sealed it and run R1 to R4 once (M7.2); nobody voted, so
+    /// all four pass.
+    async fn closed_session() -> (Fixture, i64) {
         let f = fixture(false).await;
         f.store
             .import_election_public_key(f.election, &fixture_pub("election.pub"))
@@ -327,9 +338,6 @@ mod tests {
         let session = started.session_id;
         f.controller.close_now(session).await.unwrap();
         f.controller.tick().await.unwrap();
-        if sealed {
-            f.store.seal_session_ballots(session).await.unwrap();
-        }
         (f, session)
     }
 
@@ -353,7 +361,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_page_needs_the_operator_session() {
-        let (f, session) = closed_session(true).await;
+        let (f, session) = closed_session().await;
         let target = uri(&f, session, "");
         let response = f
             .app
@@ -380,7 +388,7 @@ mod tests {
 
     #[tokio::test]
     async fn viewing_the_page_shows_the_four_results_and_writes_nothing() {
-        let (f, session) = closed_session(true).await;
+        let (f, session) = closed_session().await;
         let before = entries(&f, "reconciliation").await.len();
         let audit_before = f.store.verify_audit_chain().await.unwrap();
         let (status, body) = fetch(&f, &uri(&f, session, "")).await;
@@ -398,8 +406,10 @@ mod tests {
 
     #[tokio::test]
     async fn run_again_leaves_exactly_one_entry_per_press_and_returns_to_the_page() {
-        let (f, session) = closed_session(true).await;
-        for expected in 1..=2 {
+        let (f, session) = closed_session().await;
+        let base = entries(&f, "reconciliation").await.len();
+        assert_eq!(base, 1, "the close sequence ran the checks once");
+        for expected in base + 1..=base + 2 {
             let (status, location, _) = f.post(&uri(&f, session, "/run"), "").await;
             assert_eq!(status, StatusCode::SEE_OTHER);
             assert_eq!(location, uri(&f, session, ""));
@@ -413,20 +423,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unsealed_session_fails_r3_and_the_page_says_the_tally_is_blocked() {
-        let (f, session) = closed_session(false).await;
+    async fn an_extra_ballot_fails_r1_and_r3_and_the_page_says_the_tally_is_blocked() {
+        let (f, session) = closed_session().await;
+        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(f._dir.path().join(store::BALLOTS_DB))
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO ballots (id, position_session_id, sealed_payload, inclusion_hash)
+             VALUES (?, ?, x'01', ?)",
+        )
+        .bind([7_u8; 16].as_slice())
+        .bind(session)
+        .bind([7_u8; 32].as_slice())
+        .execute(&mut conn)
+        .await
+        .unwrap();
         let (_, body) = fetch(&f, &uri(&f, session, "")).await;
-        assert!(
-            body.contains("FAIL: the session was never sealed"),
-            "{body}"
-        );
+        assert!(body.contains("FAIL: 1 ballots but only 0 receipts"), "{body}");
+        assert!(body.contains("FAIL: the ballots no longer match"), "{body}");
         assert!(body.contains("The tally is blocked"));
         assert!(body.contains("Publishing is blocked"));
     }
 
     #[tokio::test]
+    async fn closing_seals_the_session_and_runs_the_checks_once() {
+        let (f, session) = closed_session().await;
+        assert_eq!(
+            entries(&f, "ballots_sealed").await.len(),
+            1,
+            "sealed at close"
+        );
+        let runs = entries(&f, "reconciliation").await;
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].starts_with(&format!("session={session}; r1=pass; r2=pass; r3=pass")));
+        assert!(f.store.recorded_sealed_root(session).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
     async fn nothing_flagged_means_nothing_to_acknowledge() {
-        let (f, session) = closed_session(true).await;
+        let (f, session) = closed_session().await;
         let (status, _, _) = f
             .post(&uri(&f, session, "/acknowledge"), "reason=looks+fine")
             .await;
@@ -438,7 +475,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_r5_note_is_recorded_shown_escaped_and_bounded() {
-        let (f, session) = closed_session(true).await;
+        let (f, session) = closed_session().await;
         let (status, location, _) = f
             .post(
                 &uri(&f, session, "/note"),
@@ -466,7 +503,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_of_another_election_or_an_unknown_one_is_not_found() {
-        let (f, session) = closed_session(true).await;
+        let (f, session) = closed_session().await;
         let other = format!(
             "/operator/elections/{}/sessions/{session}/reconciliation",
             f.election + 1
@@ -484,7 +521,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_console_links_a_closed_position_to_its_reconciliation() {
-        let (f, session) = closed_session(true).await;
+        let (f, session) = closed_session().await;
         let (_, body) = fetch(&f, &crate::console::tests::console(&f)).await;
         assert!(body.contains(&uri(&f, session, "")), "{body}");
         assert!(body.contains("Reconciliation</a>"));

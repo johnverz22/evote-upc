@@ -177,6 +177,11 @@ enum Command {
         position_session_id: i64,
         reply: oneshot::Sender<Result<BallotTotals, StoreError>>,
     },
+    SpoolState {
+        position_session_id: i64,
+        rerun: bool,
+        reply: oneshot::Sender<Result<crate::SpoolState, StoreError>>,
+    },
     ReplaySpool {
         reply: oneshot::Sender<Result<Vec<ReplayedSession>, StoreError>>,
     },
@@ -258,6 +263,22 @@ impl WriterHandle {
         self.tx
             .try_send(Command::FinishBallots {
                 position_session_id,
+                reply,
+            })
+            .map_err(map_send_error)?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
+    }
+
+    pub(crate) async fn spool_state(
+        &self,
+        position_session_id: i64,
+        rerun: bool,
+    ) -> Result<crate::SpoolState, StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::SpoolState {
+                position_session_id,
+                rerun,
                 reply,
             })
             .map_err(map_send_error)?;
@@ -787,6 +808,14 @@ async fn run(mut conn: SqliteConnection, mut side: BallotSide, mut rx: mpsc::Rec
                 reply,
             } => {
                 let result = finish_ballots(&mut conn, &mut side, position_session_id).await;
+                let _ = reply.send(result);
+            }
+            Command::SpoolState {
+                position_session_id,
+                rerun,
+                reply,
+            } => {
+                let result = spool_state(&mut side, position_session_id, rerun).await;
                 let _ = reply.send(result);
             }
             Command::ReplaySpool { reply } => {
@@ -3113,6 +3142,41 @@ async fn finish_ballots(
     checkpoint_truncate(conn).await?;
     checkpoint_truncate(&mut side.conn).await?;
     Ok(totals)
+}
+
+/// What the spool still holds for a session (M7.2, R2). With `rerun` and
+/// records left over, the batch writer runs once more before the state is
+/// read, so a failure that the next batch fixes does not fail R2.
+async fn spool_state(
+    side: &mut BallotSide,
+    position_session_id: i64,
+    rerun: bool,
+) -> Result<crate::SpoolState, StoreError> {
+    let mut left = side
+        .spool
+        .hashes(position_session_id)
+        .map_err(|error| spool_error(&error))?;
+    if rerun && !left.is_empty() {
+        run_batch(side, position_session_id).await?;
+        left = side
+            .spool
+            .hashes(position_session_id)
+            .map_err(|error| spool_error(&error))?;
+    }
+    let mut not_committed = 0_u64;
+    for hash in &left {
+        let known = sqlx::query("SELECT 1 FROM ballots WHERE inclusion_hash = ?")
+            .bind(hash.as_slice())
+            .fetch_optional(&mut side.conn)
+            .await?;
+        if known.is_none() {
+            not_committed += 1;
+        }
+    }
+    Ok(crate::SpoolState {
+        segments_remaining: u64::try_from(left.len()).unwrap_or(u64::MAX),
+        spooled_not_committed: not_committed,
+    })
 }
 
 /// Replay at start-up (M6 decision 15), after the sessions are suspended and

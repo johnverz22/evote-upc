@@ -20,7 +20,7 @@ use crypto_box::SecretKey;
 use election_core::ballot::{self, BallotError, Choice};
 use election_core::reconcile::Reconciliation;
 use evidence_format::TallyRecord;
-use store::{EvidenceFacts, SealedBallot, SpoolState, Store, StoreError, StoredTally, TallyWrite};
+use store::{EvidenceFacts, SealedBallot, Store, StoreError, StoredTally, TallyWrite};
 use zeroize::Zeroizing;
 
 use crate::evidence::{AssembleError, assemble, tally_write};
@@ -230,7 +230,8 @@ pub fn compute_tally(
 /// 4. The keys are loaded, used and dropped on one blocking thread
 ///    ([`compute_tally`]); the store write follows with no key in scope.
 ///
-/// `spool` is [`SpoolState::EMPTY`] until the batch writer exists (M6.6).
+/// R2 reads the real spool state and re-runs the batch writer once before it
+/// can fail (`Store::spool_state` with `rerun`).
 ///
 /// # Errors
 ///
@@ -260,8 +261,12 @@ pub async fn run_tally(
     };
     store.evidence_facts(session_id).await.map_err(not_ready)?;
 
+    let spool = store
+        .spool_state(session_id, true)
+        .await
+        .map_err(TallyError::Store)?;
     let reconciliation = store
-        .reconcile_session(session_id, SpoolState::EMPTY)
+        .reconcile_session(session_id, spool)
         .await
         .map_err(TallyError::Store)?;
     if !reconciliation.allows_tally() {

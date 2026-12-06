@@ -3106,3 +3106,38 @@ async fn a_correction_approved_before_opening_is_not_rolled_back() {
         R4::Pass => panic!("the voter was already in South when the session opened"),
     }
 }
+
+// ---- M7.2 group 4: the step at close ----------------------------------------
+
+#[tokio::test]
+async fn close_reconciliation_seals_once_and_runs_the_checks_each_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, _) = started_first_session(dir.path()).await;
+    store
+        .close_session(session, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.spool_state(session, false).await.unwrap(),
+        SpoolState::EMPTY
+    );
+
+    let run = store.close_reconciliation(session).await.unwrap();
+    assert!(run.allows_tally());
+    assert_eq!(entries_of(&store, "ballots_sealed").await.len(), 1);
+    assert_eq!(reconciliation_entries(&store).await.len(), 1);
+    assert!(store.recorded_sealed_root(session).await.unwrap().is_some());
+
+    // Repeating (a retried tick) seals nothing twice and adds one run.
+    store.close_reconciliation(session).await.unwrap();
+    assert_eq!(entries_of(&store, "ballots_sealed").await.len(), 1);
+    assert_eq!(reconciliation_entries(&store).await.len(), 2);
+}
+
+#[tokio::test]
+async fn close_reconciliation_on_an_open_session_is_refused_and_writes_no_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, _) = started_first_session(dir.path()).await;
+    assert!(store.close_reconciliation(session).await.is_err());
+    assert!(reconciliation_entries(&store).await.is_empty());
+}
