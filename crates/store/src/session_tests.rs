@@ -1473,6 +1473,207 @@ mod submit {
         }
     }
 
+    /// A real disk spool whose durable append can be made to fail, so a submit
+    /// dies before its fsync.
+    struct FailsAppend {
+        inner: DiskSpool,
+        fail: Arc<AtomicBool>,
+    }
+
+    impl SpoolFiles for FailsAppend {
+        fn append_durable(&mut self, session: i64, records: &[Vec<u8>]) -> io::Result<()> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(io::Error::other("injected crash before the fsync"));
+            }
+            self.inner.append_durable(session, records)
+        }
+
+        fn contains_inclusion_hash(
+            &mut self,
+            session: i64,
+            inclusion_hash: &[u8; 32],
+        ) -> io::Result<bool> {
+            self.inner.contains_inclusion_hash(session, inclusion_hash)
+        }
+
+        fn hashes(&mut self, session: i64) -> io::Result<Vec<[u8; 32]>> {
+            self.inner.hashes(session)
+        }
+
+        fn sessions(&mut self) -> io::Result<Vec<i64>> {
+            self.inner.sessions()
+        }
+
+        fn begin_batch(&mut self, session: i64) -> io::Result<SpoolBatch> {
+            self.inner.begin_batch(session)
+        }
+
+        fn finish_batch(&mut self, session: i64, batch: &SpoolBatch) -> io::Result<()> {
+            self.inner.finish_batch(session, batch)
+        }
+    }
+
+    /// Stops the writer and opens the data directory again, as after a kill.
+    async fn restart(store: Store, dir: &Path) -> Store {
+        drop(store);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        Store::open(dir).await.unwrap()
+    }
+
+    /// Every ballot hash in `ballots.db`, by its first byte (the tests build
+    /// each hash from one repeated byte).
+    async fn stored_seeds(store: &Store) -> Vec<u8> {
+        let rows: Vec<(Vec<u8>,)> = sqlx::query_as("SELECT inclusion_hash FROM ballots")
+            .fetch_all(&store.ballots_read)
+            .await
+            .unwrap();
+        let mut seeds: Vec<u8> = rows.iter().map(|(hash,)| hash[0]).collect();
+        seeds.sort_unstable();
+        seeds
+    }
+
+    /// One session that goes through every crash point of the plan 9.2 table
+    /// and one restart. Receipted ballots are all present once, `D` is exactly
+    /// the number of unreceipted ones, and the retry rules finish the job.
+    #[tokio::test]
+    async fn every_crash_point_of_the_table_keeps_receipted_ballots_with_the_right_d() {
+        let dir = tempfile::tempdir().unwrap();
+        let fail = Arc::new(AtomicBool::new(false));
+        let spool = FailsAppend {
+            inner: DiskSpool::new(dir.path().join("spool")),
+            fail: Arc::clone(&fail),
+        };
+        let store = Store::open_with_spool(dir.path(), Box::new(spool))
+            .await
+            .unwrap();
+        let (session, voters) = open_session_with_voters(&store, 8).await;
+        let seed = |n: usize| u8::try_from(n).unwrap();
+
+        // Row 7, mid-delete: the first batch finished and the segment is gone.
+        store
+            .submit_ballot(item(voters[5], session, seed(5), true))
+            .await
+            .unwrap();
+        store.finish_session_ballots(session).await.unwrap();
+        assert_eq!(spooled(dir.path(), session), 0);
+
+        // Row 1, before the spool fsync: no receipt, nothing durable, no row.
+        fail.store(true, Ordering::SeqCst);
+        let lost = store
+            .submit_ballot(item(voters[0], session, seed(0), true))
+            .await;
+        assert!(matches!(lost, Err(StoreError::SubmitFailed(_))));
+        fail.store(false, Ordering::SeqCst);
+        assert_eq!(spooled(dir.path(), session), 0);
+
+        // Row 4, after the receipt: complete.
+        for n in [1, 2] {
+            let outcome = store
+                .submit_ballot(item(voters[n], session, seed(n), true))
+                .await
+                .unwrap();
+            assert!(matches!(outcome, SubmitOutcome::Receipt { .. }));
+        }
+
+        // Row 3, after the participation commit, before the reply arrives: the
+        // voter holds no receipt but the row and the spool record exist.
+        let SubmitOutcome::Receipt {
+            receipt_stamp: lost_reply,
+        } = store
+            .submit_ballot(item(voters[3], session, seed(3), true))
+            .await
+            .unwrap()
+        else {
+            panic!("expected a receipt");
+        };
+
+        // Row 2, after the spool fsync, before the participation commit: a
+        // durable record and no row for voter 4.
+        let orphan = election_core::spool::encode(session, &[seed(4); 32], &[0x5a; SEALED_LEN]);
+        let current = segments(dir.path(), session).pop().unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(format!("spool/session-{session}/{current}")))
+            .unwrap();
+        std::io::Write::write_all(&mut file, &orphan).unwrap();
+        drop(file);
+
+        // Row 6, after the batch commit, before the segment is deleted: voter
+        // 1's ballot is already in ballots.db while its record is still here.
+        insert_ballot_directly(dir.path(), session, [seed(1); 32]).await;
+
+        // Row 5, mid-batch, is the same state as the start of a batch: the
+        // transaction rolled back and the segment is intact.
+
+        // The kill and the restart. Replay runs before anything is accepted.
+        let store = restart(store, dir.path()).await;
+        let replayed = store.replay_spool().await.unwrap();
+        assert_eq!(replayed.len(), 1);
+        assert_eq!((replayed[0].moved, replayed[0].dropped), (3, 1));
+        assert_eq!(
+            replayed[0].totals,
+            BallotTotals {
+                participation: 4,
+                ballots: 5
+            }
+        );
+        assert_eq!(replayed[0].totals.unreceipted(), 1);
+        assert_eq!(spooled(dir.path(), session), 0);
+        assert_eq!(stored_seeds(&store).await, [1, 2, 3, 4, 5]);
+
+        // Row 3 again: the voter retries and gets the same receipt, with no
+        // second ballot and no change to D.
+        let again = store
+            .submit_ballot(item(voters[3], session, seed(3), true))
+            .await
+            .unwrap();
+        assert_eq!(
+            again,
+            SubmitOutcome::Receipt {
+                receipt_stamp: lost_reply
+            }
+        );
+        assert_eq!(store.participation_count(session).await.unwrap(), 4);
+        assert_eq!(store.ballot_count(session).await.unwrap(), 5);
+
+        // Row 2 again: voter 4 retries with the same code; D falls to zero.
+        let claimed = store
+            .submit_ballot(item(voters[4], session, seed(4), true))
+            .await
+            .unwrap();
+        assert!(matches!(claimed, SubmitOutcome::Receipt { .. }));
+        assert_eq!(store.participation_count(session).await.unwrap(), 5);
+        assert_eq!(store.ballot_count(session).await.unwrap(), 5);
+
+        // D is zero now, so someone else's counted code is refused (rule 4).
+        let stranger = store
+            .submit_ballot(item(voters[6], session, seed(2), true))
+            .await
+            .unwrap();
+        assert_eq!(stranger, SubmitOutcome::CodeRefused);
+        assert_eq!(store.participation_count(session).await.unwrap(), 5);
+
+        // Row 1 again: voter 0 submits normally after the failed attempt.
+        let fresh = store
+            .submit_ballot(item(voters[0], session, seed(0), true))
+            .await
+            .unwrap();
+        assert!(matches!(fresh, SubmitOutcome::Receipt { .. }));
+
+        // The close: every receipted ballot is present exactly once.
+        let totals = store.finish_session_ballots(session).await.unwrap();
+        assert_eq!(
+            totals,
+            BallotTotals {
+                participation: 6,
+                ballots: 6
+            }
+        );
+        assert_eq!(totals.unreceipted(), 0);
+        assert_eq!(stored_seeds(&store).await, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(spooled(dir.path(), session), 0);
+    }
+
     /// `join_all` without a new dependency: poll every future on this task.
     async fn futures_join_all<F: std::future::Future>(
         futures: impl IntoIterator<Item = F>,
