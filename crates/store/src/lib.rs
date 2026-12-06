@@ -21,7 +21,8 @@ use sqlx::{
 pub use error::StoreError;
 use roll::{ReferenceData, Voter};
 pub use sessions::{
-    CloseTrigger, SealedBallot, SealedSession, SessionRecord, StartedSession, StartupReport,
+    CloseTrigger, SealedBallot, SealedSession, SessionRecord, SpoolState, StartedSession,
+    StartupReport,
 };
 use writer::{WriteOnceKey, WriterHandle};
 

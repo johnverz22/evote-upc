@@ -1041,3 +1041,226 @@ async fn participation_for_reconcile_lists_participants_and_never_ballots() {
         Err(StoreError::InvalidReference(_))
     ));
 }
+
+// ---- M7.2 group 1: reconciliation runner ------------------------------------
+
+use election_core::reconcile::{R1, R2, R3, R4};
+
+async fn closed_sealed(
+    dir: &Path,
+    choices: &[election_core::ballot::Choice],
+    voters: &[i64],
+) -> (Store, i64) {
+    let (store, session, _) = started_first_session(dir).await;
+    seed_session(dir, &store, session, choices, voters).await;
+    store
+        .close_session(session, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    store.seal_session_ballots(session).await.unwrap();
+    (store, session)
+}
+
+async fn only_voter(dir: &Path) -> i64 {
+    let mut conn = raw(dir).await;
+    let (voter,): (i64,) = sqlx::query_as("SELECT id FROM voters LIMIT 1")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    voter
+}
+
+async fn reconciliation_entries(store: &Store) -> Vec<String> {
+    store
+        .recent_audit(50)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.action == "reconciliation")
+        .map(|e| e.detail)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_clean_session_passes_and_each_run_leaves_one_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = closed_sealed(dir.path(), &[], &[]).await;
+    let run = store
+        .reconcile_session(session, SpoolState::EMPTY)
+        .await
+        .unwrap();
+    assert!(run.integrity_ok() && run.allows_tally() && run.allows_publish(false));
+    assert_eq!(run.r4, R4::Pass);
+    store
+        .reconcile_session(session, SpoolState::EMPTY)
+        .await
+        .unwrap();
+    let entries = reconciliation_entries(&store).await;
+    assert_eq!(entries.len(), 2);
+    assert!(entries[0].contains("r1=pass; r2=pass; r3=pass; r4=pass"));
+}
+
+#[tokio::test]
+async fn more_ballots_than_participants_fails_r1() {
+    use election_core::ballot::Choice;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, _) = started_first_session(dir.path()).await;
+    let voter = only_voter(dir.path()).await;
+    seed_session(
+        dir.path(),
+        &store,
+        session,
+        &[Choice::Abstain, Choice::Nominee(1)],
+        &[voter],
+    )
+    .await;
+    store
+        .close_session(session, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    store.seal_session_ballots(session).await.unwrap();
+    let run = store
+        .reconcile_session(session, SpoolState::EMPTY)
+        .await
+        .unwrap();
+    assert_eq!(
+        run.r1,
+        R1::UnreceiptedBallots {
+            participation: 1,
+            ballots: 2
+        }
+    );
+    assert!(!run.allows_tally());
+}
+
+#[tokio::test]
+async fn a_spool_leftover_fails_r2() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = closed_sealed(dir.path(), &[], &[]).await;
+    let run = store
+        .reconcile_session(
+            session,
+            SpoolState {
+                segments_remaining: 1,
+                spooled_not_committed: 2,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        run.r2,
+        R2::Fail {
+            segments_remaining: 1,
+            spooled_not_committed: 2
+        }
+    );
+    assert!(!run.allows_tally());
+}
+
+#[tokio::test]
+async fn an_unsealed_session_has_no_recorded_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, _) = started_first_session(dir.path()).await;
+    store
+        .close_session(session, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    let run = store
+        .reconcile_session(session, SpoolState::EMPTY)
+        .await
+        .unwrap();
+    assert_eq!(run.r3, R3::NoRecordedRoot);
+}
+
+async fn ballots_conn(dir: &Path) -> SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(dir.join(BALLOTS_DB))
+        .connect()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_edited_deleted_or_extra_ballot_fails_r3() {
+    use election_core::ballot::Choice;
+    let choices = [Choice::Nominee(1), Choice::Nominee(2), Choice::Abstain];
+    for fault in ["edit", "delete", "extra"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, session) = closed_sealed(dir.path(), &choices, &[]).await;
+        let mut conn = ballots_conn(dir.path()).await;
+        match fault {
+            "edit" => {
+                conn.execute("DROP TRIGGER ballots_no_update").await.unwrap();
+                conn.execute("UPDATE ballots SET sealed_payload = x'00'")
+                    .await
+                    .unwrap();
+            }
+            "delete" => {
+                conn.execute("DROP TRIGGER ballots_no_delete").await.unwrap();
+                conn.execute("DELETE FROM ballots WHERE rowid IN (SELECT rowid FROM ballots LIMIT 1)")
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                sqlx::query(
+                    "INSERT INTO ballots (id, position_session_id, sealed_payload, inclusion_hash)
+                     VALUES (?, ?, x'01', ?)",
+                )
+                .bind([7_u8; 16].as_slice())
+                .bind(session)
+                .bind([7_u8; 32].as_slice())
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            }
+        }
+        let run = store
+            .reconcile_session(session, SpoolState::EMPTY)
+            .await
+            .unwrap();
+        assert!(
+            matches!(run.r3, R3::RootMismatch { .. }),
+            "{fault}: {:?}",
+            run.r3
+        );
+        assert!(!run.allows_tally(), "{fault}");
+    }
+}
+
+#[tokio::test]
+async fn an_edited_audit_entry_fails_r3_as_a_broken_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = closed_sealed(dir.path(), &[], &[]).await;
+    let mut conn = raw(dir.path()).await;
+    conn.execute("DROP TRIGGER audit_log_no_update").await.unwrap();
+    conn.execute("UPDATE audit_log SET detail = 'edited' WHERE action = 'session_started'")
+        .await
+        .unwrap();
+    let run = store
+        .reconcile_session(session, SpoolState::EMPTY)
+        .await
+        .unwrap();
+    assert!(matches!(run.r3, R3::ChainBroken(_)), "{:?}", run.r3);
+}
+
+#[tokio::test]
+async fn an_r4_flag_blocks_publish_until_acknowledged_but_not_the_tally() {
+    use election_core::ballot::Choice;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, _) = started_first_session(dir.path()).await;
+    let voter = only_voter(dir.path()).await;
+    seed_session(dir.path(), &store, session, &[Choice::Abstain], &[voter]).await;
+    store
+        .close_session(session, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    store.seal_session_ballots(session).await.unwrap();
+    let run = store
+        .reconcile_session(session, SpoolState::EMPTY)
+        .await
+        .unwrap();
+    assert!(run.allows_tally(), "an R4 flag never blocks the tally");
+    assert!(matches!(run.r4, R4::Flagged(_)));
+    assert!(!run.allows_publish(false));
+    assert!(run.allows_publish(true));
+}

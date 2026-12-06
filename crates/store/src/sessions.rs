@@ -43,6 +43,24 @@ pub struct SealedSession {
     pub root: election_core::merkle::Hash,
 }
 
+/// What the spool holds for a session at close. Until the batch writer and
+/// spool exist (M6.6) callers pass [`SpoolState::EMPTY`]; R2 then passes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpoolState {
+    /// Spool segment files still present for the session.
+    pub segments_remaining: u64,
+    /// Spooled records whose inclusion hash is not in `ballots.db`.
+    pub spooled_not_committed: u64,
+}
+
+impl SpoolState {
+    /// No segment and no uncommitted record.
+    pub const EMPTY: Self = Self {
+        segments_remaining: 0,
+        spooled_not_committed: 0,
+    };
+}
+
 /// The open or suspended session. All times are informational wall-clock text.
 #[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub struct SessionRecord {
@@ -368,6 +386,87 @@ impl Store {
             });
         }
         Ok(participants)
+    }
+
+    /// The Merkle root that the session's `ballots_sealed` audit entry
+    /// recorded, if the session was sealed.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database cannot be read or the entry holds no valid root.
+    pub async fn recorded_sealed_root(
+        &self,
+        session_id: i64,
+    ) -> Result<Option<election_core::merkle::Hash>, StoreError> {
+        let prefix = format!("session={session_id}; ");
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT detail FROM audit_log
+             WHERE action = 'ballots_sealed' AND substr(detail, 1, ?) = ?
+             ORDER BY id LIMIT 1",
+        )
+        .bind(i64::try_from(prefix.len()).unwrap_or(i64::MAX))
+        .bind(&prefix)
+        .fetch_optional(&self.main_read)
+        .await?;
+        let Some((detail,)) = row else {
+            return Ok(None);
+        };
+        detail
+            .rsplit_once("root=")
+            .and_then(|(_, hex)| election_core::merkle::from_hex(hex))
+            .map(Some)
+            .ok_or_else(|| StoreError::InvalidReference("a sealed root entry is malformed".into()))
+    }
+
+    /// Runs reconciliation R1 to R4 for a session and records one
+    /// `reconciliation` audit entry with a pass or fail per check and the
+    /// counts, never a voter or a ballot. Safe to repeat: each run adds one
+    /// entry. R2 takes the spool state from the caller (M7 decision 8).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the session does not exist or a read or the audit write fails.
+    /// A failed check is a result, not an error.
+    pub async fn reconcile_session(
+        &self,
+        session_id: i64,
+        spool: SpoolState,
+    ) -> Result<election_core::reconcile::Reconciliation, StoreError> {
+        use election_core::reconcile::{
+            R1, R2, R3, R4, Reconciliation, check_r1, check_r2, check_r3, check_r4,
+        };
+        let participants = self.participation_for_reconcile(session_id).await?;
+        let participation = u64::try_from(self.participation_count(session_id).await?)
+            .map_err(|_| StoreError::InvalidReference("negative participation count".into()))?;
+        let ballots = self.ballots_sorted(session_id).await?;
+        let ballot_count = u64::try_from(ballots.len()).unwrap_or(u64::MAX);
+        let recomputed = election_core::merkle::root_of_ballots(
+            ballots
+                .iter()
+                .map(|b| (&b.inclusion_hash, b.sealed_payload.as_slice())),
+        );
+        let recorded = self.recorded_sealed_root(session_id).await?;
+        let chain = election_core::audit::verify_chain(self.audit_entries().await?.iter());
+        let result = Reconciliation {
+            r1: check_r1(participation, ballot_count),
+            r2: check_r2(spool.segments_remaining, spool.spooled_not_committed),
+            r3: check_r3(recorded, recomputed, chain),
+            r4: check_r4(participants),
+        };
+        let word = |pass: bool| if pass { "pass" } else { "fail" };
+        let flags = result.audit_counts().1;
+        let detail = format!(
+            "session={session_id}; r1={}; r2={}; r3={}; r4={}; participation={participation}; \
+             ballots={ballot_count}; r4_flags={flags}",
+            word(result.r1 == R1::Pass),
+            word(result.r2 == R2::Pass),
+            word(result.r3 == R3::Pass),
+            word(result.r4 == R4::Pass),
+        );
+        self.writer
+            .append_audit("system", "reconciliation", &detail)
+            .await?;
+        Ok(result)
     }
 
     /// Records participation for a group of submits in one transaction and
