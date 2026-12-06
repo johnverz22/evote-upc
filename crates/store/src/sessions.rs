@@ -204,7 +204,9 @@ impl Store {
             .map(|(hash, sealed_payload)| {
                 let inclusion_hash = election_core::merkle::Hash::try_from(hash.as_slice())
                     .map_err(|_| {
-                        StoreError::InvalidReference("a stored inclusion hash is not 32 bytes".into())
+                        StoreError::InvalidReference(
+                            "a stored inclusion hash is not 32 bytes".into(),
+                        )
                     })?;
                 Ok(SealedBallot {
                     inclusion_hash,
@@ -342,7 +344,7 @@ impl Store {
         .fetch_all(&self.main_read)
         .await?;
         let mut conn = self.main_read.acquire().await?;
-        let geography = crate::writer::load_geography(&mut *conn).await?;
+        let geography = crate::writer::load_geography(&mut conn).await?;
         let mut participants = Vec::with_capacity(rows.len());
         for row in rows {
             let scope = crate::writer::to_core_scope(

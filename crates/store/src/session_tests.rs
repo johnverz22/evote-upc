@@ -880,7 +880,11 @@ async fn ballots_come_back_sorted_and_open_to_what_was_sealed() {
     let sorted = store.ballots_sorted(session).await.unwrap();
 
     assert_eq!(sorted.len(), choices.len());
-    assert!(sorted.windows(2).all(|w| w[0].inclusion_hash < w[1].inclusion_hash));
+    assert!(
+        sorted
+            .windows(2)
+            .all(|w| w[0].inclusion_hash < w[1].inclusion_hash)
+    );
     let mut expected: Vec<_> = seeded.codes.iter().map(ballot::inclusion_hash).collect();
     expected.sort();
     let got: Vec<_> = sorted.iter().map(|b| b.inclusion_hash).collect();
@@ -936,7 +940,11 @@ async fn sealing_records_the_root_once_and_matches_an_independent_computation() 
 
     let second = store.seal_session_ballots(session).await.unwrap();
     assert_eq!(second, first);
-    assert_eq!(audit_len(&store).await, before + 1, "a second call changes nothing");
+    assert_eq!(
+        audit_len(&store).await,
+        before + 1,
+        "a second call changes nothing"
+    );
     let sealed_entries = store
         .recent_audit(10)
         .await
@@ -988,7 +996,9 @@ async fn a_ballot_edited_outside_the_app_no_longer_matches_the_sealed_root() {
         .connect()
         .await
         .unwrap();
-    conn.execute("DROP TRIGGER ballots_no_update").await.unwrap();
+    conn.execute("DROP TRIGGER ballots_no_update")
+        .await
+        .unwrap();
     conn.execute("UPDATE ballots SET sealed_payload = x'00'")
         .await
         .unwrap();
@@ -1015,7 +1025,10 @@ async fn participation_for_reconcile_lists_participants_and_never_ballots() {
     assert_eq!(participants.len(), 1);
     assert!(participants[0].on_roll);
     assert!(participants[0].in_scope, "the position is national");
-    assert!(!participants[0].had_active_device, "nobody enrolled a device");
+    assert!(
+        !participants[0].had_active_device,
+        "nobody enrolled a device"
+    );
     match check_r4(participants) {
         R4::Flagged(flags) => {
             assert_eq!(flags.len(), 1);

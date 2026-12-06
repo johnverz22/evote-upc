@@ -173,10 +173,16 @@ fn changing_any_single_field_breaks_verification() {
             body,
             signature: signed.signature.clone(),
         };
-        assert!(!verifies(&forged, &verifying), "leaf {target} was not covered");
+        assert!(
+            !verifies(&forged, &verifying),
+            "leaf {target} was not covered"
+        );
         changed_leaves += 1;
     }
-    assert!(changed_leaves > 30, "only {changed_leaves} leaves were tried");
+    assert!(
+        changed_leaves > 30,
+        "only {changed_leaves} leaves were tried"
+    );
 }
 
 #[test]
@@ -194,7 +200,10 @@ fn the_golden_package_is_byte_identical() {
     let committed = std::fs::read(&path).unwrap_or_else(|_| {
         panic!("missing {GOLDEN}: run once with EVOTE_BLESS_GOLDEN=1 and review the file")
     });
-    assert_eq!(committed, fresh, "the signed package changed; review before blessing");
+    assert_eq!(
+        committed, fresh,
+        "the signed package changed; review before blessing"
+    );
     let read: Evidence = serde_json::from_slice(&committed).unwrap();
     assert!(verifies(&read, &key().verifying_key()));
 }

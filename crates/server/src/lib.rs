@@ -945,7 +945,8 @@ pub(crate) fn store_error_response(error: StoreError, back_href: &str) -> Respon
         | StoreError::SessionNotFound
         | StoreError::SessionSuspended
         | StoreError::SessionNotSuspended
-        | StoreError::DuplicateNominee => StatusCode::CONFLICT,
+        | StoreError::DuplicateNominee
+        | StoreError::KeyAlreadyImported => StatusCode::CONFLICT,
         StoreError::PositionOutOfScope
         | StoreError::InvalidPositionRule(_)
         | StoreError::InvalidReference(_)
