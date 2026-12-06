@@ -207,9 +207,7 @@ fn error_response(error: TallyError, election_id: i64, session_id: i64) -> Respo
             refusal(StatusCode::CONFLICT, &detail, &console_href(election_id))
         }
         TallyError::Key(KeyLoadError::Decrypt) => refusal(StatusCode::FORBIDDEN, &message, &back),
-        TallyError::TaskFailed => {
-            refusal(StatusCode::INTERNAL_SERVER_ERROR, &message, &back)
-        }
+        TallyError::TaskFailed => refusal(StatusCode::INTERNAL_SERVER_ERROR, &message, &back),
         _ => refusal(StatusCode::CONFLICT, &message, &back),
     }
 }
@@ -387,10 +385,7 @@ mod tests {
             self.post_from(Some(peer([127, 0, 0, 1])), passphrase).await
         }
 
-        async fn get_from(
-            &self,
-            from: Option<ConnectInfo<SocketAddr>>,
-        ) -> (StatusCode, String) {
+        async fn get_from(&self, from: Option<ConnectInfo<SocketAddr>>) -> (StatusCode, String) {
             let mut builder = Request::get(&self.uri).header(header::COOKIE, &self.cookies);
             if let Some(from) = from {
                 builder = builder.extension(from);
@@ -583,7 +578,11 @@ mod tests {
         assert!(!files.is_empty());
         for file in files {
             let bytes = std::fs::read(&file).unwrap();
-            assert!(!contains(&bytes, PASSPHRASE.as_bytes()), "{}", file.display());
+            assert!(
+                !contains(&bytes, PASSPHRASE.as_bytes()),
+                "{}",
+                file.display()
+            );
             assert!(!contains(&bytes, WRONG.as_bytes()), "{}", file.display());
         }
     }

@@ -115,7 +115,8 @@ async fn main() -> anyhow::Result<()> {
 
     axum::serve(
         listener,
-        server::app_with_tally(controller, tally).into_make_service_with_connect_info::<SocketAddr>(),
+        server::app_with_tally(controller, tally)
+            .into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
