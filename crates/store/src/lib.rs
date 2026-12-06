@@ -42,6 +42,112 @@ pub struct ElectionSummary {
     pub date: String,
     pub scope: String,
     pub status: String,
+    pub has_public_key: bool,
+}
+
+/// Stored operator credentials.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperatorRecord {
+    pub id: i64,
+    pub username: String,
+    pub password_hash: String,
+    pub totp_secret: Vec<u8>,
+}
+
+/// Operator-configurable defaults stored in `settings`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AdminSettings {
+    pub s1_default_seconds: i64,
+    pub s2_default_seconds: i64,
+    pub approve_enrollments: bool,
+}
+
+/// A voter-reported roll correction in the operator queue.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CorrectionRecord {
+    pub id: i64,
+    pub voter_id: i64,
+    pub election_id: i64,
+    pub election_status: String,
+    pub voter_name: String,
+    pub field: String,
+    pub old_value: Option<String>,
+    pub new_value: Option<String>,
+    pub status: String,
+    pub decided_at: Option<String>,
+    pub high_risk: bool,
+    pub post_opening_r_warning: bool,
+}
+
+/// A department for grouping positions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DepartmentRecord {
+    pub id: i64,
+    pub name: String,
+    pub sort_order: i64,
+}
+
+/// Input for creating or editing a position.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PositionInput {
+    pub department_id: i64,
+    pub title: String,
+    pub scope: ElectionScope,
+    pub min_license_rank: Option<i64>,
+    pub min_age: Option<i64>,
+    pub max_age: Option<i64>,
+    pub sex_rule: String,
+    pub s1_seconds: i64,
+    pub s2_seconds: i64,
+}
+
+/// A stored position for an election.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PositionRecord {
+    pub id: i64,
+    pub election_id: i64,
+    pub department_id: i64,
+    pub department_name: String,
+    pub title: String,
+    pub sort_order: i64,
+    pub scope_kind: String,
+    pub scope_district: Option<String>,
+    pub scope_section: Option<String>,
+    pub scope_label: String,
+    pub min_license_rank: Option<i64>,
+    pub min_age: Option<i64>,
+    pub max_age: Option<i64>,
+    pub sex_rule: String,
+    pub s1_seconds: i64,
+    pub s2_seconds: i64,
+    pub state: String,
+    pub registered_count: Option<i64>,
+    pub has_session: bool,
+    pub nominee_count: i64,
+    pub is_unopposed: bool,
+}
+
+/// A nominee for a position.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NomineeRecord {
+    pub id: i64,
+    pub position_id: i64,
+    pub voter_id: Option<i64>,
+    pub display_name: String,
+    pub outside_person: bool,
+    pub qualified: bool,
+    pub qualification_reason: Option<String>,
+    pub exception_reason: Option<String>,
+}
+
+/// A roll voter within a position's scope, with their M1.4 qualification status.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EligibleRollVoter {
+    pub id: i64,
+    pub display_name: String,
+    pub license_number: String,
+    pub qualified: bool,
+    pub qualification_reason: Option<String>,
 }
 
 const READ_POOL_SIZE: u32 = 4;
@@ -55,15 +161,6 @@ pub(crate) type StoredVoter = (
     String,
     String,
     Option<String>,
-);
-type StoredElection = (
-    i64,
-    String,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    String,
 );
 
 /// Handle to the databases. Cheap to clone.
@@ -133,23 +230,42 @@ impl Store {
 
     /// List events in creation order for the operator setup page.
     pub async fn elections(&self) -> Result<Vec<ElectionSummary>, StoreError> {
-        let rows: Vec<StoredElection> =
-            sqlx::query_as("SELECT e.id, e.name, e.date, e.scope_kind, d.name, s.name, e.status FROM elections e LEFT JOIN districts d ON d.id=e.scope_district_id LEFT JOIN sections s ON s.id=e.scope_section_id ORDER BY e.id")
-                .fetch_all(&self.main_read).await?;
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            id: i64,
+            name: String,
+            date: String,
+            scope_kind: String,
+            district: Option<String>,
+            section: Option<String>,
+            status: String,
+            has_public_key: i64,
+        }
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT e.id, e.name, e.date, e.scope_kind, d.name AS district, s.name AS section,
+                    e.status, (e.public_key IS NOT NULL) AS has_public_key
+             FROM elections e
+             LEFT JOIN districts d ON d.id = e.scope_district_id
+             LEFT JOIN sections s ON s.id = e.scope_section_id
+             ORDER BY e.id",
+        )
+        .fetch_all(&self.main_read)
+        .await?;
         Ok(rows
             .into_iter()
-            .map(|(id, name, date, kind, district, section, status)| {
-                let scope = match (kind.as_str(), district, section) {
+            .map(|r| {
+                let scope = match (r.scope_kind.as_str(), r.district, r.section) {
                     ("district", Some(d), _) => format!("District: {d}"),
                     ("section", Some(d), Some(s)) => format!("Section: {d} / {s}"),
                     _ => "National".to_owned(),
                 };
                 ElectionSummary {
-                    id,
-                    name,
-                    date,
+                    id: r.id,
+                    name: r.name,
+                    date: r.date,
                     scope,
-                    status,
+                    status: r.status,
+                    has_public_key: r.has_public_key != 0,
                 }
             })
             .collect())
@@ -170,6 +286,40 @@ impl Store {
     ) -> Result<i64, StoreError> {
         self.writer
             .create_operator(username, password_hash, totp_secret)
+            .await
+    }
+
+    /// Reads the single operator account, if one has been initialized.
+    pub async fn operator(&self) -> Result<Option<OperatorRecord>, StoreError> {
+        let row: Option<(i64, String, String, Vec<u8>)> =
+            sqlx::query_as("SELECT id, username, password_hash, totp_secret FROM operator LIMIT 1")
+                .fetch_optional(&self.main_read)
+                .await?;
+        Ok(row.map(
+            |(id, username, password_hash, totp_secret)| OperatorRecord {
+                id,
+                username,
+                password_hash,
+                totp_secret,
+            },
+        ))
+    }
+
+    /// Rejects any TOTP time step at or below the stored `last_totp_step`,
+    /// records the new step, and appends an audit entry in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::TotpStepReused`] when `step` was already used.
+    pub async fn record_totp_step(
+        &self,
+        step: u64,
+        actor: &str,
+        action: &str,
+        detail: &str,
+    ) -> Result<(), StoreError> {
+        self.writer
+            .record_totp_step(step, actor, action, detail)
             .await
     }
 
@@ -322,6 +472,546 @@ impl Store {
     pub async fn reorder_license_levels(&self, names: Vec<String>) -> Result<(), StoreError> {
         self.writer.reorder_license_levels(names).await
     }
+
+    pub async fn departments(&self) -> Result<Vec<DepartmentRecord>, StoreError> {
+        let rows: Vec<(i64, String, i64)> =
+            sqlx::query_as("SELECT id, name, sort_order FROM departments ORDER BY sort_order, id")
+                .fetch_all(&self.main_read)
+                .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, name, sort_order)| DepartmentRecord {
+                id,
+                name,
+                sort_order,
+            })
+            .collect())
+    }
+
+    pub async fn create_department(&self, name: &str) -> Result<i64, StoreError> {
+        self.writer.create_department(name).await
+    }
+
+    pub async fn rename_department(&self, id: i64, new_name: &str) -> Result<(), StoreError> {
+        self.writer.rename_department(id, new_name).await
+    }
+
+    pub async fn reorder_departments(&self, ids: Vec<i64>) -> Result<(), StoreError> {
+        self.writer.reorder_departments(ids).await
+    }
+
+    pub async fn remove_department(&self, id: i64) -> Result<(), StoreError> {
+        self.writer.remove_department(id).await
+    }
+
+    pub async fn default_stage_durations(&self) -> Result<(i64, i64), StoreError> {
+        let s = self.admin_settings().await?;
+        Ok((s.s1_default_seconds, s.s2_default_seconds))
+    }
+
+    pub async fn admin_settings(&self) -> Result<AdminSettings, StoreError> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT key, value FROM settings
+             WHERE key IN ('s1_default_seconds', 's2_default_seconds', 'approve_enrollments')",
+        )
+        .fetch_all(&self.main_read)
+        .await?;
+        let mut s1 = 60;
+        let mut s2 = 60;
+        let mut approve = false;
+        for (k, v) in rows {
+            match k.as_str() {
+                "s1_default_seconds" => {
+                    if let Ok(n) = v.parse::<i64>() {
+                        s1 = n;
+                    }
+                }
+                "s2_default_seconds" => {
+                    if let Ok(n) = v.parse::<i64>() {
+                        s2 = n;
+                    }
+                }
+                "approve_enrollments" => {
+                    approve = v == "true";
+                }
+                _ => {}
+            }
+        }
+        Ok(AdminSettings {
+            s1_default_seconds: s1,
+            s2_default_seconds: s2,
+            approve_enrollments: approve,
+        })
+    }
+
+    pub async fn update_admin_settings(&self, settings: AdminSettings) -> Result<(), StoreError> {
+        self.writer.update_admin_settings(settings).await
+    }
+
+    pub async fn positions(&self, election_id: i64) -> Result<Vec<PositionRecord>, StoreError> {
+        #[derive(sqlx::FromRow)]
+        struct PositionRow {
+            id: i64,
+            election_id: i64,
+            department_id: i64,
+            department_name: String,
+            title: String,
+            sort_order: i64,
+            scope_kind: String,
+            scope_district: Option<String>,
+            scope_section: Option<String>,
+            min_license_rank: Option<i64>,
+            min_age: Option<i64>,
+            max_age: Option<i64>,
+            sex_rule: String,
+            s1_seconds: i64,
+            s2_seconds: i64,
+            state: String,
+            registered_count: Option<i64>,
+            has_session: i64,
+            nominee_count: i64,
+        }
+
+        let rows: Vec<PositionRow> = sqlx::query_as(
+            "SELECT p.id, p.election_id, p.department_id, dep.name AS department_name,
+                    p.title, p.sort_order, p.scope_kind,
+                    d.name AS scope_district, s.name AS scope_section,
+                    p.min_license_rank, p.min_age, p.max_age, p.sex_rule,
+                    p.s1_seconds, p.s2_seconds, p.state, p.registered_count,
+                    EXISTS(SELECT 1 FROM position_sessions ps WHERE ps.position_id = p.id) AS has_session,
+                    (SELECT count(*) FROM nominees n WHERE n.position_id = p.id) AS nominee_count
+             FROM positions p
+             JOIN departments dep ON dep.id = p.department_id
+             LEFT JOIN districts d ON d.id = p.scope_district_id
+             LEFT JOIN sections s ON s.id = p.scope_section_id
+             WHERE p.election_id = ?
+             ORDER BY p.sort_order, p.id",
+        )
+        .bind(election_id)
+        .fetch_all(&self.main_read)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let scope_label = match r.scope_kind.as_str() {
+                    "national" => "National".to_owned(),
+                    "district" => r.scope_district.clone().unwrap_or_default(),
+                    "section" => match (&r.scope_district, &r.scope_section) {
+                        (Some(d), Some(s)) => format!("{d} / {s}"),
+                        (_, Some(s)) => s.clone(),
+                        _ => String::new(),
+                    },
+                    other => other.to_owned(),
+                };
+                PositionRecord {
+                    id: r.id,
+                    election_id: r.election_id,
+                    department_id: r.department_id,
+                    department_name: r.department_name,
+                    title: r.title,
+                    sort_order: r.sort_order,
+                    scope_kind: r.scope_kind,
+                    scope_district: r.scope_district,
+                    scope_section: r.scope_section,
+                    scope_label,
+                    min_license_rank: r.min_license_rank,
+                    min_age: r.min_age,
+                    max_age: r.max_age,
+                    sex_rule: r.sex_rule,
+                    s1_seconds: r.s1_seconds,
+                    s2_seconds: r.s2_seconds,
+                    state: r.state,
+                    registered_count: r.registered_count,
+                    has_session: r.has_session != 0,
+                    nominee_count: r.nominee_count,
+                    is_unopposed: r.nominee_count == 1,
+                }
+            })
+            .collect())
+    }
+
+    pub async fn create_position(
+        &self,
+        election_id: i64,
+        input: PositionInput,
+    ) -> Result<i64, StoreError> {
+        self.writer.create_position(election_id, input).await
+    }
+
+    pub async fn update_position(
+        &self,
+        position_id: i64,
+        input: PositionInput,
+    ) -> Result<(), StoreError> {
+        self.writer.update_position(position_id, input).await
+    }
+
+    pub async fn reorder_positions(
+        &self,
+        election_id: i64,
+        ids: Vec<i64>,
+    ) -> Result<(), StoreError> {
+        self.writer.reorder_positions(election_id, ids).await
+    }
+
+    pub async fn nominees(&self, position_id: i64) -> Result<Vec<NomineeRecord>, StoreError> {
+        #[derive(sqlx::FromRow)]
+        struct NomineeRow {
+            id: i64,
+            position_id: i64,
+            voter_id: Option<i64>,
+            display_name: String,
+            outside_person: i64,
+            qualified: i64,
+            qualification_reason: Option<String>,
+            exception_reason: Option<String>,
+        }
+        let rows: Vec<NomineeRow> = sqlx::query_as(
+            "SELECT id, position_id, voter_id, display_name, outside_person, qualified,
+                    qualification_reason, exception_reason
+             FROM nominees
+             WHERE position_id = ?
+             ORDER BY id",
+        )
+        .bind(position_id)
+        .fetch_all(&self.main_read)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| NomineeRecord {
+                id: r.id,
+                position_id: r.position_id,
+                voter_id: r.voter_id,
+                display_name: r.display_name,
+                outside_person: r.outside_person != 0,
+                qualified: r.qualified != 0,
+                qualification_reason: r.qualification_reason,
+                exception_reason: r.exception_reason,
+            })
+            .collect())
+    }
+
+    pub async fn eligible_roll_voters_for_position(
+        &self,
+        position_id: i64,
+    ) -> Result<Vec<EligibleRollVoter>, StoreError> {
+        #[derive(sqlx::FromRow)]
+        struct PosMeta {
+            election_id: i64,
+            election_date: String,
+            scope_kind: String,
+            scope_district_id: Option<i64>,
+            scope_section_id: Option<i64>,
+            min_license_rank: Option<i64>,
+            min_age: Option<i64>,
+            max_age: Option<i64>,
+            sex_rule: String,
+        }
+        let pos: Option<PosMeta> = sqlx::query_as(
+            "SELECT p.election_id, e.date AS election_date,
+                    p.scope_kind, p.scope_district_id, p.scope_section_id,
+                    p.min_license_rank, p.min_age, p.max_age, p.sex_rule
+             FROM positions p
+             JOIN elections e ON e.id = p.election_id
+             WHERE p.id = ?",
+        )
+        .bind(position_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        let Some(pos) = pos else {
+            return Err(StoreError::InvalidPositionRule("position not found".into()));
+        };
+
+        let mut conn = self.main_read.acquire().await?;
+        let geography = writer::load_geography(&mut conn).await?;
+        let pos_scope =
+            writer::to_core_scope(&pos.scope_kind, pos.scope_district_id, pos.scope_section_id)?;
+        let election_date = parse_civil_date(&pos.election_date)?;
+        let rules = build_nominee_rules(
+            pos.min_license_rank,
+            pos.min_age,
+            pos.max_age,
+            &pos.sex_rule,
+        )?;
+
+        #[derive(sqlx::FromRow)]
+        struct VoterRow {
+            id: i64,
+            first_name: String,
+            middle_name: Option<String>,
+            last_name: String,
+            license_number: String,
+            birth_date: String,
+            sex: String,
+            district_id: i64,
+            section_id: i64,
+            license_rank: Option<i64>,
+        }
+        let voters: Vec<VoterRow> = sqlx::query_as(
+            "SELECT v.id, v.first_name, v.middle_name, v.last_name, v.license_number,
+                    v.birth_date, v.sex, v.district_id, v.section_id, ll.rank AS license_rank
+             FROM voters v
+             LEFT JOIN license_levels ll ON ll.id = v.license_level_id
+             WHERE v.election_id = ?
+             ORDER BY v.last_name, v.first_name, v.id",
+        )
+        .bind(pos.election_id)
+        .fetch_all(&self.main_read)
+        .await?;
+
+        let mut out = Vec::new();
+        for v in voters {
+            let attrs = build_voter_attrs(
+                v.id,
+                &v.birth_date,
+                &v.sex,
+                v.district_id,
+                v.section_id,
+                v.license_rank,
+            )?;
+            if !pos_scope.contains_voter(&attrs, &geography) {
+                continue;
+            }
+            let qual = election_core::domain::qualify_voter(&attrs, rules, election_date);
+            let reason = format_qualification_reasons(&qual.reasons);
+            out.push(EligibleRollVoter {
+                id: v.id,
+                display_name: format_voter_name(
+                    &v.first_name,
+                    v.middle_name.as_deref(),
+                    &v.last_name,
+                ),
+                license_number: v.license_number,
+                qualified: qual.qualified,
+                qualification_reason: reason,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn add_roll_nominee(
+        &self,
+        position_id: i64,
+        voter_id: i64,
+        exception_reason: Option<&str>,
+    ) -> Result<i64, StoreError> {
+        self.writer
+            .add_roll_nominee(position_id, voter_id, exception_reason)
+            .await
+    }
+
+    pub async fn add_outside_nominee(
+        &self,
+        position_id: i64,
+        name: &str,
+        note: Option<&str>,
+        exception_reason: &str,
+    ) -> Result<i64, StoreError> {
+        self.writer
+            .add_outside_nominee(position_id, name, note, exception_reason)
+            .await
+    }
+
+    pub async fn remove_nominee(&self, nominee_id: i64) -> Result<(), StoreError> {
+        self.writer.remove_nominee(nominee_id).await
+    }
+
+    pub async fn mark_position_ready(&self, position_id: i64) -> Result<(), StoreError> {
+        self.writer.mark_position_ready(position_id).await
+    }
+
+    pub async fn open_election(
+        &self,
+        election_id: i64,
+        reason: &str,
+    ) -> Result<String, StoreError> {
+        self.writer.open_election(election_id, reason).await
+    }
+
+    pub async fn close_election(&self, election_id: i64, reason: &str) -> Result<(), StoreError> {
+        self.writer.close_election(election_id, reason).await
+    }
+
+    pub async fn corrections(&self, election_id: i64) -> Result<Vec<CorrectionRecord>, StoreError> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            id: i64,
+            voter_id: i64,
+            election_id: i64,
+            election_status: String,
+            first_name: String,
+            middle_name: Option<String>,
+            last_name: String,
+            field: String,
+            old_value: Option<String>,
+            new_value: Option<String>,
+            status: String,
+            decided_at: Option<String>,
+        }
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT vc.id, vc.voter_id, v.election_id, e.status AS election_status,
+                    v.first_name, v.middle_name, v.last_name,
+                    vc.field, vc.old_value, vc.new_value, vc.status, vc.decided_at
+             FROM voter_corrections vc
+             JOIN voters v ON v.id = vc.voter_id
+             JOIN elections e ON e.id = v.election_id
+             WHERE v.election_id = ?
+             ORDER BY CASE WHEN vc.status = 'pending' THEN 0 ELSE 1 END, vc.id",
+        )
+        .bind(election_id)
+        .fetch_all(&self.main_read)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let high_risk = matches!(r.field.as_str(), "license_number" | "birth_date");
+                let post_opening_r_warning = r.election_status == "open"
+                    && matches!(r.field.as_str(), "district" | "section");
+                CorrectionRecord {
+                    id: r.id,
+                    voter_id: r.voter_id,
+                    election_id: r.election_id,
+                    election_status: r.election_status,
+                    voter_name: format_voter_name(
+                        &r.first_name,
+                        r.middle_name.as_deref(),
+                        &r.last_name,
+                    ),
+                    field: r.field,
+                    old_value: r.old_value,
+                    new_value: r.new_value,
+                    status: r.status,
+                    decided_at: r.decided_at,
+                    high_risk,
+                    post_opening_r_warning,
+                }
+            })
+            .collect())
+    }
+
+    pub async fn decide_correction(
+        &self,
+        correction_id: i64,
+        approve: bool,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        self.writer
+            .decide_correction(correction_id, approve, reason)
+            .await
+    }
+
+    pub async fn import_election_public_key(
+        &self,
+        election_id: i64,
+        public_key: &[u8],
+    ) -> Result<String, StoreError> {
+        self.writer
+            .import_election_public_key(election_id, public_key)
+            .await
+    }
+}
+
+pub(crate) fn parse_civil_date(raw: &str) -> Result<election_core::domain::CivilDate, StoreError> {
+    let parts: Vec<&str> = raw.split('-').collect();
+    if parts.len() != 3 {
+        return Err(StoreError::InvalidReference(
+            "invalid YYYY-MM-DD date".into(),
+        ));
+    }
+    let year = parts[0]
+        .parse::<u16>()
+        .map_err(|_| StoreError::InvalidReference("invalid year".into()))?;
+    let month = parts[1]
+        .parse::<u8>()
+        .map_err(|_| StoreError::InvalidReference("invalid month".into()))?;
+    let day = parts[2]
+        .parse::<u8>()
+        .map_err(|_| StoreError::InvalidReference("invalid day".into()))?;
+    election_core::domain::CivilDate::new(year, month, day)
+        .ok_or_else(|| StoreError::InvalidReference("invalid calendar date".into()))
+}
+
+pub(crate) fn build_nominee_rules(
+    min_license_rank: Option<i64>,
+    min_age: Option<i64>,
+    max_age: Option<i64>,
+    sex_rule: &str,
+) -> Result<election_core::domain::NomineeRules, StoreError> {
+    use election_core::domain::{NomineeRules, SexRule};
+    let sex = match sex_rule {
+        "any" => SexRule::Any,
+        "M" => SexRule::MaleOnly,
+        "F" => SexRule::FemaleOnly,
+        _ => return Err(StoreError::InvalidPositionRule("invalid sex rule".into())),
+    };
+    Ok(NomineeRules {
+        minimum_license_rank: min_license_rank.and_then(|v| u32::try_from(v).ok()),
+        minimum_age: min_age.and_then(|v| u16::try_from(v).ok()),
+        maximum_age: max_age.and_then(|v| u16::try_from(v).ok()),
+        sex,
+    })
+}
+
+pub(crate) fn build_voter_attrs(
+    id: i64,
+    birth_date: &str,
+    sex: &str,
+    district_id: i64,
+    section_id: i64,
+    license_rank: Option<i64>,
+) -> Result<election_core::domain::VoterAttributes, StoreError> {
+    use election_core::domain::{DistrictId, SectionId, Sex, VoterAttributes, VoterId};
+    let sex = match sex {
+        "M" => Sex::Male,
+        "F" => Sex::Female,
+        _ => return Err(StoreError::InvalidReference("invalid voter sex".into())),
+    };
+    Ok(VoterAttributes {
+        id: VoterId(u64::try_from(id).unwrap_or(0)),
+        birth_date: parse_civil_date(birth_date)?,
+        sex,
+        district_id: DistrictId(u64::try_from(district_id).unwrap_or(0)),
+        section_id: SectionId(u64::try_from(section_id).unwrap_or(0)),
+        license_rank: license_rank.and_then(|v| u32::try_from(v).ok()),
+    })
+}
+
+pub(crate) fn format_voter_name(first: &str, middle: Option<&str>, last: &str) -> String {
+    match middle.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) => format!("{first} {m} {last}"),
+        None => format!("{first} {last}"),
+    }
+}
+
+pub(crate) fn format_qualification_reasons(
+    reasons: &[election_core::domain::QualificationReason],
+) -> Option<String> {
+    use election_core::domain::QualificationReason as R;
+    if reasons.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = reasons
+        .iter()
+        .map(|r| match r {
+            R::InvalidAgeRange { minimum, maximum } => {
+                format!("invalid age range ({minimum}-{maximum})")
+            }
+            R::MissingLicenseLevel => "missing license level".to_owned(),
+            R::LicenseRankTooLow { required, actual } => {
+                format!("license rank {actual} is below required {required}")
+            }
+            R::BirthDateAfterElection => "birth date is after election date".to_owned(),
+            R::YoungerThanMinimum { required, actual } => {
+                format!("age {actual} is below minimum {required}")
+            }
+            R::OlderThanMaximum { maximum, actual } => {
+                format!("age {actual} exceeds maximum {maximum}")
+            }
+            R::SexDoesNotMatch => "sex does not match position rule".to_owned(),
+        })
+        .collect();
+    Some(parts.join("; "))
 }
 
 /// Connection options shared by all connections: WAL, full fsync, and foreign

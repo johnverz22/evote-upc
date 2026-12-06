@@ -3,19 +3,41 @@
 //! See `docs/software-plan.md` sections 7 and 10.
 
 use axum::{
-    Form, Router,
-    extract::{Multipart, Path, State},
-    http::{HeaderValue, StatusCode, header},
+    Extension, Form, Router,
+    extract::{FromRef, Multipart, Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use roll::{ExistingRoll, RowStatus, Voter, preview_import};
 use serde::Deserialize;
-use store::{ElectionScope, Store};
+use store::{ElectionScope, PositionInput, Store, StoreError};
 
+pub mod keys;
 pub mod operator;
+mod session;
 mod web;
+
+use session::{AuthenticatedOperator, SESSION_COOKIE, SessionStore};
+
+#[derive(Clone)]
+struct AppState {
+    store: Store,
+    sessions: SessionStore,
+}
+
+impl FromRef<AppState> for Store {
+    fn from_ref(state: &AppState) -> Self {
+        state.store.clone()
+    }
+}
+
+impl FromRef<AppState> for SessionStore {
+    fn from_ref(state: &AppState) -> Self {
+        state.sessions.clone()
+    }
+}
 
 /// Builds the application router.
 pub fn app() -> Router {
@@ -26,19 +48,84 @@ pub fn app() -> Router {
         .layer(middleware::from_fn(security_headers))
 }
 
-/// Builds routes that operate on the writer-owned store. These routes are
-/// intended for the localhost-only M2 operator workflow before M3 sign-in.
+/// Builds routes that operate on the writer-owned store, with operator
+/// session authentication guarding every `/operator/*` route except login.
 pub fn app_with_store(store: Store) -> Router {
-    Router::new()
-        .route("/health", get(|| async { "ok" }))
-        .route("/assets/{*path}", get(asset))
+    let state = AppState {
+        store,
+        sessions: SessionStore::new(),
+    };
+    let protected_operator = Router::new()
+        .route("/operator/logout", post(logout_submit))
+        .route("/operator/step-up", get(step_up_page).post(step_up_submit))
         .route(
             "/operator/elections",
             get(election_page).post(create_election),
         )
         .route(
+            "/operator/settings",
+            get(settings_page).post(update_settings),
+        )
+        .route(
+            "/operator/departments",
+            get(departments_page).post(create_department),
+        )
+        .route("/operator/departments/{id}/rename", post(rename_department))
+        .route("/operator/departments/{id}/remove", post(remove_department))
+        .route("/operator/departments/reorder", post(reorder_departments))
+        .route(
+            "/operator/elections/{id}/positions",
+            get(positions_page).post(create_position),
+        )
+        .route(
+            "/operator/elections/{id}/positions/reorder",
+            post(reorder_positions),
+        )
+        .route(
+            "/operator/elections/{id}/positions/{position_id}",
+            post(update_position),
+        )
+        .route(
+            "/operator/elections/{id}/positions/{position_id}/nominees",
+            get(nominees_page),
+        )
+        .route(
+            "/operator/elections/{id}/positions/{position_id}/nominees/roll",
+            post(add_roll_nominee),
+        )
+        .route(
+            "/operator/elections/{id}/positions/{position_id}/nominees/outside",
+            post(add_outside_nominee),
+        )
+        .route(
+            "/operator/elections/{id}/positions/{position_id}/nominees/{nominee_id}/remove",
+            post(remove_nominee),
+        )
+        .route(
+            "/operator/elections/{id}/positions/{position_id}/ready",
+            post(mark_position_ready),
+        )
+        .route(
             "/operator/elections/{id}/registration",
             post(start_registration),
+        )
+        .route("/operator/elections/{id}/open", post(open_election))
+        .route("/operator/elections/{id}/close", post(close_election))
+        .route(
+            "/operator/elections/{id}/public-key",
+            post(import_public_key),
+        )
+        .route(
+            "/operator/elections/{id}/corrections",
+            get(corrections_page),
+        )
+        .route(
+            "/operator/elections/{id}/corrections/{correction_id}/approve",
+            post(approve_correction),
+        )
+        .route(
+            "/operator/elections/{id}/corrections/{correction_id}/reject",
+            post(reject_correction),
         )
         .route(
             "/operator/elections/{id}/roll",
@@ -67,9 +154,19 @@ pub fn app_with_store(store: Store) -> Router {
             "/operator/elections/{id}/roll/import-xlsx/commit",
             post(import_excel_commit),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_operator,
+        ));
+
+    Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/assets/{*path}", get(asset))
+        .route("/operator/login", get(login_page).post(login_submit))
+        .merge(protected_operator)
         .layer(middleware::from_fn(web::csrf))
         .layer(middleware::from_fn(security_headers))
-        .with_state(store)
+        .with_state(state)
 }
 
 /// Applies a restrictive same-origin policy to every response, including errors.
@@ -135,6 +232,264 @@ struct ElectionInput {
     section: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct LoginInput {
+    username: String,
+    password: String,
+    totp: String,
+}
+
+#[derive(Deserialize)]
+struct StepUpQuery {
+    next: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StepUpInput {
+    totp: String,
+    next: Option<String>,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn safe_operator_next(next: Option<&str>) -> &str {
+    next.filter(|path| path.starts_with("/operator/") && !path.starts_with("//"))
+        .unwrap_or("/operator/elections")
+}
+
+async fn require_operator(
+    State(state): State<AppState>,
+    mut request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let token = web::cookie_value(request.headers(), SESSION_COOKIE);
+    if let Some(token) = token
+        && let Some(username) = state.sessions.authenticate(&token)
+    {
+        request
+            .extensions_mut()
+            .insert(AuthenticatedOperator { username, token });
+        return next.run(request).await;
+    }
+
+    let is_htmx = request.headers().contains_key("hx-request");
+    let mut response = Redirect::to("/operator/login").into_response();
+    if is_htmx {
+        response
+            .headers_mut()
+            .insert("hx-redirect", HeaderValue::from_static("/operator/login"));
+    }
+    response
+}
+
+fn render_login(error: Option<&str>) -> Html<String> {
+    let notice = error
+        .map(|msg| format!("<p role=alert>{}</p>", escape_html(msg)))
+        .unwrap_or_default();
+    web::page(
+        "Operator sign-in",
+        &format!(
+            "<h1>Operator sign-in</h1>{notice}\
+             <form method=post action=\"/operator/login\">\
+             <label>Username <input name=username autocomplete=username required></label>\
+             <label>Password <input name=password type=password autocomplete=current-password required></label>\
+             <label>TOTP code <input name=totp inputmode=numeric autocomplete=one-time-code required></label>\
+             <button>Sign in</button></form>"
+        ),
+    )
+}
+
+async fn login_page() -> Response {
+    render_login(None).into_response()
+}
+
+async fn login_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(input): Form<LoginInput>,
+) -> Response {
+    let invalid = || {
+        (
+            StatusCode::UNAUTHORIZED,
+            render_login(Some("Invalid credentials.")),
+        )
+            .into_response()
+    };
+
+    let operator = match state.store.operator().await {
+        Ok(Some(op)) => op,
+        Ok(None) => return invalid(),
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                escape_html(&error.to_string()),
+            )
+                .into_response();
+        }
+    };
+
+    if input.username.trim() != operator.username
+        || !operator::verify_password(&input.password, &operator.password_hash)
+    {
+        return invalid();
+    }
+
+    let Some(step) = operator::check_totp(
+        &operator.totp_secret,
+        &operator.username,
+        input.totp.trim(),
+        unix_now(),
+    ) else {
+        return invalid();
+    };
+
+    match state
+        .store
+        .record_totp_step(
+            step,
+            &operator.username,
+            "operator_login",
+            "operator signed in",
+        )
+        .await
+    {
+        Ok(()) => {}
+        Err(StoreError::TotpStepReused) => return invalid(),
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                escape_html(&error.to_string()),
+            )
+                .into_response();
+        }
+    }
+
+    let previous = web::cookie_value(&headers, SESSION_COOKIE);
+    let token = state
+        .sessions
+        .create(&operator.username, previous.as_deref());
+    let mut response = Redirect::to("/operator/elections").into_response();
+    if let Some(cookie) = web::set_cookie_header(SESSION_COOKIE, &token) {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    response
+}
+
+async fn logout_submit(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+) -> Response {
+    state.sessions.remove(&operator.token);
+    if let Err(error) = state
+        .store
+        .append_audit(&operator.username, "operator_logout", "operator signed out")
+        .await
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            escape_html(&error.to_string()),
+        )
+            .into_response();
+    }
+    let mut response = Redirect::to("/operator/login").into_response();
+    if let Some(cookie) = web::clear_cookie_header(SESSION_COOKIE) {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    response
+}
+
+fn render_step_up(next: &str, error: Option<&str>) -> Html<String> {
+    let notice = error
+        .map(|msg| format!("<p role=alert>{}</p>", escape_html(msg)))
+        .unwrap_or_default();
+    web::page(
+        "Confirm TOTP",
+        &format!(
+            "<h1>Confirm TOTP</h1><p>Enter a fresh TOTP code to authorize one sensitive action within 60 seconds.</p>{notice}\
+             <form method=post action=\"/operator/step-up\">\
+             <input type=hidden name=next value=\"{}\">\
+             <label>TOTP code <input name=totp inputmode=numeric autocomplete=one-time-code required></label>\
+             <button>Confirm</button></form>",
+            escape_html(next)
+        ),
+    )
+}
+
+async fn step_up_page(Query(query): Query<StepUpQuery>) -> Response {
+    render_step_up(safe_operator_next(query.next.as_deref()), None).into_response()
+}
+
+async fn step_up_submit(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+    Form(input): Form<StepUpInput>,
+) -> Response {
+    let next_path = safe_operator_next(input.next.as_deref());
+    let invalid = || {
+        (
+            StatusCode::UNAUTHORIZED,
+            render_step_up(next_path, Some("Invalid or already used TOTP code.")),
+        )
+            .into_response()
+    };
+
+    let stored = match state.store.operator().await {
+        Ok(Some(op)) => op,
+        Ok(None) => return invalid(),
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                escape_html(&error.to_string()),
+            )
+                .into_response();
+        }
+    };
+
+    let Some(step) = operator::check_totp(
+        &stored.totp_secret,
+        &stored.username,
+        input.totp.trim(),
+        unix_now(),
+    ) else {
+        return invalid();
+    };
+
+    match state
+        .store
+        .record_totp_step(
+            step,
+            &operator.username,
+            "operator_step_up",
+            "fresh TOTP verified",
+        )
+        .await
+    {
+        Ok(()) => {}
+        Err(StoreError::TotpStepReused) => return invalid(),
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                escape_html(&error.to_string()),
+            )
+                .into_response();
+        }
+    }
+
+    let Some(new_token) = state.sessions.grant_step_up(&operator.token) else {
+        return Redirect::to("/operator/login").into_response();
+    };
+    let mut response = Redirect::to(next_path).into_response();
+    if let Some(cookie) = web::set_cookie_header(SESSION_COOKIE, &new_token) {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    response
+}
+
 async fn election_page(State(store): State<Store>) -> Response {
     let elections = match store.elections().await {
         Ok(rows) => rows,
@@ -146,11 +501,41 @@ async fn election_page(State(store): State<Store>) -> Response {
                 .into_response();
         }
     };
-    let rows = elections.into_iter().map(|e| format!(
-        "<li>{} — {} — {} — {} {}</li>", escape_html(&e.name), escape_html(&e.date), escape_html(&e.scope), escape_html(&e.status),
-        if e.status == "draft" { format!("<form method=post action=\"/operator/elections/{}/registration\"><button>Start registration</button></form>", e.id) } else { String::new() }
-    )).collect::<String>();
-    web::page("Election setup", &format!("<h1>Election setup</h1><ul>{rows}</ul><h2>Create event</h2><form method=post>
+    let rows = elections.into_iter().map(|e| {
+        let action = match e.status.as_str() {
+            "draft" => format!(
+                "<form method=post action=\"/operator/elections/{}/registration\"><button>Start registration</button></form>",
+                e.id
+            ),
+            "registration" => format!(
+                "<form method=post action=\"/operator/elections/{}/public-key\">\
+                 <input name=public_key_hex placeholder=\"Election public key (64 hex)\" required>\
+                 <input name=expected_fingerprint placeholder=\"Fingerprint (optional)\">\
+                 <button>Import public key</button></form>\
+                 <form method=post action=\"/operator/elections/{}/open\">\
+                 <input name=reason placeholder=\"Reason to open\" required>\
+                 <button>Open election</button></form>",
+                e.id, e.id
+            ),
+            "open" => format!(
+                "<form method=post action=\"/operator/elections/{}/close\">\
+                 <input name=reason placeholder=\"Reason to close\" required>\
+                 <button>Close election</button></form>",
+                e.id
+            ),
+            _ => String::new(),
+        };
+        let key_status = if e.has_public_key {
+            "key imported"
+        } else {
+            "no key"
+        };
+        format!(
+            "<li>{} — {} — {} — {} ({key_status}) <a href=\"/operator/elections/{}/positions\">Positions</a> | <a href=\"/operator/elections/{}/corrections\">Corrections</a> {action}</li>",
+            escape_html(&e.name), escape_html(&e.date), escape_html(&e.scope), escape_html(&e.status), e.id, e.id
+        )
+    }).collect::<String>();
+    web::page("Election setup", &format!("<h1>Election setup</h1><p><a href=\"/operator/departments\">Departments</a> | <a href=\"/operator/settings\">Settings</a> | <a href=\"/operator/step-up?next=/operator/elections\">Step up (TOTP)</a></p><ul>{rows}</ul><h2>Create event</h2><form method=post>
         <label>Name <input name=name required></label><label>Date <input name=date type=date required></label>
         <label>Scope <select name=scope><option value=national>National</option><option value=district>District</option><option value=section>Section</option></select></label>
         <label>District <input name=district></label><label>Section <input name=section></label><button>Create draft event</button></form>")).into_response()
@@ -183,6 +568,261 @@ async fn create_election(State(store): State<Store>, Form(input): Form<ElectionI
     }
 }
 
+#[derive(Deserialize)]
+struct SettingsForm {
+    s1_default_seconds: i64,
+    s2_default_seconds: i64,
+    approve_enrollments: Option<String>,
+}
+
+async fn settings_page(State(store): State<Store>) -> Response {
+    let s = match store.admin_settings().await {
+        Ok(s) => s,
+        Err(error) => return store_error_response(error, "/operator/elections"),
+    };
+    let checked = if s.approve_enrollments {
+        " checked"
+    } else {
+        ""
+    };
+    let body = format!(
+        "<h1>Settings</h1><p><a href=\"/operator/elections\">Elections</a></p>\
+         <form method=post action=\"/operator/settings\">\
+         <label>Stage 1 default duration (10–3600 s) \
+         <input name=s1_default_seconds type=number min=10 max=3600 value=\"{}\" required></label>\
+         <label>Stage 2 default duration (10–3600 s) \
+         <input name=s2_default_seconds type=number min=10 max=3600 value=\"{}\" required></label>\
+         <label><input type=checkbox name=approve_enrollments value=true{checked}> \
+         Require operator approval for enrollments</label>\
+         <button>Save settings</button></form>",
+        s.s1_default_seconds, s.s2_default_seconds,
+    );
+    web::page("Settings", &body).into_response()
+}
+
+async fn update_settings(State(store): State<Store>, Form(form): Form<SettingsForm>) -> Response {
+    let settings = store::AdminSettings {
+        s1_default_seconds: form.s1_default_seconds,
+        s2_default_seconds: form.s2_default_seconds,
+        approve_enrollments: form.approve_enrollments.as_deref() == Some("true"),
+    };
+    match store.update_admin_settings(settings).await {
+        Ok(()) => Redirect::to("/operator/settings").into_response(),
+        Err(error) => store_error_response(error, "/operator/settings"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReasonForm {
+    reason: String,
+}
+
+fn require_step_up_and_reason<'a>(
+    state: &AppState,
+    operator: &AuthenticatedOperator,
+    reason: &'a str,
+    next_path: &str,
+) -> Result<&'a str, Response> {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Html(format!(
+                "<p>A typed reason is required.</p><a href=\"{}\">Back</a>",
+                escape_html(next_path)
+            )),
+        )
+            .into_response());
+    }
+    if !state.sessions.consume_step_up(&operator.token) {
+        let step_up_href = format!("/operator/step-up?next={}", next_path);
+        return Err((
+            StatusCode::FORBIDDEN,
+            Html(format!(
+                "<p>Fresh TOTP step-up required.</p><a href=\"{}\">Verify TOTP</a>",
+                escape_html(&step_up_href)
+            )),
+        )
+            .into_response());
+    }
+    Ok(trimmed)
+}
+
+async fn open_election(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+    Path(id): Path<i64>,
+    Form(form): Form<ReasonForm>,
+) -> Response {
+    let reason =
+        match require_step_up_and_reason(&state, &operator, &form.reason, "/operator/elections") {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+    match state.store.open_election(id, reason).await {
+        Ok(_) => Redirect::to("/operator/elections").into_response(),
+        Err(error) => store_error_response(error, "/operator/elections"),
+    }
+}
+
+async fn close_election(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+    Path(id): Path<i64>,
+    Form(form): Form<ReasonForm>,
+) -> Response {
+    let reason =
+        match require_step_up_and_reason(&state, &operator, &form.reason, "/operator/elections") {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+    match state.store.close_election(id, reason).await {
+        Ok(()) => Redirect::to("/operator/elections").into_response(),
+        Err(error) => store_error_response(error, "/operator/elections"),
+    }
+}
+
+async fn corrections_page(State(store): State<Store>, Path(election_id): Path<i64>) -> Response {
+    let back = "/operator/elections";
+    let corrections = match store.corrections(election_id).await {
+        Ok(rows) => rows,
+        Err(error) => return store_error_response(error, back),
+    };
+    let rows = corrections
+        .iter()
+        .map(|c| {
+            let risk = if c.high_risk {
+                " <strong>HIGH RISK</strong>"
+            } else {
+                ""
+            };
+            let warning = if c.post_opening_r_warning {
+                " <em>Post-opening warning: approving a district or section change updates the voter record but does not change R.</em>"
+            } else {
+                ""
+            };
+            let actions = if c.status == "pending" {
+                format!(
+                    "<form method=post action=\"/operator/elections/{election_id}/corrections/{}/approve\">\
+                     <input name=reason placeholder=\"Reason to approve\" required>\
+                     <button>Approve</button></form>\
+                     <form method=post action=\"/operator/elections/{election_id}/corrections/{}/reject\">\
+                     <input name=reason placeholder=\"Reason to reject\" required>\
+                     <button>Reject</button></form>",
+                    c.id, c.id
+                )
+            } else {
+                format!(
+                    "<span>{} ({})</span>",
+                    escape_html(&c.status),
+                    escape_html(c.decided_at.as_deref().unwrap_or(""))
+                )
+            };
+            format!(
+                "<li><strong>{}</strong> — {} : \"{}\" → \"{}\"{risk}{warning} {actions}</li>",
+                escape_html(&c.voter_name),
+                escape_html(&c.field),
+                escape_html(c.old_value.as_deref().unwrap_or("")),
+                escape_html(c.new_value.as_deref().unwrap_or("")),
+            )
+        })
+        .collect::<String>();
+    let step_up_href =
+        format!("/operator/step-up?next=/operator/elections/{election_id}/corrections");
+    let body = format!(
+        "<h1>Corrections queue</h1>\
+         <p><a href=\"/operator/elections\">Elections</a> | <a href=\"{step_up_href}\">Step up (TOTP)</a></p>\
+         <ul>{rows}</ul>"
+    );
+    web::page("Corrections queue", &body).into_response()
+}
+
+async fn approve_correction(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+    Path((election_id, correction_id)): Path<(i64, i64)>,
+    Form(form): Form<ReasonForm>,
+) -> Response {
+    let next = format!("/operator/elections/{election_id}/corrections");
+    let reason = match require_step_up_and_reason(&state, &operator, &form.reason, &next) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match state
+        .store
+        .decide_correction(correction_id, true, reason)
+        .await
+    {
+        Ok(()) => Redirect::to(&next).into_response(),
+        Err(error) => store_error_response(error, &next),
+    }
+}
+
+async fn reject_correction(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+    Path((election_id, correction_id)): Path<(i64, i64)>,
+    Form(form): Form<ReasonForm>,
+) -> Response {
+    let next = format!("/operator/elections/{election_id}/corrections");
+    let reason = match require_step_up_and_reason(&state, &operator, &form.reason, &next) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match state
+        .store
+        .decide_correction(correction_id, false, reason)
+        .await
+    {
+        Ok(()) => Redirect::to(&next).into_response(),
+        Err(error) => store_error_response(error, &next),
+    }
+}
+
+#[derive(Deserialize)]
+struct ImportPublicKeyForm {
+    public_key_hex: String,
+    expected_fingerprint: Option<String>,
+}
+
+async fn import_public_key(
+    State(store): State<Store>,
+    Path(id): Path<i64>,
+    Form(form): Form<ImportPublicKeyForm>,
+) -> Response {
+    let key_bytes = match keys::parse_public_key_hex(&form.public_key_hex) {
+        Ok(k) => k,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Html(format!(
+                    "<p>{}</p><a href=\"/operator/elections\">Back</a>",
+                    escape_html(&error.to_string())
+                )),
+            )
+                .into_response();
+        }
+    };
+    let actual_fp = election_core::audit::sha256_hex(&key_bytes);
+    if let Some(expected) = form
+        .expected_fingerprint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !expected.eq_ignore_ascii_case(&actual_fp)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html("<p>Public key fingerprint does not match.</p><a href=\"/operator/elections\">Back</a>"),
+        )
+            .into_response();
+    }
+    match store.import_election_public_key(id, &key_bytes).await {
+        Ok(_) => Redirect::to("/operator/elections").into_response(),
+        Err(error) => store_error_response(error, "/operator/elections"),
+    }
+}
+
 async fn start_registration(State(store): State<Store>, Path(id): Path<i64>) -> Response {
     match store.start_registration(id).await {
         Ok(()) => (
@@ -191,6 +831,548 @@ async fn start_registration(State(store): State<Store>, Path(id): Path<i64>) -> 
         )
             .into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, escape_html(&error.to_string())).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DepartmentNameForm {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct OrderForm {
+    order: String,
+}
+
+#[derive(Deserialize)]
+struct PositionForm {
+    department_id: i64,
+    title: String,
+    scope: String,
+    district: Option<String>,
+    section: Option<String>,
+    min_license_rank: Option<String>,
+    min_age: Option<String>,
+    max_age: Option<String>,
+    sex_rule: String,
+    s1_seconds: i64,
+    s2_seconds: i64,
+}
+
+fn store_error_response(error: StoreError, back_href: &str) -> Response {
+    let status = match error {
+        StoreError::Busy => StatusCode::SERVICE_UNAVAILABLE,
+        StoreError::DepartmentInUse
+        | StoreError::PositionSessionStarted
+        | StoreError::ElectionState
+        | StoreError::OpenRequirementsNotMet(_)
+        | StoreError::OpenSessionExists
+        | StoreError::DuplicateNominee => StatusCode::CONFLICT,
+        StoreError::PositionOutOfScope
+        | StoreError::InvalidPositionRule(_)
+        | StoreError::InvalidReference(_)
+        | StoreError::ExceptionReasonRequired
+        | StoreError::ReasonRequired
+        | StoreError::NoNominees => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (
+        status,
+        Html(format!(
+            "<p>{}</p><a href=\"{}\">Back</a>",
+            escape_html(&error.to_string()),
+            escape_html(back_href)
+        )),
+    )
+        .into_response()
+}
+
+async fn departments_page(State(store): State<Store>) -> Response {
+    let departments = match store.departments().await {
+        Ok(rows) => rows,
+        Err(error) => return store_error_response(error, "/operator/elections"),
+    };
+    let order_value = departments
+        .iter()
+        .map(|d| d.id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let rows = departments
+        .iter()
+        .map(|d| {
+            format!(
+                "<li>#{} {} \
+                 <form method=post action=\"/operator/departments/{}/rename\">\
+                 <input name=name value=\"{}\" required><button>Rename</button></form>\
+                 <form method=post action=\"/operator/departments/{}/remove\">\
+                 <button>Remove</button></form></li>",
+                d.id,
+                escape_html(&d.name),
+                d.id,
+                escape_html(&d.name),
+                d.id,
+            )
+        })
+        .collect::<String>();
+    let body = format!(
+        "<h1>Departments</h1><p><a href=\"/operator/elections\">Elections</a></p>\
+         <ul>{rows}</ul>\
+         <h2>Add department</h2>\
+         <form method=post action=\"/operator/departments\">\
+         <label>Name <input name=name required></label><button>Add department</button></form>\
+         <h2>Reorder departments</h2>\
+         <form method=post action=\"/operator/departments/reorder\">\
+         <label>Order (IDs) <input name=order value=\"{order_value}\" required></label>\
+         <button>Save order</button></form>"
+    );
+    web::page("Departments", &body).into_response()
+}
+
+async fn create_department(
+    State(store): State<Store>,
+    Form(form): Form<DepartmentNameForm>,
+) -> Response {
+    match store.create_department(&form.name).await {
+        Ok(_) => Redirect::to("/operator/departments").into_response(),
+        Err(error) => store_error_response(error, "/operator/departments"),
+    }
+}
+
+async fn rename_department(
+    State(store): State<Store>,
+    Path(id): Path<i64>,
+    Form(form): Form<DepartmentNameForm>,
+) -> Response {
+    match store.rename_department(id, &form.name).await {
+        Ok(()) => Redirect::to("/operator/departments").into_response(),
+        Err(error) => store_error_response(error, "/operator/departments"),
+    }
+}
+
+async fn remove_department(State(store): State<Store>, Path(id): Path<i64>) -> Response {
+    match store.remove_department(id).await {
+        Ok(()) => Redirect::to("/operator/departments").into_response(),
+        Err(error) => store_error_response(error, "/operator/departments"),
+    }
+}
+
+async fn reorder_departments(State(store): State<Store>, Form(form): Form<OrderForm>) -> Response {
+    let Ok(ids) = parse_id_list(&form.order) else {
+        return (StatusCode::BAD_REQUEST, "Invalid department ID list").into_response();
+    };
+    match store.reorder_departments(ids).await {
+        Ok(()) => Redirect::to("/operator/departments").into_response(),
+        Err(error) => store_error_response(error, "/operator/departments"),
+    }
+}
+
+fn parse_id_list(raw: &str) -> Result<Vec<i64>, ()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    trimmed
+        .split(',')
+        .map(|part| part.trim().parse::<i64>().map_err(|_| ()))
+        .collect()
+}
+
+fn parse_optional_i64(raw: Option<&str>) -> Result<Option<i64>, &'static str> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<i64>()
+        .map(Some)
+        .map_err(|_| "enter a whole number")
+}
+
+fn position_input_from_form(form: PositionForm) -> Result<PositionInput, &'static str> {
+    let scope = match form.scope.as_str() {
+        "national" => ElectionScope::National,
+        "district" => ElectionScope::District(form.district.unwrap_or_default()),
+        "section" => ElectionScope::Section {
+            district: form.district.unwrap_or_default(),
+            section: form.section.unwrap_or_default(),
+        },
+        _ => return Err("Invalid position scope"),
+    };
+    Ok(PositionInput {
+        department_id: form.department_id,
+        title: form.title,
+        scope,
+        min_license_rank: parse_optional_i64(form.min_license_rank.as_deref())?,
+        min_age: parse_optional_i64(form.min_age.as_deref())?,
+        max_age: parse_optional_i64(form.max_age.as_deref())?,
+        sex_rule: form.sex_rule,
+        s1_seconds: form.s1_seconds,
+        s2_seconds: form.s2_seconds,
+    })
+}
+
+async fn positions_page(State(store): State<Store>, Path(election_id): Path<i64>) -> Response {
+    let back = "/operator/elections";
+    let positions = match store.positions(election_id).await {
+        Ok(rows) => rows,
+        Err(error) => return store_error_response(error, back),
+    };
+    let departments = match store.departments().await {
+        Ok(rows) => rows,
+        Err(error) => return store_error_response(error, back),
+    };
+    let refs = match store.roll_reference_data().await {
+        Ok(r) => r,
+        Err(error) => return store_error_response(error, back),
+    };
+    let (default_s1, default_s2) = match store.default_stage_durations().await {
+        Ok(d) => d,
+        Err(error) => return store_error_response(error, back),
+    };
+
+    let dept_options = departments
+        .iter()
+        .map(|d| {
+            format!(
+                "<option value=\"{}\">{}</option>",
+                d.id,
+                escape_html(&d.name)
+            )
+        })
+        .collect::<String>();
+    let license_options = refs
+        .license_levels
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| {
+            format!(
+                "<option value=\"{}\">{}</option>",
+                idx + 1,
+                escape_html(name)
+            )
+        })
+        .collect::<String>();
+    let order_value = positions
+        .iter()
+        .map(|p| p.id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let rows = positions
+        .iter()
+        .map(|p| {
+            let edit_block = if p.has_session {
+                "<em>Session started; editing locked</em>".to_owned()
+            } else {
+                let dept_opts = departments
+                    .iter()
+                    .map(|d| {
+                        let sel = if d.id == p.department_id { " selected" } else { "" };
+                        format!(
+                            "<option value=\"{}\"{sel}>{}</option>",
+                            d.id,
+                            escape_html(&d.name)
+                        )
+                    })
+                    .collect::<String>();
+                let nat_sel = if p.scope_kind == "national" { " selected" } else { "" };
+                let dist_sel = if p.scope_kind == "district" { " selected" } else { "" };
+                let sec_sel = if p.scope_kind == "section" { " selected" } else { "" };
+                let any_sel = if p.sex_rule == "any" { " selected" } else { "" };
+                let m_sel = if p.sex_rule == "M" { " selected" } else { "" };
+                let f_sel = if p.sex_rule == "F" { " selected" } else { "" };
+                format!(
+                    "<form method=post action=\"/operator/elections/{election_id}/positions/{}\">\
+                     <label>Department <select name=department_id>{dept_opts}</select></label>\
+                     <label>Title <input name=title value=\"{}\" required></label>\
+                     <label>Scope <select name=scope>\
+                     <option value=national{nat_sel}>National</option>\
+                     <option value=district{dist_sel}>District</option>\
+                     <option value=section{sec_sel}>Section</option></select></label>\
+                     <label>District <input name=district value=\"{}\"></label>\
+                     <label>Section <input name=section value=\"{}\"></label>\
+                     <label>Min license rank <input name=min_license_rank type=number value=\"{}\"></label>\
+                     <label>Min age <input name=min_age type=number min=0 value=\"{}\"></label>\
+                     <label>Max age <input name=max_age type=number min=0 value=\"{}\"></label>\
+                     <label>Sex <select name=sex_rule>\
+                     <option value=any{any_sel}>Any</option>\
+                     <option value=M{m_sel}>Male</option>\
+                     <option value=F{f_sel}>Female</option></select></label>\
+                     <label>Stage 1 (s) <input name=s1_seconds type=number min=1 value=\"{}\" required></label>\
+                     <label>Stage 2 (s) <input name=s2_seconds type=number min=1 value=\"{}\" required></label>\
+                     <button>Update</button></form>",
+                    p.id,
+                    escape_html(&p.title),
+                    escape_html(p.scope_district.as_deref().unwrap_or("")),
+                    escape_html(p.scope_section.as_deref().unwrap_or("")),
+                    p.min_license_rank.map_or(String::new(), |v| v.to_string()),
+                    p.min_age.map_or(String::new(), |v| v.to_string()),
+                    p.max_age.map_or(String::new(), |v| v.to_string()),
+                    p.s1_seconds,
+                    p.s2_seconds,
+                )
+            };
+            let unopposed = if p.is_unopposed {
+                " <strong>Unopposed</strong>"
+            } else {
+                ""
+            };
+            format!(
+                "<li>#{} <strong>{}</strong> ({}) — {} — {}{} — S1 {}s / S2 {}s \
+                 <a href=\"/operator/elections/{election_id}/positions/{}/nominees\">Nominees ({})</a> \
+                 {edit_block}</li>",
+                p.id,
+                escape_html(&p.title),
+                escape_html(&p.department_name),
+                escape_html(&p.scope_label),
+                escape_html(&p.state),
+                unopposed,
+                p.s1_seconds,
+                p.s2_seconds,
+                p.id,
+                p.nominee_count,
+            )
+        })
+        .collect::<String>();
+
+    let body = format!(
+        "<h1>Positions</h1><p><a href=\"/operator/elections\">Elections</a> | \
+         <a href=\"/operator/departments\">Departments</a></p>\
+         <ul>{rows}</ul>\
+         <h2>Add position</h2>\
+         <form method=post action=\"/operator/elections/{election_id}/positions\">\
+         <label>Department <select name=department_id required>{dept_options}</select></label>\
+         <label>Title <input name=title required></label>\
+         <label>Scope <select name=scope>\
+         <option value=national>National</option>\
+         <option value=district>District</option>\
+         <option value=section>Section</option></select></label>\
+         <label>District <input name=district></label>\
+         <label>Section <input name=section></label>\
+         <label>Min license level <select name=min_license_rank><option value=\"\">None</option>{license_options}</select></label>\
+         <label>Min age <input name=min_age type=number min=0></label>\
+         <label>Max age <input name=max_age type=number min=0></label>\
+         <label>Sex rule <select name=sex_rule>\
+         <option value=any>Any</option><option value=M>Male</option><option value=F>Female</option></select></label>\
+         <label>Stage 1 (s) <input name=s1_seconds type=number min=1 value=\"{default_s1}\" required></label>\
+         <label>Stage 2 (s) <input name=s2_seconds type=number min=1 value=\"{default_s2}\" required></label>\
+         <button>Add position</button></form>\
+         <h2>Reorder positions</h2>\
+         <form method=post action=\"/operator/elections/{election_id}/positions/reorder\">\
+         <label>Order (IDs) <input name=order value=\"{order_value}\" required></label>\
+         <button>Save order</button></form>"
+    );
+    web::page("Positions", &body).into_response()
+}
+
+async fn create_position(
+    State(store): State<Store>,
+    Path(election_id): Path<i64>,
+    Form(form): Form<PositionForm>,
+) -> Response {
+    let back = format!("/operator/elections/{election_id}/positions");
+    let input = match position_input_from_form(form) {
+        Ok(i) => i,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    match store.create_position(election_id, input).await {
+        Ok(_) => Redirect::to(&back).into_response(),
+        Err(error) => store_error_response(error, &back),
+    }
+}
+
+async fn update_position(
+    State(store): State<Store>,
+    Path((election_id, position_id)): Path<(i64, i64)>,
+    Form(form): Form<PositionForm>,
+) -> Response {
+    let back = format!("/operator/elections/{election_id}/positions");
+    let input = match position_input_from_form(form) {
+        Ok(i) => i,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    match store.update_position(position_id, input).await {
+        Ok(()) => Redirect::to(&back).into_response(),
+        Err(error) => store_error_response(error, &back),
+    }
+}
+
+async fn reorder_positions(
+    State(store): State<Store>,
+    Path(election_id): Path<i64>,
+    Form(form): Form<OrderForm>,
+) -> Response {
+    let back = format!("/operator/elections/{election_id}/positions");
+    let Ok(ids) = parse_id_list(&form.order) else {
+        return (StatusCode::BAD_REQUEST, "Invalid position ID list").into_response();
+    };
+    match store.reorder_positions(election_id, ids).await {
+        Ok(()) => Redirect::to(&back).into_response(),
+        Err(error) => store_error_response(error, &back),
+    }
+}
+
+#[derive(Deserialize)]
+struct RollNomineeForm {
+    voter_id: i64,
+    exception_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OutsideNomineeForm {
+    name: String,
+    note: Option<String>,
+    exception_reason: String,
+}
+
+async fn nominees_page(
+    State(store): State<Store>,
+    Path((election_id, position_id)): Path<(i64, i64)>,
+) -> Response {
+    let back = format!("/operator/elections/{election_id}/positions");
+    let nominees = match store.nominees(position_id).await {
+        Ok(rows) => rows,
+        Err(error) => return store_error_response(error, &back),
+    };
+    let voters = match store.eligible_roll_voters_for_position(position_id).await {
+        Ok(rows) => rows,
+        Err(error) => return store_error_response(error, &back),
+    };
+
+    let unopposed_banner = if nominees.len() == 1 {
+        "<p><strong>Unopposed</strong> (single nominee)</p>"
+    } else {
+        ""
+    };
+    let nominee_rows = nominees
+        .iter()
+        .map(|n| {
+            let status = if n.outside_person {
+                "Outside person"
+            } else if n.qualified {
+                "Qualified"
+            } else {
+                "Exception"
+            };
+            let qual = n
+                .qualification_reason
+                .as_deref()
+                .map(|r| format!(" — {}", escape_html(r)))
+                .unwrap_or_default();
+            let exc = n
+                .exception_reason
+                .as_deref()
+                .map(|r| format!(" — Reason: {}", escape_html(r)))
+                .unwrap_or_default();
+            format!(
+                "<li><strong>{}</strong> ({status}{qual}{exc}) \
+                 <form method=post action=\"/operator/elections/{election_id}/positions/{position_id}/nominees/{}/remove\">\
+                 <button>Remove</button></form></li>",
+                escape_html(&n.display_name),
+                n.id,
+            )
+        })
+        .collect::<String>();
+
+    let voter_options = voters
+        .iter()
+        .map(|v| {
+            let tag = if v.qualified {
+                "qualified".to_owned()
+            } else {
+                format!(
+                    "not qualified: {}",
+                    v.qualification_reason.as_deref().unwrap_or("")
+                )
+            };
+            format!(
+                "<option value=\"{}\">{} ({}) — {}</option>",
+                v.id,
+                escape_html(&v.display_name),
+                escape_html(&v.license_number),
+                escape_html(&tag),
+            )
+        })
+        .collect::<String>();
+
+    let body = format!(
+        "<h1>Nominees</h1><p><a href=\"{back}\">Positions</a></p>\
+         {unopposed_banner}\
+         <ul>{nominee_rows}</ul>\
+         <form method=post action=\"/operator/elections/{election_id}/positions/{position_id}/ready\">\
+         <button>Mark position ready</button></form>\
+         <h2>Add roll voter</h2>\
+         <form method=post action=\"/operator/elections/{election_id}/positions/{position_id}/nominees/roll\">\
+         <label>Voter <select name=voter_id required>{voter_options}</select></label>\
+         <label>Exception reason (required if not qualified) <input name=exception_reason></label>\
+         <button>Add nominee</button></form>\
+         <h2>Add outside person</h2>\
+         <form method=post action=\"/operator/elections/{election_id}/positions/{position_id}/nominees/outside\">\
+         <label>Name <input name=name required></label>\
+         <label>Note (optional) <input name=note></label>\
+         <label>Reason <input name=exception_reason required></label>\
+         <button>Add outside nominee</button></form>"
+    );
+    web::page("Nominees", &body).into_response()
+}
+
+async fn add_roll_nominee(
+    State(store): State<Store>,
+    Path((election_id, position_id)): Path<(i64, i64)>,
+    Form(form): Form<RollNomineeForm>,
+) -> Response {
+    let back = format!("/operator/elections/{election_id}/positions/{position_id}/nominees");
+    match store
+        .add_roll_nominee(position_id, form.voter_id, form.exception_reason.as_deref())
+        .await
+    {
+        Ok(_) => Redirect::to(&back).into_response(),
+        Err(error) => store_error_response(error, &back),
+    }
+}
+
+async fn add_outside_nominee(
+    State(store): State<Store>,
+    Path((election_id, position_id)): Path<(i64, i64)>,
+    Form(form): Form<OutsideNomineeForm>,
+) -> Response {
+    let back = format!("/operator/elections/{election_id}/positions/{position_id}/nominees");
+    match store
+        .add_outside_nominee(
+            position_id,
+            &form.name,
+            form.note.as_deref(),
+            &form.exception_reason,
+        )
+        .await
+    {
+        Ok(_) => Redirect::to(&back).into_response(),
+        Err(error) => store_error_response(error, &back),
+    }
+}
+
+async fn remove_nominee(
+    State(store): State<Store>,
+    Path((election_id, position_id, nominee_id)): Path<(i64, i64, i64)>,
+) -> Response {
+    let back = format!("/operator/elections/{election_id}/positions/{position_id}/nominees");
+    match store.remove_nominee(nominee_id).await {
+        Ok(()) => Redirect::to(&back).into_response(),
+        Err(error) => store_error_response(error, &back),
+    }
+}
+
+async fn mark_position_ready(
+    State(store): State<Store>,
+    Path((election_id, position_id)): Path<(i64, i64)>,
+) -> Response {
+    let back = format!("/operator/elections/{election_id}/positions/{position_id}/nominees");
+    match store.mark_position_ready(position_id).await {
+        Ok(()) => Redirect::to(&back).into_response(),
+        Err(error) => store_error_response(error, &back),
     }
 }
 
@@ -757,5 +1939,423 @@ mod tests {
         let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
         assert!(csp.contains("default-src 'self'"));
         assert!(csp.contains("frame-ancestors 'none'"));
+    }
+
+    fn cookie_pair(response: &axum::response::Response, name: &str) -> Option<String> {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|raw| {
+                let first = raw.split(';').next()?.trim();
+                first
+                    .starts_with(&format!("{name}="))
+                    .then(|| first.to_owned())
+            })
+    }
+
+    async fn setup_store_with_operator() -> (tempfile::TempDir, store::Store, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::Store::open(dir.path()).await.unwrap();
+        let op = super::operator::NewOperator::generate("admin", "correct horse battery").unwrap();
+        store
+            .create_operator(&op.username, &op.password_hash, &op.totp_secret)
+            .await
+            .unwrap();
+        (dir, store, op.totp_secret)
+    }
+
+    #[tokio::test]
+    async fn operator_routes_require_session_and_redirect_to_login() {
+        let (_dir, store, _) = setup_store_with_operator().await;
+        let app = super::app_with_store(store);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/operator/elections")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], "/operator/login");
+
+        let htmx_response = app
+            .oneshot(
+                Request::get("/operator/elections")
+                    .header("hx-request", "true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(htmx_response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(htmx_response.headers()["hx-redirect"], "/operator/login");
+    }
+
+    #[tokio::test]
+    async fn login_generic_failure_success_logout_and_restart_clears_sessions() {
+        let (dir, store, secret) = setup_store_with_operator().await;
+        let app = super::app_with_store(store.clone());
+
+        // Fetch login page to obtain CSRF cookie.
+        let login_get = app
+            .clone()
+            .oneshot(Request::get("/operator/login").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(login_get.status(), StatusCode::OK);
+        let csrf_cookie = cookie_pair(&login_get, "evote_csrf").unwrap();
+        let csrf_token = csrf_cookie.split_once('=').unwrap().1.to_owned();
+
+        let now = super::unix_now();
+        let valid_code = super::operator::generate_totp(&secret, "admin", now);
+
+        // Wrong password and wrong TOTP return the exact same generic failure.
+        let bad_pw = app
+            .clone()
+            .oneshot(
+                Request::post("/operator/login")
+                    .header(header::COOKIE, &csrf_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&username=admin&password=wrongpassword123&totp={valid_code}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_pw.status(), StatusCode::UNAUTHORIZED);
+        let bad_pw_body = axum::body::to_bytes(bad_pw.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+
+        let bad_totp = app
+            .clone()
+            .oneshot(
+                Request::post("/operator/login")
+                    .header(header::COOKIE, &csrf_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&username=admin&password=correct%20horse%20battery&totp=000000"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_totp.status(), StatusCode::UNAUTHORIZED);
+        let bad_totp_body = axum::body::to_bytes(bad_totp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        assert_eq!(bad_pw_body, bad_totp_body);
+        assert!(String::from_utf8_lossy(&bad_pw_body).contains("Invalid credentials."));
+
+        // Valid login sets HttpOnly, SameSite=Strict session cookie.
+        let ok_login = app
+            .clone()
+            .oneshot(
+                Request::post("/operator/login")
+                    .header(header::COOKIE, &csrf_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&username=admin&password=correct%20horse%20battery&totp={valid_code}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_login.status(), StatusCode::SEE_OTHER);
+        assert_eq!(ok_login.headers()[header::LOCATION], "/operator/elections");
+        let set_cookies: Vec<&str> = ok_login
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        let session_header = set_cookies
+            .iter()
+            .find(|c| c.starts_with("evote_session="))
+            .unwrap();
+        assert!(session_header.contains("HttpOnly"));
+        assert!(session_header.contains("SameSite=Strict"));
+        let session_cookie = cookie_pair(&ok_login, "evote_session").unwrap();
+        let combined_cookies = format!("{csrf_cookie}; {session_cookie}");
+
+        // Session grants access to protected operator routes.
+        let elections = app
+            .clone()
+            .oneshot(
+                Request::get("/operator/elections")
+                    .header(header::COOKIE, &combined_cookies)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(elections.status(), StatusCode::OK);
+
+        // Reusing the same TOTP code on a new login is rejected.
+        let replay = app
+            .clone()
+            .oneshot(
+                Request::post("/operator/login")
+                    .header(header::COOKIE, &csrf_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&username=admin&password=correct%20horse%20battery&totp={valid_code}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+
+        // A restarted server (new app_with_store on the same DB) clears all sessions,
+        // and last_totp_step persists across restart.
+        drop(app);
+        drop(store);
+        let restarted_store = store::Store::open(dir.path()).await.unwrap();
+        let restarted_app = super::app_with_store(restarted_store.clone());
+
+        let after_restart = restarted_app
+            .clone()
+            .oneshot(
+                Request::get("/operator/elections")
+                    .header(header::COOKIE, &combined_cookies)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_restart.status(), StatusCode::SEE_OTHER);
+
+        // Reusing the same TOTP step after restart is still rejected.
+        let replay_after_restart = restarted_app
+            .oneshot(
+                Request::post("/operator/login")
+                    .header(header::COOKIE, &csrf_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&username=admin&password=correct%20horse%20battery&totp={valid_code}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay_after_restart.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn step_up_rotates_session_id_and_logout_revokes_session() {
+        let (_dir, store, secret) = setup_store_with_operator().await;
+        // Seed an earlier last_totp_step so we can use the current step cleanly.
+        let now = super::unix_now();
+        let current_code = super::operator::generate_totp(&secret, "admin", now);
+        let app = super::app_with_store(store.clone());
+
+        let login_get = app
+            .clone()
+            .oneshot(Request::get("/operator/login").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let csrf_cookie = cookie_pair(&login_get, "evote_csrf").unwrap();
+        let csrf_token = csrf_cookie.split_once('=').unwrap().1.to_owned();
+
+        // Sign in using a code from 30 seconds ago so the current step is still unused.
+        let earlier_code = super::operator::generate_totp(&secret, "admin", now - 30);
+        let login = app
+            .clone()
+            .oneshot(
+                Request::post("/operator/login")
+                    .header(header::COOKIE, &csrf_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&username=admin&password=correct%20horse%20battery&totp={earlier_code}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::SEE_OTHER);
+        let session_cookie = cookie_pair(&login, "evote_session").unwrap();
+        let combined = format!("{csrf_cookie}; {session_cookie}");
+
+        // Step-up with the current TOTP code rotates the session ID.
+        let step_up = app
+            .clone()
+            .oneshot(
+                Request::post("/operator/step-up")
+                    .header(header::COOKIE, &combined)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&totp={current_code}&next=/operator/elections"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(step_up.status(), StatusCode::SEE_OTHER);
+        let rotated_cookie = cookie_pair(&step_up, "evote_session").unwrap();
+        assert_ne!(session_cookie, rotated_cookie);
+
+        // Old session cookie is no longer valid.
+        let old_check = app
+            .clone()
+            .oneshot(
+                Request::get("/operator/elections")
+                    .header(header::COOKIE, &combined)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(old_check.status(), StatusCode::SEE_OTHER);
+
+        // New rotated session cookie works and can log out.
+        let rotated_combined = format!("{csrf_cookie}; {rotated_cookie}");
+        let logout = app
+            .clone()
+            .oneshot(
+                Request::post("/operator/logout")
+                    .header(header::COOKIE, &rotated_combined)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("csrf={csrf_token}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logout.status(), StatusCode::SEE_OTHER);
+        assert_eq!(logout.headers()[header::LOCATION], "/operator/login");
+
+        let after_logout = app
+            .oneshot(
+                Request::get("/operator/elections")
+                    .header(header::COOKIE, &rotated_combined)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_logout.status(), StatusCode::SEE_OTHER);
+
+        // Audit log recorded login, step-up, and logout.
+        let entries = store.audit_entries().await.unwrap();
+        let actions: Vec<&str> = entries.iter().map(|e| e.action.as_str()).collect();
+        assert!(actions.contains(&"operator_login"));
+        assert!(actions.contains(&"operator_step_up"));
+        assert!(actions.contains(&"operator_logout"));
+    }
+
+    #[tokio::test]
+    async fn departments_and_positions_routes_work_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::Store::open(dir.path()).await.unwrap();
+        let hash = crate::operator::hash_password("correct-horse-battery-staple").unwrap();
+        let secret = b"12345678901234567890";
+        store.create_operator("admin", &hash, secret).await.unwrap();
+        let app = super::app_with_store(store.clone());
+
+        // Obtain CSRF cookie and sign in.
+        let login_get = app
+            .clone()
+            .oneshot(Request::get("/operator/login").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let csrf_cookie = cookie_pair(&login_get, "evote_csrf").unwrap();
+        let csrf_token = csrf_cookie.split_once('=').unwrap().1.to_owned();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let totp = crate::operator::generate_totp(secret, "admin", now);
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::post("/operator/login")
+                    .header(header::COOKIE, &csrf_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&username=admin&password=correct-horse-battery-staple&totp={totp}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_res.status(), StatusCode::SEE_OTHER);
+        let session_cookie = cookie_pair(&login_res, "evote_session").unwrap();
+        let cookies = format!("{csrf_cookie}; {session_cookie}");
+
+        // Create a department via POST /operator/departments.
+        let dep_res = app
+            .clone()
+            .oneshot(
+                Request::post("/operator/departments")
+                    .header(header::COOKIE, &cookies)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("csrf={csrf_token}&name=Executive")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dep_res.status(), StatusCode::SEE_OTHER);
+
+        // Create an election and load its positions page (checking pre-filled 60s defaults).
+        let eid = store
+            .create_election("National", "2026-10-01", store::ElectionScope::National)
+            .await
+            .unwrap();
+        let pos_page = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/operator/elections/{eid}/positions"))
+                    .header(header::COOKIE, &cookies)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pos_page.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(pos_page.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body_str = String::from_utf8(body_bytes.to_vec()).unwrap();
+        assert!(body_str.contains("Executive"));
+        assert!(body_str.contains("value=\"60\""));
+
+        // Invalid age range returns 400.
+        let dep_id = store.departments().await.unwrap()[0].id;
+        let bad_pos = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/operator/elections/{eid}/positions"))
+                    .header(header::COOKIE, &cookies)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&department_id={dep_id}&title=Chair&scope=national&min_age=50&max_age=20&sex_rule=any&s1_seconds=60&s2_seconds=60"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_pos.status(), StatusCode::BAD_REQUEST);
+
+        // Valid position creation succeeds.
+        let good_pos = app
+            .oneshot(
+                Request::post(format!("/operator/elections/{eid}/positions"))
+                    .header(header::COOKIE, &cookies)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&department_id={dep_id}&title=Chair&scope=national&min_age=25&max_age=65&sex_rule=any&s1_seconds=60&s2_seconds=60"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(good_pos.status(), StatusCode::SEE_OTHER);
+        assert_eq!(store.positions(eid).await.unwrap().len(), 1);
     }
 }

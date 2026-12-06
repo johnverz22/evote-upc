@@ -534,3 +534,836 @@ async fn first_operator_is_created_once_with_an_audit_entry() {
     assert!(!created[0].detail.contains("argon2"));
     assert_eq!(store.verify_audit_chain().await.unwrap(), entries.len());
 }
+
+#[tokio::test]
+async fn departments_create_rename_reorder_and_refuse_remove_when_in_use() {
+    let (_dir, store) = open_temp().await;
+    let d1 = store.create_department("Executive").await.unwrap();
+    let d2 = store.create_department("Youth").await.unwrap();
+    store
+        .rename_department(d2, "Youth & Young Adults")
+        .await
+        .unwrap();
+    store.reorder_departments(vec![d2, d1]).await.unwrap();
+
+    let list = store.departments().await.unwrap();
+    assert_eq!(
+        list.iter()
+            .map(|d| (d.id, d.name.as_str(), d.sort_order))
+            .collect::<Vec<_>>(),
+        vec![(d2, "Youth & Young Adults", 1), (d1, "Executive", 2)]
+    );
+
+    // An unused department can be removed.
+    let d3 = store.create_department("Temp").await.unwrap();
+    store.remove_department(d3).await.unwrap();
+    assert_eq!(store.departments().await.unwrap().len(), 2);
+
+    // Create a national election and a position in d1; removing d1 must be refused.
+    let eid = store
+        .create_election("General", "2026-08-01", ElectionScope::National)
+        .await
+        .unwrap();
+    store
+        .create_position(
+            eid,
+            crate::PositionInput {
+                department_id: d1,
+                title: "Chair".into(),
+                scope: ElectionScope::National,
+                min_license_rank: None,
+                min_age: None,
+                max_age: None,
+                sex_rule: "any".into(),
+                s1_seconds: 60,
+                s2_seconds: 60,
+            },
+        )
+        .await
+        .unwrap();
+
+    let err = store.remove_department(d1).await.unwrap_err();
+    assert!(matches!(err, crate::StoreError::DepartmentInUse));
+}
+
+#[tokio::test]
+async fn positions_validate_scope_rules_reorder_and_session_lock() {
+    let (dir, store) = open_temp().await;
+    store.create_district("North").await.unwrap();
+    store.create_district("South").await.unwrap();
+    store.create_section("North", "Alpha").await.unwrap();
+    store.create_section("South", "Beta").await.unwrap();
+    store.create_license_level("Local").await.unwrap();
+    let dep = store.create_department("Board").await.unwrap();
+
+    let nat_id = store
+        .create_election("National Assembly", "2026-09-01", ElectionScope::National)
+        .await
+        .unwrap();
+    let north_id = store
+        .create_election(
+            "North Assembly",
+            "2026-09-02",
+            ElectionScope::District("North".into()),
+        )
+        .await
+        .unwrap();
+
+    // Section position inside a national event is allowed.
+    let p1 = store
+        .create_position(
+            nat_id,
+            crate::PositionInput {
+                department_id: dep,
+                title: "Alpha Rep".into(),
+                scope: ElectionScope::Section {
+                    district: "North".into(),
+                    section: "Alpha".into(),
+                },
+                min_license_rank: Some(1),
+                min_age: Some(21),
+                max_age: Some(65),
+                sex_rule: "any".into(),
+                s1_seconds: 60,
+                s2_seconds: 60,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Bad rules: min_age > max_age refused.
+    let bad_age = store
+        .create_position(
+            nat_id,
+            crate::PositionInput {
+                department_id: dep,
+                title: "Invalid Age".into(),
+                scope: ElectionScope::National,
+                min_license_rank: None,
+                min_age: Some(40),
+                max_age: Some(30),
+                sex_rule: "any".into(),
+                s1_seconds: 60,
+                s2_seconds: 60,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_age, crate::StoreError::InvalidPositionRule(_)));
+
+    // Out-of-scope: South/Beta inside North district event is refused.
+    let out_of_scope = store
+        .create_position(
+            north_id,
+            crate::PositionInput {
+                department_id: dep,
+                title: "Beta Rep".into(),
+                scope: ElectionScope::Section {
+                    district: "South".into(),
+                    section: "Beta".into(),
+                },
+                min_license_rank: None,
+                min_age: None,
+                max_age: None,
+                sex_rule: "any".into(),
+                s1_seconds: 60,
+                s2_seconds: 60,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        out_of_scope,
+        crate::StoreError::PositionOutOfScope
+    ));
+
+    // National position inside North district event is refused.
+    let nat_in_dist = store
+        .create_position(
+            north_id,
+            crate::PositionInput {
+                department_id: dep,
+                title: "National Rep".into(),
+                scope: ElectionScope::National,
+                min_license_rank: None,
+                min_age: None,
+                max_age: None,
+                sex_rule: "any".into(),
+                s1_seconds: 60,
+                s2_seconds: 60,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(nat_in_dist, crate::StoreError::PositionOutOfScope));
+
+    // Add second position and reorder.
+    let p2 = store
+        .create_position(
+            nat_id,
+            crate::PositionInput {
+                department_id: dep,
+                title: "President".into(),
+                scope: ElectionScope::National,
+                min_license_rank: None,
+                min_age: None,
+                max_age: None,
+                sex_rule: "any".into(),
+                s1_seconds: 90,
+                s2_seconds: 90,
+            },
+        )
+        .await
+        .unwrap();
+    store.reorder_positions(nat_id, vec![p2, p1]).await.unwrap();
+    let listed = store.positions(nat_id).await.unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|p| (p.id, p.state.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(p2, "draft"), (p1, "draft")]
+    );
+
+    // Simulate a started session on p1; editing p1 must now be refused.
+    let mut conn = raw(dir.path(), MAIN_DB).await;
+    sqlx::query(
+        "INSERT INTO position_sessions (position_id, stage, opened_at, deadline, duration_seconds)
+         VALUES (?, 1, '2026-09-01T09:00:00Z', '2026-09-01T09:01:00Z', 60)",
+    )
+    .bind(p1)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let locked = store
+        .update_position(
+            p1,
+            crate::PositionInput {
+                department_id: dep,
+                title: "Edited After Session".into(),
+                scope: ElectionScope::National,
+                min_license_rank: None,
+                min_age: None,
+                max_age: None,
+                sex_rule: "any".into(),
+                s1_seconds: 60,
+                s2_seconds: 60,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(locked, crate::StoreError::PositionSessionStarted));
+}
+
+#[tokio::test]
+async fn nominees_rules_exceptions_outside_duplicates_and_section_in_national() {
+    let (_dir, store) = open_temp().await;
+    store.create_district("North").await.unwrap();
+    store.create_district("South").await.unwrap();
+    store.create_section("North", "Alpha").await.unwrap();
+    store.create_section("South", "Beta").await.unwrap();
+    store.create_license_level("Local").await.unwrap();
+    store.create_license_level("General").await.unwrap();
+    let dep = store.create_department("Ministry").await.unwrap();
+
+    let eid = store
+        .create_election("National", "2026-10-01", ElectionScope::National)
+        .await
+        .unwrap();
+
+    // Add 5 voters:
+    // 1. Alpha, General (rank 2), 35yo, F -> qualifies for all rules below.
+    // 2. Alpha, Local (rank 1), 35yo, F -> LicenseRankTooLow.
+    // 3. Alpha, no license, 19yo, M -> MissingLicenseLevel, YoungerThanMinimum, SexDoesNotMatch.
+    // 4. Alpha, General, 75yo, F -> OlderThanMaximum.
+    // 5. Beta (South), General, 35yo, F -> outside North/Alpha section!
+    let voters = vec![
+        roll::Voter {
+            first_name: "Alice".into(),
+            middle_name: None,
+            last_name: "Alpha".into(),
+            license_number: "LIC-1".into(),
+            birth_date: "1991-01-01".into(),
+            sex: "F".into(),
+            district: "North".into(),
+            section: "Alpha".into(),
+            license_level: Some("General".into()),
+        },
+        roll::Voter {
+            first_name: "Beth".into(),
+            middle_name: None,
+            last_name: "LowRank".into(),
+            license_number: "LIC-2".into(),
+            birth_date: "1991-01-01".into(),
+            sex: "F".into(),
+            district: "North".into(),
+            section: "Alpha".into(),
+            license_level: Some("Local".into()),
+        },
+        roll::Voter {
+            first_name: "Carl".into(),
+            middle_name: None,
+            last_name: "Young".into(),
+            license_number: "LIC-3".into(),
+            birth_date: "2007-01-01".into(),
+            sex: "M".into(),
+            district: "North".into(),
+            section: "Alpha".into(),
+            license_level: None,
+        },
+        roll::Voter {
+            first_name: "Dora".into(),
+            middle_name: None,
+            last_name: "Senior".into(),
+            license_number: "LIC-4".into(),
+            birth_date: "1950-01-01".into(),
+            sex: "F".into(),
+            district: "North".into(),
+            section: "Alpha".into(),
+            license_level: Some("General".into()),
+        },
+        roll::Voter {
+            first_name: "Eve".into(),
+            middle_name: None,
+            last_name: "Beta".into(),
+            license_number: "LIC-5".into(),
+            birth_date: "1991-01-01".into(),
+            sex: "F".into(),
+            district: "South".into(),
+            section: "Beta".into(),
+            license_level: Some("General".into()),
+        },
+    ];
+    store.commit_roll(eid, voters, false, false).await.unwrap();
+
+    // Section position inside national event: min rank 2, age 25..=65, sex F.
+    let pid = store
+        .create_position(
+            eid,
+            crate::PositionInput {
+                department_id: dep,
+                title: "Alpha Women Lead".into(),
+                scope: ElectionScope::Section {
+                    district: "North".into(),
+                    section: "Alpha".into(),
+                },
+                min_license_rank: Some(2),
+                min_age: Some(25),
+                max_age: Some(65),
+                sex_rule: "F".into(),
+                s1_seconds: 60,
+                s2_seconds: 60,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Eligible nominee list must exclude Eve (South/Beta) and show exact failed reasons for Alpha voters.
+    let eligible = store.eligible_roll_voters_for_position(pid).await.unwrap();
+    assert_eq!(eligible.len(), 4);
+    assert!(!eligible.iter().any(|v| v.license_number == "LIC-5"));
+
+    let alice = eligible
+        .iter()
+        .find(|v| v.license_number == "LIC-1")
+        .unwrap();
+    assert!(alice.qualified);
+    assert!(alice.qualification_reason.is_none());
+
+    let beth = eligible
+        .iter()
+        .find(|v| v.license_number == "LIC-2")
+        .unwrap();
+    assert!(!beth.qualified);
+    assert!(
+        beth.qualification_reason
+            .as_deref()
+            .unwrap()
+            .contains("license rank 1 is below required 2")
+    );
+
+    let carl = eligible
+        .iter()
+        .find(|v| v.license_number == "LIC-3")
+        .unwrap();
+    assert!(!carl.qualified);
+    let carl_reason = carl.qualification_reason.as_deref().unwrap();
+    assert!(carl_reason.contains("missing license level"));
+    assert!(carl_reason.contains("below minimum 25"));
+    assert!(carl_reason.contains("sex does not match"));
+
+    let dora = eligible
+        .iter()
+        .find(|v| v.license_number == "LIC-4")
+        .unwrap();
+    assert!(!dora.qualified);
+    assert!(
+        dora.qualification_reason
+            .as_deref()
+            .unwrap()
+            .contains("exceeds maximum 65")
+    );
+
+    // Cannot mark ready with zero nominees.
+    assert!(matches!(
+        store.mark_position_ready(pid).await,
+        Err(crate::StoreError::NoNominees)
+    ));
+
+    // Nominating unqualified voter without exception reason is refused.
+    assert!(matches!(
+        store.add_roll_nominee(pid, beth.id, None).await,
+        Err(crate::StoreError::ExceptionReasonRequired)
+    ));
+
+    // Nominating qualified voter Alice succeeds; duplicate is refused; single nominee is unopposed.
+    store.add_roll_nominee(pid, alice.id, None).await.unwrap();
+    assert!(matches!(
+        store.add_roll_nominee(pid, alice.id, None).await,
+        Err(crate::StoreError::DuplicateNominee)
+    ));
+    let pos = store.positions(eid).await.unwrap();
+    assert!(pos[0].is_unopposed);
+
+    // Mark ready succeeds with nominees.
+    store.mark_position_ready(pid).await.unwrap();
+    assert_eq!(store.positions(eid).await.unwrap()[0].state, "ready");
+
+    // Nominating unqualified voter with reason and outside person with reason succeed and are audited.
+    store
+        .add_roll_nominee(pid, beth.id, Some("Board waiver"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.add_outside_nominee(pid, "Guest", None, "   ").await,
+        Err(crate::StoreError::ExceptionReasonRequired)
+    ));
+    let out_id = store
+        .add_outside_nominee(
+            pid,
+            "Pastor Guest",
+            Some("Visiting"),
+            "Invited by committee",
+        )
+        .await
+        .unwrap();
+    let nominees = store.nominees(pid).await.unwrap();
+    assert_eq!(nominees.len(), 3);
+    let outside = nominees.iter().find(|n| n.id == out_id).unwrap();
+    assert!(outside.outside_person);
+    assert!(outside.voter_id.is_none());
+    assert_eq!(
+        outside.exception_reason.as_deref(),
+        Some("Invited by committee")
+    );
+    assert!(!store.positions(eid).await.unwrap()[0].is_unopposed);
+
+    let entries = store.audit_entries().await.unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.action == "nominee_added" && e.detail.contains("Board waiver"))
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.action == "nominee_added" && e.detail.contains("Invited by committee"))
+    );
+}
+
+#[tokio::test]
+async fn open_and_close_enforce_transitions_compute_r_and_freeze_roll() {
+    let (dir, store) = open_temp().await;
+    store.create_district("North").await.unwrap();
+    store.create_district("South").await.unwrap();
+    store.create_section("North", "Alpha").await.unwrap();
+    store.create_section("North", "Gamma").await.unwrap();
+    store.create_section("South", "Beta").await.unwrap();
+    let dep = store.create_department("Board").await.unwrap();
+
+    let eid = store
+        .create_election("National", "2026-10-15", ElectionScope::National)
+        .await
+        .unwrap();
+
+    // Illegal transition: draft -> open refused.
+    assert!(matches!(
+        store.open_election(eid, "Too early").await,
+        Err(crate::StoreError::ElectionState)
+    ));
+
+    store.start_registration(eid).await.unwrap();
+
+    // Illegal transition: registration -> closed refused.
+    assert!(matches!(
+        store.close_election(eid, "Not open").await,
+        Err(crate::StoreError::ElectionState)
+    ));
+
+    // Open refused without positions.
+    assert!(matches!(
+        store.open_election(eid, "No positions").await,
+        Err(crate::StoreError::OpenRequirementsNotMet(_))
+    ));
+
+    // Add 3 positions: National, District(North), Section(North/Alpha).
+    let p_nat = store
+        .create_position(
+            eid,
+            crate::PositionInput {
+                department_id: dep,
+                title: "Nat".into(),
+                scope: ElectionScope::National,
+                min_license_rank: None,
+                min_age: None,
+                max_age: None,
+                sex_rule: "any".into(),
+                s1_seconds: 60,
+                s2_seconds: 60,
+            },
+        )
+        .await
+        .unwrap();
+    let p_dist = store
+        .create_position(
+            eid,
+            crate::PositionInput {
+                department_id: dep,
+                title: "North".into(),
+                scope: ElectionScope::District("North".into()),
+                min_license_rank: None,
+                min_age: None,
+                max_age: None,
+                sex_rule: "any".into(),
+                s1_seconds: 60,
+                s2_seconds: 60,
+            },
+        )
+        .await
+        .unwrap();
+    let p_sec = store
+        .create_position(
+            eid,
+            crate::PositionInput {
+                department_id: dep,
+                title: "Alpha".into(),
+                scope: ElectionScope::Section {
+                    district: "North".into(),
+                    section: "Alpha".into(),
+                },
+                min_license_rank: None,
+                min_age: None,
+                max_age: None,
+                sex_rule: "any".into(),
+                s1_seconds: 60,
+                s2_seconds: 60,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Open refused with empty roll.
+    assert!(matches!(
+        store.open_election(eid, "Empty roll").await,
+        Err(crate::StoreError::OpenRequirementsNotMet(_))
+    ));
+
+    // Add 3 voters: 1 in North/Alpha, 1 in North/Gamma, 1 in South/Beta.
+    let voters = vec![
+        roll::Voter {
+            first_name: "A".into(),
+            middle_name: None,
+            last_name: "One".into(),
+            license_number: "L1".into(),
+            birth_date: "1990-01-01".into(),
+            sex: "M".into(),
+            district: "North".into(),
+            section: "Alpha".into(),
+            license_level: None,
+        },
+        roll::Voter {
+            first_name: "B".into(),
+            middle_name: None,
+            last_name: "Two".into(),
+            license_number: "L2".into(),
+            birth_date: "1990-01-01".into(),
+            sex: "F".into(),
+            district: "North".into(),
+            section: "Gamma".into(),
+            license_level: None,
+        },
+        roll::Voter {
+            first_name: "C".into(),
+            middle_name: None,
+            last_name: "Three".into(),
+            license_number: "L3".into(),
+            birth_date: "1990-01-01".into(),
+            sex: "M".into(),
+            district: "South".into(),
+            section: "Beta".into(),
+            license_level: None,
+        },
+    ];
+    store.commit_roll(eid, voters, false, false).await.unwrap();
+
+    // Open refused without an imported public key.
+    assert!(matches!(
+        store.open_election(eid, "No key").await,
+        Err(crate::StoreError::OpenRequirementsNotMet(_))
+    ));
+    store
+        .import_election_public_key(eid, &[7u8; 32])
+        .await
+        .unwrap();
+
+    // Open election: freezes roll, computes R = 3 (nat), 2 (North), 1 (Alpha), writes audit.
+    let roll_hash = store.open_election(eid, "Ready to start").await.unwrap();
+    assert_eq!(roll_hash.len(), 64);
+
+    let positions = store.positions(eid).await.unwrap();
+    let r_nat = positions
+        .iter()
+        .find(|p| p.id == p_nat)
+        .unwrap()
+        .registered_count;
+    let r_dist = positions
+        .iter()
+        .find(|p| p.id == p_dist)
+        .unwrap()
+        .registered_count;
+    let r_sec = positions
+        .iter()
+        .find(|p| p.id == p_sec)
+        .unwrap()
+        .registered_count;
+    assert_eq!((r_nat, r_dist, r_sec), (Some(3), Some(2), Some(1)));
+
+    // Roll edits refused after open.
+    let extra = roll::Voter {
+        first_name: "D".into(),
+        middle_name: None,
+        last_name: "Four".into(),
+        license_number: "L4".into(),
+        birth_date: "1990-01-01".into(),
+        sex: "M".into(),
+        district: "North".into(),
+        section: "Alpha".into(),
+        license_level: None,
+    };
+    assert!(matches!(
+        store.add_roll_voter(eid, extra).await,
+        Err(crate::StoreError::FrozenRoll)
+    ));
+
+    // Close refused while a position session is open.
+    let mut conn = raw(dir.path(), MAIN_DB).await;
+    sqlx::query(
+        "INSERT INTO position_sessions (position_id, stage, opened_at, deadline, duration_seconds)
+         VALUES (?, 1, '2026-10-15T09:00:00Z', '2026-10-15T09:01:00Z', 60)",
+    )
+    .bind(p_nat)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert!(matches!(
+        store.close_election(eid, "Closing early").await,
+        Err(crate::StoreError::OpenSessionExists)
+    ));
+
+    // Close the session, then close the election.
+    sqlx::query(
+        "UPDATE position_sessions SET closed_at = '2026-10-15T09:01:00Z' WHERE position_id = ?",
+    )
+    .bind(p_nat)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    store.close_election(eid, "All done").await.unwrap();
+    assert_eq!(store.elections().await.unwrap()[0].status, "closed");
+
+    // Illegal transition: closed -> open refused.
+    assert!(matches!(
+        store.open_election(eid, "Reopen").await,
+        Err(crate::StoreError::ElectionState)
+    ));
+}
+
+#[tokio::test]
+async fn admin_settings_validate_range_and_audit() {
+    let (_dir, store) = open_temp().await;
+    let defaults = store.admin_settings().await.unwrap();
+    assert_eq!(defaults.s1_default_seconds, 60);
+    assert_eq!(defaults.s2_default_seconds, 60);
+    assert!(!defaults.approve_enrollments);
+
+    // Out-of-range durations refused.
+    assert!(matches!(
+        store
+            .update_admin_settings(crate::AdminSettings {
+                s1_default_seconds: 9,
+                s2_default_seconds: 60,
+                approve_enrollments: false,
+            })
+            .await,
+        Err(crate::StoreError::InvalidPositionRule(_))
+    ));
+    assert!(matches!(
+        store
+            .update_admin_settings(crate::AdminSettings {
+                s1_default_seconds: 60,
+                s2_default_seconds: 3601,
+                approve_enrollments: false,
+            })
+            .await,
+        Err(crate::StoreError::InvalidPositionRule(_))
+    ));
+
+    store
+        .update_admin_settings(crate::AdminSettings {
+            s1_default_seconds: 120,
+            s2_default_seconds: 90,
+            approve_enrollments: true,
+        })
+        .await
+        .unwrap();
+    let updated = store.admin_settings().await.unwrap();
+    assert_eq!(updated.s1_default_seconds, 120);
+    assert_eq!(updated.s2_default_seconds, 90);
+    assert!(updated.approve_enrollments);
+    let entries = store.audit_entries().await.unwrap();
+    assert!(entries.iter().any(|e| e.action == "settings_updated"));
+}
+
+#[tokio::test]
+async fn corrections_queue_high_risk_decisions_and_post_opening_r_invariant() {
+    let (dir, store) = open_temp().await;
+    store.create_district("North").await.unwrap();
+    store.create_district("South").await.unwrap();
+    store.create_section("North", "Alpha").await.unwrap();
+    store.create_section("South", "Beta").await.unwrap();
+    let dep = store.create_department("Board").await.unwrap();
+
+    let eid = store
+        .create_election("National", "2026-10-15", ElectionScope::National)
+        .await
+        .unwrap();
+    store.start_registration(eid).await.unwrap();
+    let p_north = store
+        .create_position(
+            eid,
+            crate::PositionInput {
+                department_id: dep,
+                title: "North Rep".into(),
+                scope: ElectionScope::District("North".into()),
+                min_license_rank: None,
+                min_age: None,
+                max_age: None,
+                sex_rule: "any".into(),
+                s1_seconds: 60,
+                s2_seconds: 60,
+            },
+        )
+        .await
+        .unwrap();
+
+    let voters = vec![roll::Voter {
+        first_name: "Alice".into(),
+        middle_name: None,
+        last_name: "Voter".into(),
+        license_number: "LIC-100".into(),
+        birth_date: "1990-01-01".into(),
+        sex: "F".into(),
+        district: "North".into(),
+        section: "Alpha".into(),
+        license_level: None,
+    }];
+    store.commit_roll(eid, voters, false, false).await.unwrap();
+    store
+        .import_election_public_key(eid, &[9u8; 32])
+        .await
+        .unwrap();
+    store.open_election(eid, "Open election").await.unwrap();
+
+    // R for North is 1 at opening.
+    assert_eq!(
+        store.positions(eid).await.unwrap()[0].registered_count,
+        Some(1)
+    );
+
+    // Seed pending corrections directly (voters create them in M4.3).
+    let mut conn = raw(dir.path(), MAIN_DB).await;
+    let (voter_id,): (i64,) = sqlx::query_as("SELECT id FROM voters WHERE election_id = ?")
+        .bind(eid)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "INSERT INTO voter_corrections (voter_id, field, old_value, new_value)
+         VALUES (?, 'license_number', 'LIC-100', 'LIC-200'),
+                (?, 'birth_date', '1990-01-01', '1991-02-02'),
+                (?, 'section', 'North / Alpha', 'South / Beta')",
+    )
+    .bind(voter_id)
+    .bind(voter_id)
+    .bind(voter_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let queue = store.corrections(eid).await.unwrap();
+    assert_eq!(queue.len(), 3);
+    assert!(queue[0].high_risk);
+    assert!(!queue[0].post_opening_r_warning);
+    assert!(queue[1].high_risk);
+    assert!(!queue[2].high_risk);
+    assert!(queue[2].post_opening_r_warning);
+
+    // Reject birth_date change, approve section change.
+    store
+        .decide_correction(queue[1].id, false, "ID card did not match")
+        .await
+        .unwrap();
+    store
+        .decide_correction(queue[2].id, true, "Moved to South/Beta")
+        .await
+        .unwrap();
+
+    // Voter record updated to South/Beta, birth_date unchanged, R for p_north stays 1!
+    let updated_voters = store.roll_voters(eid).await.unwrap();
+    assert_eq!(updated_voters[0].district, "South");
+    assert_eq!(updated_voters[0].section, "Beta");
+    assert_eq!(updated_voters[0].birth_date, "1990-01-01");
+    assert_eq!(
+        store
+            .positions(eid)
+            .await
+            .unwrap()
+            .iter()
+            .find(|p| p.id == p_north)
+            .unwrap()
+            .registered_count,
+        Some(1)
+    );
+
+    // Re-deciding an already decided correction is refused.
+    assert!(
+        store
+            .decide_correction(queue[2].id, false, "Retry")
+            .await
+            .is_err()
+    );
+
+    let entries = store.audit_entries().await.unwrap();
+    assert!(
+        entries.iter().any(
+            |e| e.action == "correction_rejected" && e.detail.contains("ID card did not match")
+        )
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.action == "correction_approved" && e.detail.contains("Moved to South/Beta"))
+    );
+}

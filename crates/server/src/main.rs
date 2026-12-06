@@ -9,6 +9,14 @@ use store::Store;
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
+    if std::env::args().nth(1).as_deref() == Some("keygen") {
+        let output_dir = std::env::args()
+            .nth(2)
+            .map(PathBuf::from)
+            .context("usage: server keygen <output-dir>")?;
+        return keygen(&output_dir);
+    }
+
     let data_dir =
         PathBuf::from(std::env::var("EVOTE_DATA_DIR").unwrap_or_else(|_| "data".to_owned()));
     let store = Store::open(&data_dir)
@@ -26,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
         None => {}
         Some("operator-init") => return operator_init(&store).await,
         Some(other) => {
-            anyhow::bail!("unknown command {other:?}; the only command is operator-init")
+            anyhow::bail!("unknown command {other:?}; valid commands are operator-init and keygen")
         }
     }
 
@@ -45,13 +53,9 @@ async fn main() -> anyhow::Result<()> {
 
     // The venue serves on port 80; development defaults to an unprivileged local port.
     let addr = std::env::var("EVOTE_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
-    let socket_addr: SocketAddr = addr
+    let _socket_addr: SocketAddr = addr
         .parse()
         .context("EVOTE_ADDR must be a socket address")?;
-    anyhow::ensure!(
-        socket_addr.ip().is_loopback(),
-        "M2 operator routes are localhost-only; set EVOTE_ADDR to a loopback address"
-    );
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .with_context(|| format!("cannot listen on {addr}"))?;
@@ -106,5 +110,30 @@ async fn operator_init(store: &Store) -> anyhow::Result<()> {
     println!("Add this to your authenticator app now. It is shown only once.");
     println!("  Secret: {}", operator.totp_base32);
     println!("  URI:    {}", operator.totp_url);
+    Ok(())
+}
+
+/// Offline command that generates the X25519 election key pair and Ed25519
+/// signing key pair, encrypting private keys with a terminal-prompted
+/// passphrase (docs/software-plan.md section 9.1).
+fn keygen(output_dir: &std::path::Path) -> anyhow::Result<()> {
+    let passphrase = rpassword::prompt_password("Key passphrase (at least 12 characters): ")?;
+    anyhow::ensure!(
+        passphrase.chars().count() >= 12,
+        "passphrase must be at least 12 characters"
+    );
+    let confirm = rpassword::prompt_password("Repeat the passphrase: ")?;
+    anyhow::ensure!(passphrase == confirm, "the two passphrases do not match");
+
+    let summary = server::keys::generate_and_write_keys(output_dir, &passphrase)?;
+    println!("Keys written to {}", output_dir.display());
+    println!(
+        "  Election public key fingerprint: {}",
+        summary.election_fingerprint
+    );
+    println!(
+        "  Signing public key fingerprint:  {}",
+        summary.signing_fingerprint
+    );
     Ok(())
 }

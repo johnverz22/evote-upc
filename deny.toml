@@ -7,6 +7,9 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+# RUSTSEC-2026-0620 only affects curve25519-dalek 4.0.0-4.1.3 on nightly rustc
+# with AVX-512; this project pins stable Rust 1.97.0.
+ignore = ["RUSTSEC-2026-0620"]
 
 [licenses]
 version = 2

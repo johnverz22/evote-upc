@@ -26,7 +26,17 @@ const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
 /// Set to true when HTTPS is on (M8.6).
 const COOKIES_SECURE: bool = false;
 
-/// Builds a `Set-Cookie` value with the project's cookie settings.
+/// Builds a `Set-Cookie` header value with the project's cookie settings.
+pub(crate) fn set_cookie_header(name: &str, value: &str) -> Option<HeaderValue> {
+    HeaderValue::from_str(&cookie(name, value, COOKIES_SECURE)).ok()
+}
+
+/// Builds a `Set-Cookie` header value that clears a cookie immediately.
+pub(crate) fn clear_cookie_header(name: &str) -> Option<HeaderValue> {
+    let mut header = cookie(name, "", COOKIES_SECURE);
+    header.push_str("; Max-Age=0");
+    HeaderValue::from_str(&header).ok()
+}
 fn cookie(name: &str, value: &str, secure: bool) -> String {
     let mut cookie = format!("{name}={value}; Path=/; HttpOnly; SameSite=Strict");
     if secure {
@@ -57,7 +67,7 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn new_token() -> String {
+pub(crate) fn new_token() -> String {
     let mut bytes = [0u8; TOKEN_BYTES];
     getrandom::fill(&mut bytes).expect("the operating system random source is available");
     hex(&bytes)
@@ -65,7 +75,7 @@ fn new_token() -> String {
 
 /// A token is accepted only in the exact format the server issues, so a
 /// forged cookie can never put markup into a page.
-fn is_valid_token(token: &str) -> bool {
+pub(crate) fn is_valid_token(token: &str) -> bool {
     token.len() == TOKEN_BYTES * 2
         && token
             .bytes()
@@ -81,7 +91,7 @@ fn tokens_match(left: &str, right: &str) -> bool {
             == 0
 }
 
-fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+pub(crate) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(header::COOKIE)
         .iter()

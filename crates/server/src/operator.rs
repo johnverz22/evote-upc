@@ -101,6 +101,14 @@ pub fn check_totp(secret: &[u8], username: &str, code: &str, unix_time: u64) -> 
 }
 
 #[cfg(test)]
+pub(crate) fn generate_totp(secret: &[u8], username: &str, unix_time: u64) -> String {
+    build_totp(secret, username)
+        .expect("valid test TOTP")
+        .generate(unix_time)
+        .to_string()
+}
+
+#[cfg(test)]
 mod tests {
     use super::{NewOperator, build_totp, check_totp, hash_password, verify_password};
 

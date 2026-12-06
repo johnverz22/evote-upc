@@ -822,6 +822,125 @@ pub fn replacement_position(
     }
 }
 
+/// Reachable event lifecycle statuses (`archived` is intentionally excluded).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EventStatus {
+    Draft,
+    Registration,
+    Open,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IllegalEventTransition;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EventAction {
+    StartRegistration,
+    Open,
+    Close,
+}
+
+impl EventStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Registration => "registration",
+            Self::Open => "open",
+            Self::Closed => "closed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "draft" => Some(Self::Draft),
+            "registration" => Some(Self::Registration),
+            "open" => Some(Self::Open),
+            "closed" => Some(Self::Closed),
+            _ => None,
+        }
+    }
+
+    pub fn transition(self, action: EventAction) -> Result<Self, IllegalEventTransition> {
+        match (self, action) {
+            (Self::Draft, EventAction::StartRegistration) => Ok(Self::Registration),
+            (Self::Registration, EventAction::Open) => Ok(Self::Open),
+            (Self::Open, EventAction::Close) => Ok(Self::Closed),
+            _ => Err(IllegalEventTransition),
+        }
+    }
+}
+
+/// Compile-time phase marker for an election event. Only legal transitions
+/// exist on `EventFlow<S>`, and `archived` is unreachable.
+pub trait EventPhase {
+    const STATUS: EventStatus;
+}
+
+pub struct EventDraft;
+pub struct EventRegistration;
+pub struct EventOpen;
+pub struct EventClosed;
+
+impl EventPhase for EventDraft {
+    const STATUS: EventStatus = EventStatus::Draft;
+}
+impl EventPhase for EventRegistration {
+    const STATUS: EventStatus = EventStatus::Registration;
+}
+impl EventPhase for EventOpen {
+    const STATUS: EventStatus = EventStatus::Open;
+}
+impl EventPhase for EventClosed {
+    const STATUS: EventStatus = EventStatus::Closed;
+}
+
+pub struct EventFlow<S: EventPhase> {
+    marker: PhantomData<S>,
+}
+
+impl<S: EventPhase> EventFlow<S> {
+    pub fn status(&self) -> EventStatus {
+        S::STATUS
+    }
+}
+
+impl EventFlow<EventDraft> {
+    pub fn new() -> Self {
+        Self {
+            marker: PhantomData,
+        }
+    }
+
+    pub fn start_registration(self) -> EventFlow<EventRegistration> {
+        EventFlow {
+            marker: PhantomData,
+        }
+    }
+}
+
+impl Default for EventFlow<EventDraft> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EventFlow<EventRegistration> {
+    pub fn open(self) -> EventFlow<EventOpen> {
+        EventFlow {
+            marker: PhantomData,
+        }
+    }
+}
+
+impl EventFlow<EventOpen> {
+    pub fn close(self) -> EventFlow<EventClosed> {
+        EventFlow {
+            marker: PhantomData,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1179,5 +1298,81 @@ mod tests {
             ),
             Err(VacancyError::DuplicatePositionId)
         );
+    }
+
+    #[test]
+    fn event_status_flow_enforces_legal_transitions_and_excludes_archived() {
+        let flow = EventFlow::new();
+        assert_eq!(flow.status(), EventStatus::Draft);
+        let flow = flow.start_registration();
+        assert_eq!(flow.status(), EventStatus::Registration);
+        let flow = flow.open();
+        assert_eq!(flow.status(), EventStatus::Open);
+        let flow = flow.close();
+        assert_eq!(flow.status(), EventStatus::Closed);
+
+        assert_eq!(EventStatus::parse("archived"), None);
+        assert_eq!(
+            EventStatus::Draft.transition(EventAction::Open),
+            Err(IllegalEventTransition)
+        );
+        assert_eq!(
+            EventStatus::Registration.transition(EventAction::Close),
+            Err(IllegalEventTransition)
+        );
+        assert_eq!(
+            EventStatus::Closed.transition(EventAction::Open),
+            Err(IllegalEventTransition)
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn registered_voter_count_matches_brute_force(
+            voter_sections in proptest::collection::vec(1u64..=4, 0..30),
+            scope_choice in 0u8..6,
+        ) {
+            use crate::domain::{Geography, SectionId, Sex, VoterId};
+            let geography = Geography::new([
+                crate::domain::Section { id: SectionId(1), district_id: DistrictId(1) },
+                crate::domain::Section { id: SectionId(2), district_id: DistrictId(1) },
+                crate::domain::Section { id: SectionId(3), district_id: DistrictId(2) },
+                crate::domain::Section { id: SectionId(4), district_id: DistrictId(2) },
+            ]).unwrap();
+            let voters: Vec<VoterAttributes> = voter_sections
+                .iter()
+                .enumerate()
+                .map(|(i, &sec)| {
+                    let dist = if sec <= 2 { 1 } else { 2 };
+                    VoterAttributes {
+                        id: VoterId(u64::try_from(i + 1).unwrap()),
+                        birth_date: CivilDate::new(1990, 1, 1).unwrap(),
+                        sex: Sex::Male,
+                        district_id: DistrictId(dist),
+                        section_id: SectionId(sec),
+                        license_rank: Some(1),
+                    }
+                })
+                .collect();
+            let scope = match scope_choice {
+                0 => Scope::National,
+                1 => Scope::District(DistrictId(1)),
+                2 => Scope::District(DistrictId(2)),
+                3 => Scope::Section(SectionId(1)),
+                4 => Scope::Section(SectionId(3)),
+                _ => Scope::Section(SectionId(4)),
+            };
+            let brute_force: u64 = voters
+                .iter()
+                .filter(|v| match scope {
+                    Scope::National => true,
+                    Scope::District(d) => v.district_id == d,
+                    Scope::Section(s) => v.section_id == s,
+                })
+                .count()
+                .try_into()
+                .unwrap();
+            prop_assert_eq!(crate::domain::registered_voter_count(scope, &voters, &geography), brute_force);
+        }
     }
 }

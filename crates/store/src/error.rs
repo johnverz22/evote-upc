@@ -30,8 +30,30 @@ pub enum StoreError {
     InvalidReference(String),
     #[error("license level is in use")]
     LicenseLevelInUse,
+    #[error("department has positions and cannot be removed")]
+    DepartmentInUse,
+    #[error("position scope lies outside the event scope")]
+    PositionOutOfScope,
+    #[error("invalid position rule: {0}")]
+    InvalidPositionRule(String),
+    #[error("position cannot be edited after a session has started")]
+    PositionSessionStarted,
+    #[error("a typed reason is required for an unqualified or outside nominee")]
+    ExceptionReasonRequired,
+    #[error("that voter is already nominated for this position")]
+    DuplicateNominee,
+    #[error("a position needs at least one nominee before it can be marked ready")]
+    NoNominees,
+    #[error("a typed reason is required")]
+    ReasonRequired,
+    #[error("election cannot be opened: {0}")]
+    OpenRequirementsNotMet(String),
+    #[error("election cannot be closed while a position session is open")]
+    OpenSessionExists,
     #[error("election does not exist or is not in the required state")]
     ElectionState,
     #[error("an operator account already exists")]
     OperatorExists,
+    #[error("TOTP code has already been used")]
+    TotpStepReused,
 }

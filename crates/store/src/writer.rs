@@ -2,11 +2,17 @@
 //! never hold a write connection or open a transaction themselves.
 
 use election_core::audit::{self, AuditRecord, GENESIS_HASH};
+use election_core::domain::{
+    CivilDate, DepartmentId, DistrictId, Geography, NomineeRules, Position as CorePosition,
+    PositionId, Scope as CoreScope, Section as CoreSection, SectionId, VoterAttributes,
+    registered_voter_count,
+};
+use election_core::rules::{EventAction, EventStatus, position_is_in_event_scope};
 use roll::{ReferenceData, Voter, normalize_license, validate_voter};
 use sqlx::{Connection, SqliteConnection};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{ElectionScope, StoreError, StoredVoter};
+use crate::{AdminSettings, ElectionScope, PositionInput, StoreError, StoredVoter};
 
 const QUEUE_CAPACITY: usize = 256;
 
@@ -26,6 +32,13 @@ enum Command {
         password_hash: String,
         totp_secret: Vec<u8>,
         reply: oneshot::Sender<Result<i64, StoreError>>,
+    },
+    RecordTotpStep {
+        step: u64,
+        actor: String,
+        action: String,
+        detail: String,
+        reply: oneshot::Sender<Result<(), StoreError>>,
     },
     AppendAudit {
         actor: String,
@@ -80,6 +93,84 @@ enum Command {
     ReorderLicenseLevels {
         names: Vec<String>,
         reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    CreateDepartment {
+        name: String,
+        reply: oneshot::Sender<Result<i64, StoreError>>,
+    },
+    RenameDepartment {
+        id: i64,
+        new_name: String,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    ReorderDepartments {
+        ids: Vec<i64>,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    RemoveDepartment {
+        id: i64,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    CreatePosition {
+        election_id: i64,
+        input: PositionInput,
+        reply: oneshot::Sender<Result<i64, StoreError>>,
+    },
+    UpdatePosition {
+        position_id: i64,
+        input: PositionInput,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    ReorderPositions {
+        election_id: i64,
+        ids: Vec<i64>,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    AddRollNominee {
+        position_id: i64,
+        voter_id: i64,
+        exception_reason: Option<String>,
+        reply: oneshot::Sender<Result<i64, StoreError>>,
+    },
+    AddOutsideNominee {
+        position_id: i64,
+        name: String,
+        note: Option<String>,
+        exception_reason: String,
+        reply: oneshot::Sender<Result<i64, StoreError>>,
+    },
+    RemoveNominee {
+        nominee_id: i64,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    MarkPositionReady {
+        position_id: i64,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    OpenElection {
+        election_id: i64,
+        reason: String,
+        reply: oneshot::Sender<Result<String, StoreError>>,
+    },
+    CloseElection {
+        election_id: i64,
+        reason: String,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    UpdateAdminSettings {
+        settings: AdminSettings,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    DecideCorrection {
+        correction_id: i64,
+        approve: bool,
+        reason: String,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    ImportElectionPublicKey {
+        election_id: i64,
+        public_key: Vec<u8>,
+        reply: oneshot::Sender<Result<String, StoreError>>,
     },
 }
 
@@ -155,6 +246,26 @@ impl WriterHandle {
                 username: username.to_owned(),
                 password_hash: password_hash.to_owned(),
                 totp_secret: totp_secret.to_vec(),
+                reply,
+            })
+            .map_err(map_send_error)?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
+    }
+
+    pub(crate) async fn record_totp_step(
+        &self,
+        step: u64,
+        actor: &str,
+        action: &str,
+        detail: &str,
+    ) -> Result<(), StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::RecordTotpStep {
+                step,
+                actor: actor.to_owned(),
+                action: action.to_owned(),
+                detail: detail.to_owned(),
                 reply,
             })
             .map_err(map_send_error)?;
@@ -280,9 +391,182 @@ impl WriterHandle {
         &self,
         names: Vec<String>,
     ) -> Result<(), StoreError> {
+        self.reference_command(|reply| Command::ReorderLicenseLevels { names, reply })
+            .await
+    }
+    pub(crate) async fn create_department(&self, name: &str) -> Result<i64, StoreError> {
         let (reply, response) = oneshot::channel();
         self.tx
-            .try_send(Command::ReorderLicenseLevels { names, reply })
+            .try_send(Command::CreateDepartment {
+                name: name.to_owned(),
+                reply,
+            })
+            .map_err(map_send_error)?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
+    }
+    pub(crate) async fn rename_department(
+        &self,
+        id: i64,
+        new_name: &str,
+    ) -> Result<(), StoreError> {
+        self.reference_command(|reply| Command::RenameDepartment {
+            id,
+            new_name: new_name.to_owned(),
+            reply,
+        })
+        .await
+    }
+    pub(crate) async fn reorder_departments(&self, ids: Vec<i64>) -> Result<(), StoreError> {
+        self.reference_command(|reply| Command::ReorderDepartments { ids, reply })
+            .await
+    }
+    pub(crate) async fn remove_department(&self, id: i64) -> Result<(), StoreError> {
+        self.reference_command(|reply| Command::RemoveDepartment { id, reply })
+            .await
+    }
+    pub(crate) async fn create_position(
+        &self,
+        election_id: i64,
+        input: PositionInput,
+    ) -> Result<i64, StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::CreatePosition {
+                election_id,
+                input,
+                reply,
+            })
+            .map_err(map_send_error)?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
+    }
+    pub(crate) async fn update_position(
+        &self,
+        position_id: i64,
+        input: PositionInput,
+    ) -> Result<(), StoreError> {
+        self.reference_command(|reply| Command::UpdatePosition {
+            position_id,
+            input,
+            reply,
+        })
+        .await
+    }
+    pub(crate) async fn reorder_positions(
+        &self,
+        election_id: i64,
+        ids: Vec<i64>,
+    ) -> Result<(), StoreError> {
+        self.reference_command(|reply| Command::ReorderPositions {
+            election_id,
+            ids,
+            reply,
+        })
+        .await
+    }
+    pub(crate) async fn add_roll_nominee(
+        &self,
+        position_id: i64,
+        voter_id: i64,
+        exception_reason: Option<&str>,
+    ) -> Result<i64, StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::AddRollNominee {
+                position_id,
+                voter_id,
+                exception_reason: exception_reason.map(str::to_owned),
+                reply,
+            })
+            .map_err(map_send_error)?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
+    }
+    pub(crate) async fn add_outside_nominee(
+        &self,
+        position_id: i64,
+        name: &str,
+        note: Option<&str>,
+        exception_reason: &str,
+    ) -> Result<i64, StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::AddOutsideNominee {
+                position_id,
+                name: name.to_owned(),
+                note: note.map(str::to_owned),
+                exception_reason: exception_reason.to_owned(),
+                reply,
+            })
+            .map_err(map_send_error)?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
+    }
+    pub(crate) async fn remove_nominee(&self, nominee_id: i64) -> Result<(), StoreError> {
+        self.reference_command(|reply| Command::RemoveNominee { nominee_id, reply })
+            .await
+    }
+    pub(crate) async fn mark_position_ready(&self, position_id: i64) -> Result<(), StoreError> {
+        self.reference_command(|reply| Command::MarkPositionReady { position_id, reply })
+            .await
+    }
+    pub(crate) async fn open_election(
+        &self,
+        election_id: i64,
+        reason: &str,
+    ) -> Result<String, StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::OpenElection {
+                election_id,
+                reason: reason.to_owned(),
+                reply,
+            })
+            .map_err(map_send_error)?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
+    }
+    pub(crate) async fn close_election(
+        &self,
+        election_id: i64,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        self.reference_command(|reply| Command::CloseElection {
+            election_id,
+            reason: reason.to_owned(),
+            reply,
+        })
+        .await
+    }
+    pub(crate) async fn update_admin_settings(
+        &self,
+        settings: AdminSettings,
+    ) -> Result<(), StoreError> {
+        self.reference_command(|reply| Command::UpdateAdminSettings { settings, reply })
+            .await
+    }
+    pub(crate) async fn decide_correction(
+        &self,
+        correction_id: i64,
+        approve: bool,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        self.reference_command(|reply| Command::DecideCorrection {
+            correction_id,
+            approve,
+            reason: reason.to_owned(),
+            reply,
+        })
+        .await
+    }
+    pub(crate) async fn import_election_public_key(
+        &self,
+        election_id: i64,
+        public_key: &[u8],
+    ) -> Result<String, StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::ImportElectionPublicKey {
+                election_id,
+                public_key: public_key.to_vec(),
+                reply,
+            })
             .map_err(map_send_error)?;
         response.await.map_err(|_| StoreError::WriterStopped)?
     }
@@ -327,6 +611,16 @@ async fn run(mut conn: SqliteConnection, mut rx: mpsc::Receiver<Command>) {
             } => {
                 let result =
                     create_operator(&mut conn, &username, &password_hash, &totp_secret).await;
+                let _ = reply.send(result);
+            }
+            Command::RecordTotpStep {
+                step,
+                actor,
+                action,
+                detail,
+                reply,
+            } => {
+                let result = record_totp_step(&mut conn, step, &actor, &action, &detail).await;
                 let _ = reply.send(result);
             }
             Command::AppendAudit {
@@ -407,6 +701,127 @@ async fn run(mut conn: SqliteConnection, mut rx: mpsc::Receiver<Command>) {
             }
             Command::ReorderLicenseLevels { names, reply } => {
                 let result = reorder_license_levels(&mut conn, &names).await;
+                let _ = reply.send(result);
+            }
+            Command::CreateDepartment { name, reply } => {
+                let result = create_department(&mut conn, &name).await;
+                let _ = reply.send(result);
+            }
+            Command::RenameDepartment {
+                id,
+                new_name,
+                reply,
+            } => {
+                let result = rename_department(&mut conn, id, &new_name).await;
+                let _ = reply.send(result);
+            }
+            Command::ReorderDepartments { ids, reply } => {
+                let result = reorder_departments(&mut conn, &ids).await;
+                let _ = reply.send(result);
+            }
+            Command::RemoveDepartment { id, reply } => {
+                let result = remove_department(&mut conn, id).await;
+                let _ = reply.send(result);
+            }
+            Command::CreatePosition {
+                election_id,
+                input,
+                reply,
+            } => {
+                let result = create_position(&mut conn, election_id, input).await;
+                let _ = reply.send(result);
+            }
+            Command::UpdatePosition {
+                position_id,
+                input,
+                reply,
+            } => {
+                let result = update_position(&mut conn, position_id, input).await;
+                let _ = reply.send(result);
+            }
+            Command::ReorderPositions {
+                election_id,
+                ids,
+                reply,
+            } => {
+                let result = reorder_positions(&mut conn, election_id, &ids).await;
+                let _ = reply.send(result);
+            }
+            Command::AddRollNominee {
+                position_id,
+                voter_id,
+                exception_reason,
+                reply,
+            } => {
+                let result = add_roll_nominee(
+                    &mut conn,
+                    position_id,
+                    voter_id,
+                    exception_reason.as_deref(),
+                )
+                .await;
+                let _ = reply.send(result);
+            }
+            Command::AddOutsideNominee {
+                position_id,
+                name,
+                note,
+                exception_reason,
+                reply,
+            } => {
+                let result = add_outside_nominee(
+                    &mut conn,
+                    position_id,
+                    &name,
+                    note.as_deref(),
+                    &exception_reason,
+                )
+                .await;
+                let _ = reply.send(result);
+            }
+            Command::RemoveNominee { nominee_id, reply } => {
+                let result = remove_nominee(&mut conn, nominee_id).await;
+                let _ = reply.send(result);
+            }
+            Command::MarkPositionReady { position_id, reply } => {
+                let result = mark_position_ready(&mut conn, position_id).await;
+                let _ = reply.send(result);
+            }
+            Command::OpenElection {
+                election_id,
+                reason,
+                reply,
+            } => {
+                let result = open_election(&mut conn, election_id, &reason).await;
+                let _ = reply.send(result);
+            }
+            Command::CloseElection {
+                election_id,
+                reason,
+                reply,
+            } => {
+                let result = close_election(&mut conn, election_id, &reason).await;
+                let _ = reply.send(result);
+            }
+            Command::UpdateAdminSettings { settings, reply } => {
+                let result = update_admin_settings(&mut conn, settings).await;
+                let _ = reply.send(result);
+            }
+            Command::DecideCorrection {
+                correction_id,
+                approve,
+                reason,
+                reply,
+            } => {
+                let result = decide_correction(&mut conn, correction_id, approve, &reason).await;
+                let _ = reply.send(result);
+            }
+            Command::ImportElectionPublicKey {
+                election_id,
+                public_key,
+                reply,
+            } => {
+                let result = import_election_public_key(&mut conn, election_id, &public_key).await;
                 let _ = reply.send(result);
             }
         }
@@ -751,21 +1166,31 @@ async fn start_registration(
     conn: &mut SqliteConnection,
     election_id: i64,
 ) -> Result<(), StoreError> {
-    let result =
-        sqlx::query("UPDATE elections SET status='registration' WHERE id=? AND status='draft'")
-            .bind(election_id)
-            .execute(&mut *conn)
-            .await?;
-    if result.rows_affected() != 1 {
+    let mut tx = conn.begin().await?;
+    let current: Option<(String,)> = sqlx::query_as("SELECT status FROM elections WHERE id = ?")
+        .bind(election_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some((raw_status,)) = current else {
         return Err(StoreError::ElectionState);
-    }
-    append_audit(
-        conn,
+    };
+    let next = EventStatus::parse(&raw_status)
+        .ok_or(StoreError::ElectionState)?
+        .transition(EventAction::StartRegistration)
+        .map_err(|_| StoreError::ElectionState)?;
+    sqlx::query("UPDATE elections SET status = ? WHERE id = ?")
+        .bind(next.as_str())
+        .bind(election_id)
+        .execute(&mut *tx)
+        .await?;
+    append_audit_in_tx(
+        &mut tx,
         "operator",
         "registration_started",
         &format!("election_id={election_id}"),
     )
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -799,6 +1224,41 @@ async fn create_operator(
     .await?;
     tx.commit().await?;
     Ok(id)
+}
+
+async fn accept_totp_step(tx: &mut SqliteConnection, step: u64) -> Result<(), StoreError> {
+    let existing: Option<(String,)> =
+        sqlx::query_as("SELECT value FROM settings WHERE key = 'last_totp_step'")
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some((raw,)) = existing
+        && let Ok(last_step) = raw.parse::<u64>()
+        && step <= last_step
+    {
+        return Err(StoreError::TotpStepReused);
+    }
+    sqlx::query(
+        "INSERT INTO settings (key, value) VALUES ('last_totp_step', ?) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(step.to_string())
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+async fn record_totp_step(
+    conn: &mut SqliteConnection,
+    step: u64,
+    actor: &str,
+    action: &str,
+    detail: &str,
+) -> Result<(), StoreError> {
+    let mut tx = conn.begin().await?;
+    accept_totp_step(&mut tx, step).await?;
+    append_audit(&mut tx, actor, action, detail).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn remove_license_level(conn: &mut SqliteConnection, name: &str) -> Result<(), StoreError> {
@@ -990,6 +1450,17 @@ async fn append_audit(
     detail: &str,
 ) -> Result<AuditRecord, StoreError> {
     let mut tx = conn.begin().await?;
+    let record = append_audit_in_tx(&mut tx, actor, action, detail).await?;
+    tx.commit().await?;
+    Ok(record)
+}
+
+async fn append_audit_in_tx(
+    tx: &mut SqliteConnection,
+    actor: &str,
+    action: &str,
+    detail: &str,
+) -> Result<AuditRecord, StoreError> {
     let prev_hash: Option<(String,)> =
         sqlx::query_as("SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1")
             .fetch_optional(&mut *tx)
@@ -1012,7 +1483,6 @@ async fn append_audit(
     .bind(&hash)
     .fetch_one(&mut *tx)
     .await?;
-    tx.commit().await?;
     Ok(AuditRecord {
         id,
         at,
@@ -1022,4 +1492,1269 @@ async fn append_audit(
         prev_hash,
         hash,
     })
+}
+
+async fn resolve_scope(
+    tx: &mut SqliteConnection,
+    scope: ElectionScope,
+) -> Result<(&'static str, Option<i64>, Option<i64>), StoreError> {
+    match scope {
+        ElectionScope::National => Ok(("national", None, None)),
+        ElectionScope::District(district) => {
+            let id: Option<(i64,)> =
+                sqlx::query_as("SELECT id FROM districts WHERE name = ? COLLATE NOCASE")
+                    .bind(district.trim())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            Ok((
+                "district",
+                Some(
+                    id.ok_or_else(|| {
+                        StoreError::InvalidReference("select a managed district".into())
+                    })?
+                    .0,
+                ),
+                None,
+            ))
+        }
+        ElectionScope::Section { district, section } => {
+            let ids: Option<(i64, i64)> = sqlx::query_as(
+                "SELECT d.id, s.id FROM districts d
+                 JOIN sections s ON s.district_id = d.id
+                 WHERE d.name = ? COLLATE NOCASE AND s.name = ? COLLATE NOCASE",
+            )
+            .bind(district.trim())
+            .bind(section.trim())
+            .fetch_optional(&mut *tx)
+            .await?;
+            let (district_id, section_id) = ids.ok_or_else(|| {
+                StoreError::InvalidReference("select a managed section and its district".into())
+            })?;
+            Ok(("section", Some(district_id), Some(section_id)))
+        }
+    }
+}
+
+pub(crate) fn to_core_scope(
+    kind: &str,
+    district_id: Option<i64>,
+    section_id: Option<i64>,
+) -> Result<CoreScope, StoreError> {
+    match kind {
+        "national" => Ok(CoreScope::National),
+        "district" => {
+            let id = district_id
+                .and_then(|v| u64::try_from(v).ok())
+                .ok_or_else(|| StoreError::InvalidReference("invalid district scope".into()))?;
+            Ok(CoreScope::District(DistrictId(id)))
+        }
+        "section" => {
+            let id = section_id
+                .and_then(|v| u64::try_from(v).ok())
+                .ok_or_else(|| StoreError::InvalidReference("invalid section scope".into()))?;
+            Ok(CoreScope::Section(SectionId(id)))
+        }
+        _ => Err(StoreError::InvalidReference("invalid scope kind".into())),
+    }
+}
+
+pub(crate) async fn load_geography(tx: &mut SqliteConnection) -> Result<Geography, StoreError> {
+    let rows: Vec<(i64, i64)> = sqlx::query_as("SELECT id, district_id FROM sections")
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut sections = Vec::with_capacity(rows.len());
+    for (id, district_id) in rows {
+        let sec_id = u64::try_from(id)
+            .map_err(|_| StoreError::InvalidReference("invalid section id".into()))?;
+        let dist_id = u64::try_from(district_id)
+            .map_err(|_| StoreError::InvalidReference("invalid district id".into()))?;
+        sections.push(CoreSection {
+            id: SectionId(sec_id),
+            district_id: DistrictId(dist_id),
+        });
+    }
+    Geography::new(sections)
+        .map_err(|_| StoreError::InvalidReference("duplicate section in geography".into()))
+}
+
+async fn create_department(conn: &mut SqliteConnection, name: &str) -> Result<i64, StoreError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(StoreError::InvalidReference(
+            "enter a department name".into(),
+        ));
+    }
+    let mut tx = conn.begin().await?;
+    let existing: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM departments WHERE name = ? COLLATE NOCASE")
+            .bind(trimmed)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if existing.is_some() {
+        return Err(StoreError::InvalidReference(
+            "department already exists".into(),
+        ));
+    }
+    let (next_order,): (i64,) =
+        sqlx::query_as("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM departments")
+            .fetch_one(&mut *tx)
+            .await?;
+    let (id,): (i64,) =
+        sqlx::query_as("INSERT INTO departments (name, sort_order) VALUES (?, ?) RETURNING id")
+            .bind(trimmed)
+            .bind(next_order)
+            .fetch_one(&mut *tx)
+            .await?;
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "department_created",
+        &format!("department_id={id}; name={trimmed}"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+async fn rename_department(
+    conn: &mut SqliteConnection,
+    id: i64,
+    new_name: &str,
+) -> Result<(), StoreError> {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return Err(StoreError::InvalidReference(
+            "enter a department name".into(),
+        ));
+    }
+    let mut tx = conn.begin().await?;
+    let exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM departments WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if exists.is_none() {
+        return Err(StoreError::InvalidReference("department not found".into()));
+    }
+    let duplicate: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM departments WHERE name = ? COLLATE NOCASE AND id != ?")
+            .bind(trimmed)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if duplicate.is_some() {
+        return Err(StoreError::InvalidReference(
+            "department already exists".into(),
+        ));
+    }
+    sqlx::query("UPDATE departments SET name = ? WHERE id = ?")
+        .bind(trimmed)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "department_renamed",
+        &format!("department_id={id}; name={trimmed}"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn reorder_departments(conn: &mut SqliteConnection, ids: &[i64]) -> Result<(), StoreError> {
+    let mut tx = conn.begin().await?;
+    let existing: Vec<(i64,)> =
+        sqlx::query_as("SELECT id FROM departments ORDER BY sort_order, id")
+            .fetch_all(&mut *tx)
+            .await?;
+    if ids.len() != existing.len()
+        || existing
+            .iter()
+            .any(|(eid,)| ids.iter().filter(|id| *id == eid).count() != 1)
+    {
+        return Err(StoreError::InvalidReference(
+            "reorder must list every department exactly once".into(),
+        ));
+    }
+    for (index, id) in ids.iter().enumerate() {
+        let sort_order = i64::try_from(index + 1)
+            .map_err(|_| StoreError::InvalidReference("too many departments".into()))?;
+        sqlx::query("UPDATE departments SET sort_order = ? WHERE id = ?")
+            .bind(sort_order)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "departments_reordered",
+        &format!("count={}", ids.len()),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn remove_department(conn: &mut SqliteConnection, id: i64) -> Result<(), StoreError> {
+    let mut tx = conn.begin().await?;
+    let (pos_count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM positions WHERE department_id = ?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if pos_count > 0 {
+        return Err(StoreError::DepartmentInUse);
+    }
+    let result = sqlx::query("DELETE FROM departments WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    if result.rows_affected() > 0 {
+        append_audit_in_tx(
+            &mut tx,
+            "operator",
+            "department_removed",
+            &format!("department_id={id}"),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn validate_and_resolve_position(
+    tx: &mut SqliteConnection,
+    election_id: i64,
+    input: &PositionInput,
+) -> Result<(&'static str, Option<i64>, Option<i64>), StoreError> {
+    let election: Option<(String, String, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT status, scope_kind, scope_district_id, scope_section_id FROM elections WHERE id = ?",
+    )
+    .bind(election_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((status, ev_kind, ev_district_id, ev_section_id)) = election else {
+        return Err(StoreError::ElectionState);
+    };
+    if !matches!(status.as_str(), "draft" | "registration" | "open") {
+        return Err(StoreError::ElectionState);
+    }
+    if input.title.trim().is_empty() {
+        return Err(StoreError::InvalidPositionRule(
+            "enter a position title".into(),
+        ));
+    }
+    if input.s1_seconds <= 0 || input.s2_seconds <= 0 {
+        return Err(StoreError::InvalidPositionRule(
+            "stage durations must be positive".into(),
+        ));
+    }
+    if !matches!(input.sex_rule.as_str(), "any" | "M" | "F") {
+        return Err(StoreError::InvalidPositionRule("invalid sex rule".into()));
+    }
+    if input.min_age.is_some_and(|a| a < 0) || input.max_age.is_some_and(|a| a < 0) {
+        return Err(StoreError::InvalidPositionRule(
+            "age cannot be negative".into(),
+        ));
+    }
+    if let (Some(min), Some(max)) = (input.min_age, input.max_age)
+        && min > max
+    {
+        return Err(StoreError::InvalidPositionRule(
+            "minimum age cannot exceed maximum age".into(),
+        ));
+    }
+    let dep_exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM departments WHERE id = ?")
+        .bind(input.department_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if dep_exists.is_none() {
+        return Err(StoreError::InvalidPositionRule(
+            "select an existing department".into(),
+        ));
+    }
+    if let Some(rank) = input.min_license_rank {
+        let level_exists: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM license_levels WHERE rank = ?")
+                .bind(rank)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if level_exists.is_none() {
+            return Err(StoreError::InvalidPositionRule(
+                "select an existing minimum license level".into(),
+            ));
+        }
+    }
+    let (pos_kind, pos_district_id, pos_section_id) =
+        resolve_scope(&mut *tx, input.scope.clone()).await?;
+    let geography = load_geography(&mut *tx).await?;
+    let event_scope = to_core_scope(&ev_kind, ev_district_id, ev_section_id)?;
+    let pos_scope = to_core_scope(pos_kind, pos_district_id, pos_section_id)?;
+    let core_pos = CorePosition {
+        id: PositionId(0),
+        department_id: DepartmentId(u64::try_from(input.department_id).unwrap_or(0)),
+        title: input.title.trim().to_owned(),
+        scope: pos_scope,
+        election_date: CivilDate::new(2000, 1, 1).expect("valid date"),
+        nominee_rules: NomineeRules::default(),
+        round: 1,
+        vacated_from: None,
+        excluded_previous_holder: None,
+    };
+    if !position_is_in_event_scope(&core_pos, event_scope, &geography) {
+        return Err(StoreError::PositionOutOfScope);
+    }
+    Ok((pos_kind, pos_district_id, pos_section_id))
+}
+
+async fn create_position(
+    conn: &mut SqliteConnection,
+    election_id: i64,
+    input: PositionInput,
+) -> Result<i64, StoreError> {
+    let mut tx = conn.begin().await?;
+    let (pos_kind, pos_district_id, pos_section_id) =
+        validate_and_resolve_position(&mut tx, election_id, &input).await?;
+    let (next_order,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM positions WHERE election_id = ?",
+    )
+    .bind(election_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let title = input.title.trim();
+    let (id,): (i64,) = sqlx::query_as(
+        "INSERT INTO positions (
+            election_id, department_id, title, sort_order,
+            scope_kind, scope_district_id, scope_section_id,
+            min_license_rank, min_age, max_age, sex_rule,
+            s1_seconds, s2_seconds, state
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft') RETURNING id",
+    )
+    .bind(election_id)
+    .bind(input.department_id)
+    .bind(title)
+    .bind(next_order)
+    .bind(pos_kind)
+    .bind(pos_district_id)
+    .bind(pos_section_id)
+    .bind(input.min_license_rank)
+    .bind(input.min_age)
+    .bind(input.max_age)
+    .bind(&input.sex_rule)
+    .bind(input.s1_seconds)
+    .bind(input.s2_seconds)
+    .fetch_one(&mut *tx)
+    .await?;
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "position_created",
+        &format!("election_id={election_id}; position_id={id}; title={title}"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+async fn update_position(
+    conn: &mut SqliteConnection,
+    position_id: i64,
+    input: PositionInput,
+) -> Result<(), StoreError> {
+    let mut tx = conn.begin().await?;
+    let row: Option<(i64,)> = sqlx::query_as("SELECT election_id FROM positions WHERE id = ?")
+        .bind(position_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some((election_id,)) = row else {
+        return Err(StoreError::InvalidPositionRule("position not found".into()));
+    };
+    let (session_count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM position_sessions WHERE position_id = ?")
+            .bind(position_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if session_count > 0 {
+        return Err(StoreError::PositionSessionStarted);
+    }
+    let (pos_kind, pos_district_id, pos_section_id) =
+        validate_and_resolve_position(&mut tx, election_id, &input).await?;
+    let title = input.title.trim();
+    sqlx::query(
+        "UPDATE positions
+         SET department_id = ?, title = ?,
+             scope_kind = ?, scope_district_id = ?, scope_section_id = ?,
+             min_license_rank = ?, min_age = ?, max_age = ?, sex_rule = ?,
+             s1_seconds = ?, s2_seconds = ?
+         WHERE id = ?",
+    )
+    .bind(input.department_id)
+    .bind(title)
+    .bind(pos_kind)
+    .bind(pos_district_id)
+    .bind(pos_section_id)
+    .bind(input.min_license_rank)
+    .bind(input.min_age)
+    .bind(input.max_age)
+    .bind(&input.sex_rule)
+    .bind(input.s1_seconds)
+    .bind(input.s2_seconds)
+    .bind(position_id)
+    .execute(&mut *tx)
+    .await?;
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "position_updated",
+        &format!("election_id={election_id}; position_id={position_id}; title={title}"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn reorder_positions(
+    conn: &mut SqliteConnection,
+    election_id: i64,
+    ids: &[i64],
+) -> Result<(), StoreError> {
+    let mut tx = conn.begin().await?;
+    let status: Option<(String,)> = sqlx::query_as("SELECT status FROM elections WHERE id = ?")
+        .bind(election_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if !matches!(
+        status.as_ref().map(|r| r.0.as_str()),
+        Some("draft" | "registration" | "open")
+    ) {
+        return Err(StoreError::ElectionState);
+    }
+    let existing: Vec<(i64,)> =
+        sqlx::query_as("SELECT id FROM positions WHERE election_id = ? ORDER BY sort_order, id")
+            .bind(election_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    if ids.len() != existing.len()
+        || existing
+            .iter()
+            .any(|(eid,)| ids.iter().filter(|id| *id == eid).count() != 1)
+    {
+        return Err(StoreError::InvalidPositionRule(
+            "reorder must list every position in the election exactly once".into(),
+        ));
+    }
+    for (index, id) in ids.iter().enumerate() {
+        let sort_order = i64::try_from(index + 1)
+            .map_err(|_| StoreError::InvalidPositionRule("too many positions".into()))?;
+        sqlx::query("UPDATE positions SET sort_order = ? WHERE id = ? AND election_id = ?")
+            .bind(sort_order)
+            .bind(id)
+            .bind(election_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "positions_reordered",
+        &format!("election_id={election_id}; count={}", ids.len()),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn ensure_position_editable_for_nominees(
+    tx: &mut SqliteConnection,
+    position_id: i64,
+) -> Result<(), StoreError> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT p.state, e.status
+         FROM positions p
+         JOIN elections e ON e.id = p.election_id
+         WHERE p.id = ?",
+    )
+    .bind(position_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((pos_state, ev_status)) = row else {
+        return Err(StoreError::InvalidPositionRule("position not found".into()));
+    };
+    if !matches!(ev_status.as_str(), "draft" | "registration" | "open") {
+        return Err(StoreError::ElectionState);
+    }
+    if !matches!(pos_state.as_str(), "draft" | "ready") {
+        return Err(StoreError::PositionSessionStarted);
+    }
+    let (session_count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM position_sessions WHERE position_id = ?")
+            .bind(position_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if session_count > 0 {
+        return Err(StoreError::PositionSessionStarted);
+    }
+    Ok(())
+}
+
+async fn add_roll_nominee(
+    conn: &mut SqliteConnection,
+    position_id: i64,
+    voter_id: i64,
+    exception_reason: Option<&str>,
+) -> Result<i64, StoreError> {
+    let mut tx = conn.begin().await?;
+    ensure_position_editable_for_nominees(&mut tx, position_id).await?;
+
+    #[derive(sqlx::FromRow)]
+    struct PosMeta {
+        election_id: i64,
+        election_date: String,
+        scope_kind: String,
+        scope_district_id: Option<i64>,
+        scope_section_id: Option<i64>,
+        min_license_rank: Option<i64>,
+        min_age: Option<i64>,
+        max_age: Option<i64>,
+        sex_rule: String,
+    }
+    let pos: PosMeta = sqlx::query_as(
+        "SELECT p.election_id, e.date AS election_date,
+                p.scope_kind, p.scope_district_id, p.scope_section_id,
+                p.min_license_rank, p.min_age, p.max_age, p.sex_rule
+         FROM positions p
+         JOIN elections e ON e.id = p.election_id
+         WHERE p.id = ?",
+    )
+    .bind(position_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let duplicate: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM nominees WHERE position_id = ? AND voter_id = ?")
+            .bind(position_id)
+            .bind(voter_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if duplicate.is_some() {
+        return Err(StoreError::DuplicateNominee);
+    }
+
+    #[derive(sqlx::FromRow)]
+    struct VoterRow {
+        election_id: i64,
+        first_name: String,
+        middle_name: Option<String>,
+        last_name: String,
+        birth_date: String,
+        sex: String,
+        district_id: i64,
+        section_id: i64,
+        license_rank: Option<i64>,
+    }
+    let voter: Option<VoterRow> = sqlx::query_as(
+        "SELECT v.election_id, v.first_name, v.middle_name, v.last_name,
+                v.birth_date, v.sex, v.district_id, v.section_id, ll.rank AS license_rank
+         FROM voters v
+         LEFT JOIN license_levels ll ON ll.id = v.license_level_id
+         WHERE v.id = ?",
+    )
+    .bind(voter_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(voter) = voter else {
+        return Err(StoreError::InvalidReference("voter not found".into()));
+    };
+    if voter.election_id != pos.election_id {
+        return Err(StoreError::InvalidReference(
+            "voter belongs to a different election".into(),
+        ));
+    }
+
+    let geography = load_geography(&mut tx).await?;
+    let pos_scope = to_core_scope(&pos.scope_kind, pos.scope_district_id, pos.scope_section_id)?;
+    let attrs = crate::build_voter_attrs(
+        voter_id,
+        &voter.birth_date,
+        &voter.sex,
+        voter.district_id,
+        voter.section_id,
+        voter.license_rank,
+    )?;
+    if !pos_scope.contains_voter(&attrs, &geography) {
+        return Err(StoreError::PositionOutOfScope);
+    }
+
+    let election_date = crate::parse_civil_date(&pos.election_date)?;
+    let rules = crate::build_nominee_rules(
+        pos.min_license_rank,
+        pos.min_age,
+        pos.max_age,
+        &pos.sex_rule,
+    )?;
+    let qual = election_core::domain::qualify_voter(&attrs, rules, election_date);
+    let qual_reason = crate::format_qualification_reasons(&qual.reasons);
+
+    let trimmed_exception = exception_reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if !qual.qualified && trimmed_exception.is_none() {
+        return Err(StoreError::ExceptionReasonRequired);
+    }
+
+    let display_name = crate::format_voter_name(
+        &voter.first_name,
+        voter.middle_name.as_deref(),
+        &voter.last_name,
+    );
+    let (id,): (i64,) = sqlx::query_as(
+        "INSERT INTO nominees (
+            position_id, voter_id, display_name, outside_person,
+            qualified, qualification_reason, exception_reason
+         ) VALUES (?, ?, ?, 0, ?, ?, ?) RETURNING id",
+    )
+    .bind(position_id)
+    .bind(voter_id)
+    .bind(&display_name)
+    .bind(i64::from(qual.qualified))
+    .bind(qual_reason.as_deref())
+    .bind(trimmed_exception.as_deref())
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let detail = match &trimmed_exception {
+        Some(reason) => format!(
+            "position_id={position_id}; nominee_id={id}; voter_id={voter_id}; qualified={}; exception_reason={reason}",
+            qual.qualified
+        ),
+        None => format!(
+            "position_id={position_id}; nominee_id={id}; voter_id={voter_id}; qualified={}",
+            qual.qualified
+        ),
+    };
+    append_audit_in_tx(&mut tx, "operator", "nominee_added", &detail).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+async fn add_outside_nominee(
+    conn: &mut SqliteConnection,
+    position_id: i64,
+    name: &str,
+    note: Option<&str>,
+    exception_reason: &str,
+) -> Result<i64, StoreError> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Err(StoreError::InvalidReference(
+            "enter the outside nominee's name".into(),
+        ));
+    }
+    let trimmed_reason = exception_reason.trim();
+    if trimmed_reason.is_empty() {
+        return Err(StoreError::ExceptionReasonRequired);
+    }
+    let trimmed_note = note.map(str::trim).filter(|s| !s.is_empty());
+    let qual_reason = match trimmed_note {
+        Some(n) => format!("outside person ({n})"),
+        None => "outside person".to_owned(),
+    };
+
+    let mut tx = conn.begin().await?;
+    ensure_position_editable_for_nominees(&mut tx, position_id).await?;
+    let (id,): (i64,) = sqlx::query_as(
+        "INSERT INTO nominees (
+            position_id, voter_id, display_name, outside_person,
+            qualified, qualification_reason, exception_reason
+         ) VALUES (?, NULL, ?, 1, 0, ?, ?) RETURNING id",
+    )
+    .bind(position_id)
+    .bind(trimmed_name)
+    .bind(&qual_reason)
+    .bind(trimmed_reason)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "nominee_added",
+        &format!(
+            "position_id={position_id}; nominee_id={id}; outside_person=true; exception_reason={trimmed_reason}"
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+async fn remove_nominee(conn: &mut SqliteConnection, nominee_id: i64) -> Result<(), StoreError> {
+    let mut tx = conn.begin().await?;
+    let row: Option<(i64,)> = sqlx::query_as("SELECT position_id FROM nominees WHERE id = ?")
+        .bind(nominee_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some((position_id,)) = row else {
+        return Err(StoreError::InvalidReference("nominee not found".into()));
+    };
+    ensure_position_editable_for_nominees(&mut tx, position_id).await?;
+    sqlx::query("DELETE FROM nominees WHERE id = ?")
+        .bind(nominee_id)
+        .execute(&mut *tx)
+        .await?;
+    let (remaining,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM nominees WHERE position_id = ?")
+            .bind(position_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if remaining == 0 {
+        sqlx::query("UPDATE positions SET state = 'draft' WHERE id = ? AND state = 'ready'")
+            .bind(position_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "nominee_removed",
+        &format!("position_id={position_id}; nominee_id={nominee_id}"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn mark_position_ready(
+    conn: &mut SqliteConnection,
+    position_id: i64,
+) -> Result<(), StoreError> {
+    let mut tx = conn.begin().await?;
+    ensure_position_editable_for_nominees(&mut tx, position_id).await?;
+    let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM nominees WHERE position_id = ?")
+        .bind(position_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if count == 0 {
+        return Err(StoreError::NoNominees);
+    }
+    sqlx::query("UPDATE positions SET state = 'ready' WHERE id = ?")
+        .bind(position_id)
+        .execute(&mut *tx)
+        .await?;
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "position_ready",
+        &format!("position_id={position_id}; nominee_count={count}"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn open_election(
+    conn: &mut SqliteConnection,
+    election_id: i64,
+    reason: &str,
+) -> Result<String, StoreError> {
+    let trimmed_reason = reason.trim();
+    if trimmed_reason.is_empty() {
+        return Err(StoreError::ReasonRequired);
+    }
+    let mut tx = conn.begin().await?;
+    let current: Option<(String, Option<Vec<u8>>)> =
+        sqlx::query_as("SELECT status, public_key FROM elections WHERE id = ?")
+            .bind(election_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((raw_status, public_key)) = current else {
+        return Err(StoreError::ElectionState);
+    };
+    let next = EventStatus::parse(&raw_status)
+        .ok_or(StoreError::ElectionState)?
+        .transition(EventAction::Open)
+        .map_err(|_| StoreError::ElectionState)?;
+    if public_key.is_none() {
+        return Err(StoreError::OpenRequirementsNotMet(
+            "an election public key must be imported before opening".into(),
+        ));
+    }
+
+    let (pos_count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM positions WHERE election_id = ?")
+            .bind(election_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if pos_count == 0 {
+        return Err(StoreError::OpenRequirementsNotMet(
+            "at least one position is required before opening".into(),
+        ));
+    }
+
+    let rows: Vec<StoredVoter> = sqlx::query_as(
+        "SELECT v.first_name, v.middle_name, v.last_name, v.license_number, v.birth_date, v.sex,
+                d.name, s.name, l.name
+         FROM voters v
+         JOIN districts d ON d.id = v.district_id
+         JOIN sections s ON s.id = v.section_id
+         LEFT JOIN license_levels l ON l.id = v.license_level_id
+         WHERE v.election_id = ?
+         ORDER BY v.id",
+    )
+    .bind(election_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if rows.is_empty() {
+        return Err(StoreError::OpenRequirementsNotMet(
+            "the voter roll must not be empty before opening".into(),
+        ));
+    }
+    let voters: Vec<Voter> = rows
+        .into_iter()
+        .map(|row| Voter {
+            first_name: row.0,
+            middle_name: row.1,
+            last_name: row.2,
+            license_number: row.3,
+            birth_date: row.4,
+            sex: row.5,
+            district: row.6,
+            section: row.7,
+            license_level: row.8,
+        })
+        .collect();
+    let hash = roll::roll_hash(&voters);
+
+    // M3.7: compute and store R (registered_count) once per position inside the opening transaction.
+    let geography = load_geography(&mut tx).await?;
+    #[derive(sqlx::FromRow)]
+    struct AttrRow {
+        id: i64,
+        birth_date: String,
+        sex: String,
+        district_id: i64,
+        section_id: i64,
+        license_rank: Option<i64>,
+    }
+    let attr_rows: Vec<AttrRow> = sqlx::query_as(
+        "SELECT v.id, v.birth_date, v.sex, v.district_id, v.section_id, ll.rank AS license_rank
+         FROM voters v
+         LEFT JOIN license_levels ll ON ll.id = v.license_level_id
+         WHERE v.election_id = ?",
+    )
+    .bind(election_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut voter_attrs: Vec<VoterAttributes> = Vec::with_capacity(attr_rows.len());
+    for r in attr_rows {
+        voter_attrs.push(crate::build_voter_attrs(
+            r.id,
+            &r.birth_date,
+            &r.sex,
+            r.district_id,
+            r.section_id,
+            r.license_rank,
+        )?);
+    }
+
+    let positions: Vec<(i64, String, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT id, scope_kind, scope_district_id, scope_section_id
+         FROM positions WHERE election_id = ?",
+    )
+    .bind(election_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (pos_id, scope_kind, dist_id, sec_id) in positions {
+        let pos_scope = to_core_scope(&scope_kind, dist_id, sec_id)?;
+        let count = registered_voter_count(pos_scope, &voter_attrs, &geography);
+        let count_i64 = i64::try_from(count)
+            .map_err(|_| StoreError::InvalidReference("registered count overflow".into()))?;
+        sqlx::query("UPDATE positions SET registered_count = ? WHERE id = ?")
+            .bind(count_i64)
+            .bind(pos_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    sqlx::query("UPDATE elections SET status = ?, roll_hash = ? WHERE id = ?")
+        .bind(next.as_str())
+        .bind(&hash)
+        .bind(election_id)
+        .execute(&mut *tx)
+        .await?;
+
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "election_opened",
+        &format!(
+            "election_id={election_id}; roll_hash={hash}; positions={pos_count}; reason={trimmed_reason}"
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(hash)
+}
+
+async fn close_election(
+    conn: &mut SqliteConnection,
+    election_id: i64,
+    reason: &str,
+) -> Result<(), StoreError> {
+    let trimmed_reason = reason.trim();
+    if trimmed_reason.is_empty() {
+        return Err(StoreError::ReasonRequired);
+    }
+    let mut tx = conn.begin().await?;
+    let current: Option<(String,)> = sqlx::query_as("SELECT status FROM elections WHERE id = ?")
+        .bind(election_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some((raw_status,)) = current else {
+        return Err(StoreError::ElectionState);
+    };
+    let next = EventStatus::parse(&raw_status)
+        .ok_or(StoreError::ElectionState)?
+        .transition(EventAction::Close)
+        .map_err(|_| StoreError::ElectionState)?;
+
+    let (open_sessions,): (i64,) = sqlx::query_as(
+        "SELECT count(*)
+         FROM position_sessions ps
+         JOIN positions p ON p.id = ps.position_id
+         WHERE p.election_id = ? AND ps.closed_at IS NULL AND ps.voided_at IS NULL",
+    )
+    .bind(election_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if open_sessions > 0 {
+        return Err(StoreError::OpenSessionExists);
+    }
+
+    sqlx::query("UPDATE elections SET status = ? WHERE id = ?")
+        .bind(next.as_str())
+        .bind(election_id)
+        .execute(&mut *tx)
+        .await?;
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "election_closed",
+        &format!("election_id={election_id}; reason={trimmed_reason}"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn update_admin_settings(
+    conn: &mut SqliteConnection,
+    settings: AdminSettings,
+) -> Result<(), StoreError> {
+    if !(10..=3600).contains(&settings.s1_default_seconds)
+        || !(10..=3600).contains(&settings.s2_default_seconds)
+    {
+        return Err(StoreError::InvalidPositionRule(
+            "default stage durations must be between 10 and 3600 seconds".into(),
+        ));
+    }
+    let mut tx = conn.begin().await?;
+    let pairs = [
+        (
+            "s1_default_seconds",
+            settings.s1_default_seconds.to_string(),
+        ),
+        (
+            "s2_default_seconds",
+            settings.s2_default_seconds.to_string(),
+        ),
+        (
+            "approve_enrollments",
+            if settings.approve_enrollments {
+                "true".to_owned()
+            } else {
+                "false".to_owned()
+            },
+        ),
+    ];
+    for (key, value) in &pairs {
+        sqlx::query("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+            .bind(key)
+            .bind(value)
+            .execute(&mut *tx)
+            .await?;
+    }
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "settings_updated",
+        &format!(
+            "s1_default_seconds={}; s2_default_seconds={}; approve_enrollments={}",
+            settings.s1_default_seconds, settings.s2_default_seconds, settings.approve_enrollments
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn apply_voter_correction(
+    tx: &mut SqliteConnection,
+    voter_id: i64,
+    field: &str,
+    new_value: Option<&str>,
+) -> Result<(), StoreError> {
+    let raw = new_value.unwrap_or("").trim();
+    match field {
+        "first_name" | "last_name" => {
+            if raw.is_empty() {
+                return Err(StoreError::InvalidReference("name cannot be empty".into()));
+            }
+            let sql = if field == "first_name" {
+                "UPDATE voters SET first_name = ? WHERE id = ?"
+            } else {
+                "UPDATE voters SET last_name = ? WHERE id = ?"
+            };
+            sqlx::query(sql)
+                .bind(raw)
+                .bind(voter_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        "middle_name" => {
+            let val = (!raw.is_empty()).then_some(raw);
+            sqlx::query("UPDATE voters SET middle_name = ? WHERE id = ?")
+                .bind(val)
+                .bind(voter_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        "license_number" => {
+            let normalized = normalize_license(raw);
+            if normalized.is_empty() {
+                return Err(StoreError::InvalidReference(
+                    "license number cannot be empty".into(),
+                ));
+            }
+            sqlx::query("UPDATE voters SET license_number = ? WHERE id = ?")
+                .bind(&normalized)
+                .bind(voter_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        "birth_date" => {
+            crate::parse_civil_date(raw)?;
+            sqlx::query("UPDATE voters SET birth_date = ? WHERE id = ?")
+                .bind(raw)
+                .bind(voter_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        "sex" => {
+            if !matches!(raw, "M" | "F") {
+                return Err(StoreError::InvalidReference("sex must be M or F".into()));
+            }
+            sqlx::query("UPDATE voters SET sex = ? WHERE id = ?")
+                .bind(raw)
+                .bind(voter_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        "district" => {
+            let (dist_id,): (i64,) =
+                sqlx::query_as("SELECT id FROM districts WHERE name = ? COLLATE NOCASE")
+                    .bind(raw)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| StoreError::InvalidReference("unknown district".into()))?;
+            let sec_id: Option<(i64,)> = sqlx::query_as(
+                "SELECT s2.id
+                 FROM voters v
+                 JOIN sections s1 ON s1.id = v.section_id
+                 JOIN sections s2 ON s2.district_id = ? AND s2.name = s1.name COLLATE NOCASE
+                 WHERE v.id = ?",
+            )
+            .bind(dist_id)
+            .bind(voter_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let (new_sec_id,) = sec_id.ok_or_else(|| {
+                StoreError::InvalidReference(
+                    "voter's current section does not exist in target district".into(),
+                )
+            })?;
+            sqlx::query("UPDATE voters SET district_id = ?, section_id = ? WHERE id = ?")
+                .bind(dist_id)
+                .bind(new_sec_id)
+                .bind(voter_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        "section" => {
+            let (dist_id, sec_id): (i64, i64) = if let Some((d, s)) = raw.split_once('/') {
+                sqlx::query_as(
+                    "SELECT d.id, s.id
+                     FROM districts d
+                     JOIN sections s ON s.district_id = d.id
+                     WHERE d.name = ? COLLATE NOCASE AND s.name = ? COLLATE NOCASE",
+                )
+                .bind(d.trim())
+                .bind(s.trim())
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| StoreError::InvalidReference("unknown district/section".into()))?
+            } else {
+                sqlx::query_as(
+                    "SELECT v.district_id, s.id
+                     FROM voters v
+                     JOIN sections s ON s.district_id = v.district_id
+                     WHERE v.id = ? AND s.name = ? COLLATE NOCASE",
+                )
+                .bind(voter_id)
+                .bind(raw)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| {
+                    StoreError::InvalidReference("unknown section in voter's district".into())
+                })?
+            };
+            sqlx::query("UPDATE voters SET district_id = ?, section_id = ? WHERE id = ?")
+                .bind(dist_id)
+                .bind(sec_id)
+                .bind(voter_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        "license_level" => {
+            let level_id = if raw.is_empty() {
+                None
+            } else {
+                let (id,): (i64,) =
+                    sqlx::query_as("SELECT id FROM license_levels WHERE name = ? COLLATE NOCASE")
+                        .bind(raw)
+                        .fetch_optional(&mut *tx)
+                        .await?
+                        .ok_or_else(|| {
+                            StoreError::InvalidReference("unknown license level".into())
+                        })?;
+                Some(id)
+            };
+            sqlx::query("UPDATE voters SET license_level_id = ? WHERE id = ?")
+                .bind(level_id)
+                .bind(voter_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        _ => {
+            return Err(StoreError::InvalidReference(
+                "unsupported correction field".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn decide_correction(
+    conn: &mut SqliteConnection,
+    correction_id: i64,
+    approve: bool,
+    reason: &str,
+) -> Result<(), StoreError> {
+    let trimmed_reason = reason.trim();
+    if trimmed_reason.is_empty() {
+        return Err(StoreError::ReasonRequired);
+    }
+    let mut tx = conn.begin().await?;
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        voter_id: i64,
+        field: String,
+        new_value: Option<String>,
+        status: String,
+    }
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT voter_id, field, new_value, status FROM voter_corrections WHERE id = ?",
+    )
+    .bind(correction_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        return Err(StoreError::InvalidReference("correction not found".into()));
+    };
+    if row.status != "pending" {
+        return Err(StoreError::InvalidReference(
+            "correction has already been decided".into(),
+        ));
+    }
+    if approve {
+        apply_voter_correction(&mut tx, row.voter_id, &row.field, row.new_value.as_deref()).await?;
+    }
+    let new_status = if approve { "approved" } else { "rejected" };
+    sqlx::query(
+        "UPDATE voter_corrections
+         SET status = ?, decided_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = ? AND status = 'pending'",
+    )
+    .bind(new_status)
+    .bind(correction_id)
+    .execute(&mut *tx)
+    .await?;
+    let action = if approve {
+        "correction_approved"
+    } else {
+        "correction_rejected"
+    };
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        action,
+        &format!(
+            "correction_id={correction_id}; voter_id={}; field={}; reason={trimmed_reason}",
+            row.voter_id, row.field
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn import_election_public_key(
+    conn: &mut SqliteConnection,
+    election_id: i64,
+    public_key: &[u8],
+) -> Result<String, StoreError> {
+    if public_key.len() != 32 {
+        return Err(StoreError::InvalidReference(
+            "election public key must be 32 bytes".into(),
+        ));
+    }
+    let mut tx = conn.begin().await?;
+    let status: Option<(String,)> = sqlx::query_as("SELECT status FROM elections WHERE id = ?")
+        .bind(election_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if !matches!(
+        status.as_ref().map(|r| r.0.as_str()),
+        Some("draft" | "registration")
+    ) {
+        return Err(StoreError::ElectionState);
+    }
+    sqlx::query("UPDATE elections SET public_key = ? WHERE id = ?")
+        .bind(public_key)
+        .bind(election_id)
+        .execute(&mut *tx)
+        .await?;
+    let fingerprint = audit::sha256_hex(public_key);
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "election_public_key_imported",
+        &format!("election_id={election_id}; fingerprint={fingerprint}"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(fingerprint)
 }
