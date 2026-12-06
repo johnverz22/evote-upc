@@ -463,12 +463,11 @@ async fn opening_an_election_makes_one_stamp_key_and_nothing_logs_it() {
     let store = Store::open(dir.path()).await.unwrap();
     let (election, _) = open_election(&store).await;
     let mut conn = raw(dir.path()).await;
-    let rows: Vec<(String,)> =
-        sqlx::query_as("SELECT value FROM settings WHERE key = ?")
-            .bind(format!("stamp_key_{election}"))
-            .fetch_all(&mut conn)
-            .await
-            .unwrap();
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = ?")
+        .bind(format!("stamp_key_{election}"))
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 1);
     let key = &rows[0].0;
     assert_eq!(key.len(), 64);
@@ -506,7 +505,10 @@ async fn participation_is_recorded_once_and_a_retry_gets_the_same_stamp() {
         position_session_id: started.session_id,
     };
 
-    assert_eq!(store.participation_count(started.session_id).await.unwrap(), 0);
+    assert_eq!(
+        store.participation_count(started.session_id).await.unwrap(),
+        0
+    );
     let first_try = store.record_participation(vec![entry]).await.unwrap();
     assert_eq!(first_try.len(), 1);
     assert!(first_try[0].newly_recorded);
@@ -517,7 +519,10 @@ async fn participation_is_recorded_once_and_a_retry_gets_the_same_stamp() {
     let retry = store.record_participation(vec![entry]).await.unwrap();
     assert!(!retry[0].newly_recorded);
     assert_eq!(retry[0].receipt_stamp, first_try[0].receipt_stamp);
-    assert_eq!(store.participation_count(started.session_id).await.unwrap(), 1);
+    assert_eq!(
+        store.participation_count(started.session_id).await.unwrap(),
+        1
+    );
     assert_eq!(store.turnout(started.session_id).await.unwrap(), 1);
     assert_eq!(store.ballot_count(started.session_id).await.unwrap(), 0);
 }
@@ -546,7 +551,10 @@ async fn an_unknown_session_records_nothing() {
         Err(StoreError::InvalidReference(_))
     ));
     // The whole group rolled back, including the good entry.
-    assert_eq!(store.participation_count(started.session_id).await.unwrap(), 0);
+    assert_eq!(
+        store.participation_count(started.session_id).await.unwrap(),
+        0
+    );
 }
 
 #[tokio::test]
@@ -561,12 +569,11 @@ async fn participation_rows_still_carry_no_time_or_order_and_stay_append_only() 
             .unwrap();
     let names: Vec<&str> = columns.iter().map(|(n,)| n.as_str()).collect();
     assert_eq!(names, ["voter_id", "position_session_id", "receipt_stamp"]);
-    let (without_rowid,): (i64,) = sqlx::query_as(
-        "SELECT wr FROM pragma_table_list('participation')",
-    )
-    .fetch_one(&mut conn)
-    .await
-    .unwrap();
+    let (without_rowid,): (i64,) =
+        sqlx::query_as("SELECT wr FROM pragma_table_list('participation')")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
     assert_eq!(without_rowid, 1);
     let index: Vec<(String,)> = sqlx::query_as(
         "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'participation_by_session'",

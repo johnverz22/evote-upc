@@ -224,6 +224,14 @@ pub struct NomineeRecord {
     pub exception_reason: Option<String>,
 }
 
+/// Public ballot metadata needed to seal a vote in the browser.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BallotPageInfo {
+    pub election_public_key: Vec<u8>,
+    pub position: PositionRecord,
+    pub nominees: Vec<NomineeRecord>,
+}
+
 /// A roll voter within a position's scope, with their M1.4 qualification status.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EligibleRollVoter {
@@ -775,6 +783,44 @@ impl Store {
                 exception_reason: r.exception_reason,
             })
             .collect())
+    }
+
+    /// Loads the public position details and nominees for a ballot page.
+    pub async fn ballot_page_info(
+        &self,
+        position_id: i64,
+    ) -> Result<Option<BallotPageInfo>, StoreError> {
+        let election: Option<(i64,)> =
+            sqlx::query_as("SELECT election_id FROM positions WHERE id = ?")
+                .bind(position_id)
+                .fetch_optional(&self.main_read)
+                .await?;
+        let Some((election_id,)) = election else {
+            return Ok(None);
+        };
+        let Some(position) = self
+            .positions(election_id)
+            .await?
+            .into_iter()
+            .find(|p| p.id == position_id)
+        else {
+            return Ok(None);
+        };
+        let key: Option<(Vec<u8>,)> = sqlx::query_as(
+            "SELECT public_key FROM elections WHERE id = ? AND public_key IS NOT NULL",
+        )
+        .bind(position.election_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        let Some((election_public_key,)) = key else {
+            return Ok(None);
+        };
+        let nominees = self.nominees(position_id).await?;
+        Ok(Some(BallotPageInfo {
+            election_public_key,
+            position,
+            nominees,
+        }))
     }
 
     pub async fn eligible_roll_voters_for_position(

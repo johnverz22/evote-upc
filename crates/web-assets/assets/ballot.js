@@ -1,0 +1,78 @@
+// Client flow for reviewing and sealing one ballot (M6.3).
+(function () {
+  "use strict";
+  var root = document.getElementById("ballot");
+  if (!root) return;
+  var sessionId = root.getAttribute("data-session");
+  var publicKey = root.getAttribute("data-public-key");
+  var csrf = root.getAttribute("data-csrf");
+  var form = document.getElementById("ballot-choice");
+  var review = document.getElementById("ballot-review");
+  var choiceText = document.getElementById("choice-text");
+  var error = document.getElementById("ballot-error");
+  var codeKey = "evote-inclusion-" + sessionId;
+  var code;
+  try {
+    code = window.sessionStorage.getItem(codeKey) || window.EvoteSeal.newInclusionCode();
+    window.sessionStorage.setItem(codeKey, code);
+  } catch (ignored) {
+    error.textContent = "This browser cannot safely keep the receipt code. Voting is unavailable.";
+    form.hidden = true;
+    return;
+  }
+  function selected() {
+    var item = form.querySelector("input[name=choice]:checked");
+    return item ? Number(item.value) : null;
+  }
+  function nameFor(value) {
+    if (value === 0) return "Abstain";
+    var item = form.querySelector('input[name="choice"][value="' + value + '"]');
+    return item ? item.getAttribute("data-name") : "";
+  }
+  form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    var value = selected();
+    if (value === null) {
+      error.textContent = "Choose a nominee or abstain before continuing.";
+      return;
+    }
+    choiceText.textContent = nameFor(value);
+    form.hidden = true;
+    review.hidden = false;
+    review.setAttribute("data-choice", String(value));
+  });
+  document.getElementById("edit-choice").addEventListener("click", function () {
+    review.hidden = true;
+    form.hidden = false;
+  });
+  document.getElementById("submit-ballot").addEventListener("click", function () {
+    var value = Number(review.getAttribute("data-choice"));
+    var sealed;
+    try {
+      sealed = window.EvoteSeal.sealBallot(Number(sessionId), value, publicKey);
+    } catch (ignored) {
+      error.textContent = "This browser cannot securely seal the ballot. Check that secure random numbers are available.";
+      return;
+    }
+    var body = new URLSearchParams({ csrf: csrf, inclusion_code: code, sealed_payload: sealed });
+    fetch("/vote/submit", { method: "POST", credentials: "same-origin", body: body })
+      .then(function (response) {
+        if (response.status === 200) {
+          window.sessionStorage.removeItem(codeKey);
+          document.getElementById("ballot-content").hidden = true;
+          error.textContent = "Your ballot was submitted. Preparing your receipt…";
+        } else if (response.status === 409) {
+          error.textContent = "A ballot has already been recorded for you in this session.";
+        } else if (response.status === 403) {
+          error.textContent = "You are not eligible to vote in this position.";
+        } else if (response.status === 503) {
+          var wait = response.headers.get("Retry-After") || "2";
+          error.textContent = "The server is busy. Retrying in " + wait + " seconds.";
+          window.setTimeout(function () { document.getElementById("submit-ballot").click(); }, Number(wait) * 1000);
+        } else {
+          error.textContent = "The ballot could not be submitted. Your choice is still available; please try again.";
+        }
+      })
+      .catch(function () { error.textContent = "Connection lost. Submit again to retry with the same receipt code."; });
+  });
+})();

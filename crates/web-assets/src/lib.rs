@@ -42,6 +42,10 @@ pub fn asset(path: &str) -> Option<Asset> {
             content_type: "text/javascript; charset=utf-8",
             body: include_bytes!("../assets/seal.js"),
         }),
+        "ballot.js" => Some(Asset {
+            content_type: "text/javascript; charset=utf-8",
+            body: include_bytes!("../assets/ballot.js"),
+        }),
         _ => None,
     }
 }
@@ -114,6 +118,33 @@ mod tests {
         for forbidden in [
             "eval(",
             "new Function",
+            "innerHTML",
+            "document.write",
+            "http://",
+            "https://",
+        ] {
+            assert!(!text.contains(forbidden), "{forbidden}");
+        }
+    }
+
+    #[test]
+    fn ballot_script_is_embedded_and_handles_submit_responses_without_markup_injection() {
+        let js = asset("ballot.js").unwrap();
+        assert!(js.content_type.starts_with("text/javascript"));
+        let text = std::str::from_utf8(js.body).unwrap();
+        for needed in [
+            "/vote/submit",
+            "sessionStorage",
+            "sealBallot",
+            "403",
+            "409",
+            "503",
+            "Retry-After",
+        ] {
+            assert!(text.contains(needed), "{needed}");
+        }
+        for forbidden in [
+            "eval(",
             "innerHTML",
             "document.write",
             "http://",

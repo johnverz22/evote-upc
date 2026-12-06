@@ -197,7 +197,11 @@ mod tests {
 
     #[test]
     fn the_layout_is_pinned() {
-        let bytes = encode(0x0102_0304_0506_0708, Choice::Nominee(0x0A0B_0C0D), &padding(9));
+        let bytes = encode(
+            0x0102_0304_0506_0708,
+            Choice::Nominee(0x0A0B_0C0D),
+            &padding(9),
+        );
         assert_eq!(bytes[0], 1);
         assert_eq!(bytes[1..9], [1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(bytes[9..13], [0x0A, 0x0B, 0x0C, 0x0D]);
@@ -224,7 +228,10 @@ mod tests {
         let plain: [u8; 32] = Sha256::digest(code).into();
         assert_ne!(inclusion_hash(&code), plain);
         assert_eq!(inclusion_hash(&code), inclusion_hash(&code));
-        assert_ne!(inclusion_hash(&code), inclusion_hash(&[8_u8; INCLUSION_CODE_LEN]));
+        assert_ne!(
+            inclusion_hash(&code),
+            inclusion_hash(&[8_u8; INCLUSION_CODE_LEN])
+        );
     }
 
     #[test]

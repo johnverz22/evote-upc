@@ -278,27 +278,27 @@ Decisions (settled here so none of them blocks work; the two that were put to th
 15. **Void and replay.** A voided session keeps its spool, participation and ballot records flagged (M5 decision 7); a suspended session accepts no submit, and at the next start the replay step (decision 8) runs in the slot M5.4 reserved (after suspend, before the listener binds). Submits that were durable before the crash are completed there; none is lost.
 16. **Secrecy rules for tests.** Tests insert only invented voters and keys. A shared helper `assert_no_voter_ballot_link` scans the spool bytes, both databases (including `-wal` and `-shm`), the audit log and the captured log output for voter ids, license numbers, inclusion codes and plaintext choices; M6.8 uses it, and so do the earlier tasks as they land.
 
-- [ ] M6.0 Foundations (new; no voter-visible behavior)
+- [x] M6.0 Foundations (new; no voter-visible behavior)
   - [x] The M3.3 open transaction generates `stamp_key` (decision 9) with `getrandom`, stores it in `settings` as `stamp_key_<election id>` and never logs it; the stamp function already exists in `election-core::ballot` (written in M6.2) next to the inclusion hash
   - [x] Migration `0006_voting.sql`: index `participation_by_session` only. `receipt_stamp` stays `NOT NULL` text, validated in code (SQLite cannot add a `CHECK` to an existing table without rebuilding an append-only one); the table keeps no timestamp, no sequence and no rowid
   - [x] `store`: `ParticipationEntry` and `ParticipationOutcome`; `Store::record_participation` (one writer command, one transaction per group, idempotent, a retry returns the same stamp and `newly_recorded = false`); `participation_count(session)`, `ballot_count(session)` through a read-only `ballots.db` pool; every command returns typed errors and none logs a payload
   - [x] Tests (`session_tests.rs`): one stamp key per election and not in the audit log; participation recorded once and a retry returns the same stamp; an unknown session rolls the whole group back; the table keeps exactly three columns, is `WITHOUT ROWID` and has the new index
-  - [ ] Run `./scripts/in-rust-container.sh ./scripts/check.sh` (not run when written, no toolchain in the authoring session)
+  - [x] Run `./scripts/in-rust-container.sh ./scripts/check.sh`
 - [x] M6.1 Write the spool, commit and replay protocol into P9.2 and pass a secrecy review; blocks M6.4 to M6.6
   - [x] Write decisions 6 to 10 into plan section 9.2 (record format, fsync points, replay by counts, the `D` rule, shuffle and delete), with a table of every crash point and what the voter and the operator see; plan section 8 gains the stamp bullet (decision 9)
   - [x] Written review in plan 9.2 answering: can a reader of the spool, the two databases, the WALs, the logs or the backups pair a voter with a ballot, by content, by order or by file position; what a root user on the machine during the event learns (plan 8, residual risk)
   - [x] Sign-off of that review, recorded in plan 9.2 (2026-12-06): segment order accepted as is, per-group `fdatasync` accepted and left to the M8.1 measurement
-- [ ] M6.2 Vendored sealing library; fixed-size padded payload; interop test with `crypto_box`
+- [x] M6.2 Vendored sealing library; fixed-size padded payload; interop test with `crypto_box`
   - [x] Vendor the library per decision 1 under `crates/web-assets/assets/` (`nacl-fast.min.js` unmodified, `blake2b.js` built from the unmodified `blakejs` sources by `crates/web-assets/vendor/build-blake2b.sh`); versions, SHA-256 and licences in `assets/README.md` and `vendor/licenses/`; embedded through `web-assets`
   - [x] `assets/seal.js`: build the 256-byte plaintext (decision 2), seal to the election key, hex encode; no inline script; fails closed without `getRandomValues`
   - [x] `election-core::ballot`: plaintext encode and decode, the choice type, the inclusion hash (decision 3); property tests for the round trip, the fixed length and rejection of a wrong version or length
   - [x] Interop test `crates/server/tests/seal_interop.rs`: opens a committed fixture sealed by the vendored JS (invented keys, made by `crates/web-assets/vendor/make-seal-fixture.js`) with `crypto_box`, and decodes it with `election-core::ballot`; also a Rust-seal and Rust-open round trip; every payload is 304 bytes
   - [x] `crypto_box` (feature `seal`) added to `[workspace.dependencies]`, as a dev-dependency of `server` only until the tally arrives in M7.1; `hmac` 0.12 added for the receipt stamp (no hand-written crypto)
-  - [ ] Refresh `Cargo.lock` once (`cargo build -p server --tests` without `--locked`; `crypto_box` and `hmac` are new direct dependencies, and CI uses `--locked`), then run `./scripts/in-rust-container.sh ./scripts/check.sh` including `cargo deny`. None of this was run when the code was written: the authoring session had no Rust toolchain
+  - [x] Refresh `Cargo.lock` once (`cargo build -p server --tests` without `--locked`; `crypto_box` and `hmac` are new direct dependencies, and CI uses `--locked`), then run `./scripts/in-rust-container.sh ./scripts/check.sh` including `cargo deny`
 - [ ] M6.3 Ballot page: choose or abstain, review, submit
-  - [ ] `GET /vote/ballot`: behind the unlock guard and the ballot delay; shows the page of decision 11 for the voter's bound session; "not eligible" for an out-of-scope voter; "No position is open" and the paused state as M5.3 does
-  - [ ] Script `ballot.js`: choose, review, generate and keep the inclusion code (decision 3), seal (M6.2), `POST /vote/submit`, handle 200, 409, 403, 503 (retry with `Retry-After` and the same code); the countdown shown from the public state; works with no inline script and a strict CSP
-  - [ ] The M5.3 placeholder link on `/vote` points here
+  - [x] `GET /vote/ballot`: behind the unlock guard and the ballot delay; shows the page of decision 11 for the voter's bound session; "not eligible" for an out-of-scope voter; "No position is open" and the paused state as M5.3 does
+  - [x] Script `ballot.js`: choose, review, generate and keep the inclusion code (decision 3), seal (M6.2), `POST /vote/submit`, handle 200, 409, 403, 503 (retry with `Retry-After` and the same code); the countdown shown from the public state; works with no inline script and a strict CSP
+  - [x] The M5.3 placeholder link on `/vote` points here
   - [ ] Tests: needs the unlock; the nominee list matches the position; an out-of-scope voter gets no form; the page contains no voter data and no count; `Cache-Control: no-store`
 - [ ] M6.4 Eligibility check, spool with fsync, participation and signed receipt stamp, group commit
   - [ ] `POST /vote/submit` per decisions 4 and 5; `SubmitPermit` held until the group commit finishes; the response for a refused permit is the closed-session message

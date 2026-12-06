@@ -7,7 +7,7 @@ use std::{
 };
 
 use axum::{
-    Form,
+    Extension, Form,
     extract::{ConnectInfo, FromRequestParts, Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     middleware::Next,
@@ -885,7 +885,7 @@ pub(crate) async fn vote_unlock_submit(
 /// device credential on every request and verifies the unlocked voter session.
 pub(crate) async fn require_voter_session(
     State(state): State<AppState>,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: Next,
 ) -> Response {
     let creds = CookieCredentialStore;
@@ -945,6 +945,7 @@ pub(crate) async fn require_voter_session(
         return (resp_headers, Redirect::to("/vote/unlock")).into_response();
     }
 
+    request.extensions_mut().insert(voter_session);
     next.run(request).await
 }
 
@@ -954,6 +955,97 @@ pub(crate) async fn require_voter_session(
 pub(crate) async fn vote_page(State(state): State<AppState>) -> Html<String> {
     let live = live::live_block(&state.controller.live_snapshot(), true);
     web::page("Voting", &format!("<h1>Voting</h1>{live}"))
+}
+
+/// Ballot page for the session bound to this unlocked voter.
+pub(crate) async fn vote_ballot_page(
+    State(state): State<AppState>,
+    Extension(voter_session): Extension<crate::enrollment::VoterSession>,
+) -> Response {
+    let Some(open_id) = state.controller.open_session_id() else {
+        let snapshot = state.controller.live_snapshot();
+        if snapshot.state.phase == crate::controller::PublicPhase::Paused {
+            return web::page(
+                "Voting paused",
+                &format!(
+                    "<h1>Voting is paused</h1>{}",
+                    live::live_block(&snapshot, false)
+                ),
+            )
+            .into_response();
+        }
+        return web::page(
+            "No position is open",
+            "<h1>No position is open</h1><p>Wait for the next position to open.</p>",
+        )
+        .into_response();
+    };
+    if open_id != voter_session.position_session_id {
+        return Redirect::to("/vote/unlock").into_response();
+    }
+    let current = match state.store.unfinished_session().await {
+        Ok(Some(session)) if session.id == open_id => session,
+        Ok(_) => {
+            return web::page("No position is open", "<h1>No position is open</h1>")
+                .into_response();
+        }
+        Err(error) => return store_error_response(error, "/vote"),
+    };
+    let info =
+        match state.store.ballot_page_info(current.position_id).await {
+            Ok(Some(info)) => info,
+            Ok(None) => return web::page(
+                "Ballot unavailable",
+                "<h1>Ballot unavailable</h1><p>The election key or position is unavailable.</p>",
+            )
+            .into_response(),
+            Err(error) => return store_error_response(error, "/vote"),
+        };
+    let eligible = match state
+        .store
+        .eligible_roll_voters_for_position(current.position_id)
+        .await
+    {
+        Ok(voters) => voters
+            .into_iter()
+            .any(|voter| voter.id == voter_session.voter_id),
+        Err(error) => return store_error_response(error, "/vote"),
+    };
+    if !eligible {
+        return web::page("Not eligible", "<h1>Not eligible for this position</h1>")
+            .into_response();
+    }
+    if current.stage != 1 {
+        return web::page(
+            "Ballot unavailable",
+            "<h1>Ballot unavailable</h1><p>The approved stage 2 list is not available yet.</p>",
+        )
+        .into_response();
+    }
+    let mut choices = String::new();
+    for nominee in &info.nominees {
+        choices.push_str(&format!(
+            "<label><input type=\"radio\" name=\"choice\" value=\"{}\" data-name=\"{}\" required> {}</label><br>",
+            nominee.id, escape_html(&nominee.display_name), escape_html(&nominee.display_name)
+        ));
+    }
+    choices.push_str("<label><input type=\"radio\" name=\"choice\" value=\"0\" data-name=\"Abstain\" required> Abstain</label>");
+    let key = hex::encode(info.election_public_key);
+    let body = format!(
+        "<div id=\"ballot\" data-session=\"{}\" data-public-key=\"{key}\" data-csrf=\"{{{{csrf}}}}\">\
+         <h1>{}</h1><p>{}</p><p>Stage 1 ballot</p><div id=\"ballot-content\">\
+         <form id=\"ballot-choice\">{choices}<button type=\"submit\">Review choice</button></form>\
+         <section id=\"ballot-review\" hidden><h2>Review your choice</h2><p>Your choice: <strong id=\"choice-text\"></strong></p>\
+         <button id=\"edit-choice\" type=\"button\">Change choice</button> <button id=\"submit-ballot\" type=\"button\">Submit ballot</button></section></div>\
+         <p id=\"ballot-error\" role=\"status\"></p></div>{}\
+         <script src=\"/assets/nacl-fast.min.js\" defer></script><script src=\"/assets/blake2b.js\" defer></script>\
+         <script src=\"/assets/seal.js\" defer></script><script src=\"/assets/ballot.js\" defer></script>",
+        current.id,
+        escape_html(&info.position.title),
+        escape_html(&info.position.department_name),
+        live::live_block(&state.controller.live_snapshot(), false)
+    );
+    web::page("Ballot", &body).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -1667,6 +1759,34 @@ mod tests {
         // Nothing about turnout, voters or ballots reaches the page.
         for forbidden in ["turnout", "Voters who have taken part", "nominee"] {
             assert!(!vote_body.contains(forbidden), "{forbidden}");
+        }
+
+        let ballot = app
+            .clone()
+            .oneshot(
+                Request::get("/vote/ballot")
+                    .header(
+                        header::COOKIE,
+                        format!("{csrf_cookie}; {device_cookie}; {voter_session}"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ballot.status(), StatusCode::OK);
+        assert_eq!(
+            ballot.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let ballot_body = body_string(ballot).await;
+        assert!(ballot_body.contains("First"));
+        assert!(ballot_body.contains("Second"));
+        assert!(ballot_body.contains("Abstain"));
+        assert!(ballot_body.contains("/assets/ballot.js"));
+        assert!(ballot_body.contains("data-session=\""));
+        for forbidden in ["Ana", "LIC-100", "turnout", "Voters who have taken part"] {
+            assert!(!ballot_body.contains(forbidden), "{forbidden}");
         }
 
         // The unlock page carries the same announcement, without a ballot link.

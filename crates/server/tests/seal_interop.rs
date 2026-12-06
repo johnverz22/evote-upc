@@ -106,7 +106,11 @@ fn a_tampered_payload_does_not_open() {
 fn rust_seal_and_unseal_round_trip_at_the_same_size() {
     let secret = SecretKey::generate(&mut OsRng);
     let public: PublicKey = secret.public_key();
-    for choice in [Choice::Abstain, Choice::Nominee(1), Choice::Nominee(u32::MAX)] {
+    for choice in [
+        Choice::Abstain,
+        Choice::Nominee(1),
+        Choice::Nominee(u32::MAX),
+    ] {
         let plaintext = ballot::encode(9, choice, &[0xAB; PADDING_LEN]);
         let sealed = public.seal(&mut OsRng, &plaintext).expect("seals");
         assert_eq!(sealed.len(), SEALED_LEN);
