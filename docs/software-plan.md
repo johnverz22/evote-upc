@@ -261,6 +261,7 @@ SQLite, in `main.db` unless noted.
 | `participation` | voter_id, position_session_id, receipt_stamp. UNIQUE(voter_id, position_session_id). No timestamp |
 | `approvals` | position_session_id, approved_list, tie_decisions, reasons, signature |
 | `tallies` | position_session_id, counts, invalid_count, merkle_root, signature, published_at |
+| `evidence_packages` | position_session_id, package. Write-once, one signed package per session (M7) |
 | `audit_log` | id, at, actor, action, detail, prev_hash, hash. `at` is covered by the hash. No per-voter voting events |
 | `operator` | id, username, password_hash, totp_secret (nullable; unused while TOTP is deferred) |
 | `settings` | key, value. Includes default stage durations and "approve enrollments" |

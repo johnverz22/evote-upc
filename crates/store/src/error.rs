@@ -89,4 +89,6 @@ pub enum StoreError {
     SessionSuspended,
     #[error("the session is not suspended")]
     SessionNotSuspended,
+    #[error("a different key is already imported for this election")]
+    KeyAlreadyImported,
 }

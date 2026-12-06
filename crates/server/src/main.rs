@@ -12,6 +12,13 @@ use store::Store;
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
+    if std::env::args().nth(1).as_deref() == Some("backup-keygen") {
+        let output_dir = std::env::args()
+            .nth(2)
+            .map(PathBuf::from)
+            .context("usage: server backup-keygen <output-dir>")?;
+        return backup_keygen(&output_dir);
+    }
     if std::env::args().nth(1).as_deref() == Some("keygen") {
         let output_dir = std::env::args()
             .nth(2)
@@ -33,7 +40,7 @@ async fn main() -> anyhow::Result<()> {
         None => {}
         Some("operator-init") => return operator_init(&store).await,
         Some(other) => {
-            anyhow::bail!("unknown command {other:?}; valid commands are operator-init and keygen")
+            anyhow::bail!("unknown command {other:?}; valid commands are operator-init, keygen and backup-keygen")
         }
     }
 
@@ -187,5 +194,27 @@ fn keygen(output_dir: &std::path::Path) -> anyhow::Result<()> {
         "  Signing public key fingerprint:  {}",
         summary.signing_fingerprint
     );
+    println!(
+        "  Backup recipient fingerprint:    {}",
+        summary.backup_fingerprint
+    );
+    Ok(())
+}
+
+/// Offline command that adds the `age` backup key pair to a key set that was
+/// generated before backups existed (M7 decision 6). Use the same passphrase
+/// as the other keys on the stick.
+fn backup_keygen(output_dir: &std::path::Path) -> anyhow::Result<()> {
+    let passphrase = rpassword::prompt_password("Key passphrase (at least 12 characters): ")?;
+    anyhow::ensure!(
+        passphrase.chars().count() >= 12,
+        "passphrase must be at least 12 characters"
+    );
+    let confirm = rpassword::prompt_password("Repeat the passphrase: ")?;
+    anyhow::ensure!(passphrase == confirm, "the two passphrases do not match");
+
+    let fingerprint = server::keys::write_backup_key(output_dir, &passphrase)?;
+    println!("Backup key written to {}", output_dir.display());
+    println!("  Backup recipient fingerprint:    {fingerprint}");
     Ok(())
 }

@@ -576,3 +576,155 @@ async fn participation_rows_still_carry_no_time_or_order_and_stay_append_only() 
     .unwrap();
     assert_eq!(index.len(), 1);
 }
+
+#[tokio::test]
+async fn signing_key_and_backup_recipient_are_imported_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let (election, _) = open_election(&store).await;
+
+    let key = [9_u8; 32];
+    let fingerprint = store.import_signing_public_key(election, &key).await.unwrap();
+    assert_eq!(fingerprint, election_core::audit::sha256_hex(&key));
+    // The same key again is accepted and adds nothing.
+    assert_eq!(
+        store.import_signing_public_key(election, &key).await.unwrap(),
+        fingerprint
+    );
+    assert!(matches!(
+        store.import_signing_public_key(election, &[8_u8; 32]).await,
+        Err(StoreError::KeyAlreadyImported)
+    ));
+    assert!(matches!(
+        store.import_signing_public_key(election, &[1_u8; 31]).await,
+        Err(StoreError::InvalidReference(_))
+    ));
+    assert_eq!(
+        store.signing_public_key_hex(election).await.unwrap(),
+        Some("09".repeat(32))
+    );
+
+    let recipient = format!("age1{}", "q".repeat(58));
+    let recipient_fp = store.import_backup_recipient(election, &recipient).await.unwrap();
+    assert_eq!(recipient_fp, election_core::audit::sha256_hex(recipient.as_bytes()));
+    assert_eq!(
+        store.backup_recipient(election).await.unwrap(),
+        Some(recipient.clone())
+    );
+    for bad in ["not-a-key", "age1abc!", ""] {
+        assert!(matches!(
+            store.import_backup_recipient(election, bad).await,
+            Err(StoreError::InvalidReference(_))
+        ), "{bad}");
+    }
+    assert!(matches!(
+        store.import_signing_public_key(9999, &key).await,
+        Err(StoreError::ElectionState)
+    ));
+
+    // One audit entry per key, holding the fingerprint and never the key.
+    let mut conn = raw(dir.path()).await;
+    for (action, fp) in [
+        ("signing_public_key_imported", &fingerprint),
+        ("backup_recipient_imported", &recipient_fp),
+    ] {
+        let details: Vec<(String,)> = sqlx::query_as("SELECT detail FROM audit_log WHERE action = ?")
+            .bind(action)
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(details.len(), 1, "{action}");
+        assert!(details[0].0.contains(fp.as_str()));
+        assert!(!details[0].0.contains(&"09".repeat(32)));
+        assert!(!details[0].0.contains(&recipient));
+    }
+    store.verify_audit_chain().await.unwrap();
+}
+
+#[tokio::test]
+async fn imported_key_settings_are_write_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let (election, _) = open_election(&store).await;
+    store.import_signing_public_key(election, &[9_u8; 32]).await.unwrap();
+    let mut conn = raw(dir.path()).await;
+    let key = format!("signing_public_key_{election}");
+    assert!(
+        sqlx::query("UPDATE settings SET value = 'x' WHERE key = ?")
+            .bind(&key)
+            .execute(&mut conn)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("DELETE FROM settings WHERE key = ?")
+            .bind(&key)
+            .execute(&mut conn)
+            .await
+            .is_err()
+    );
+    // Other settings still change.
+    assert!(
+        sqlx::query("UPDATE settings SET value = '30' WHERE key = 'ballot_delay_max_seconds'")
+            .execute(&mut conn)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn result_tables_are_write_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let _store = Store::open(dir.path()).await.unwrap();
+    let mut conn = raw(dir.path()).await;
+
+    // Evidence packages: no update, no delete.
+    conn.execute("INSERT INTO evidence_packages (position_session_id, package) VALUES (1, x'01')")
+        .await
+        .unwrap();
+    for sql in [
+        "UPDATE evidence_packages SET package = x'02'",
+        "DELETE FROM evidence_packages",
+    ] {
+        assert!(conn.execute(sql).await.is_err(), "{sql}");
+    }
+
+    // Approvals: no update, no delete.
+    conn.execute("INSERT INTO approvals (position_session_id, approved_list) VALUES (1, '[]')")
+        .await
+        .unwrap();
+    for sql in [
+        "UPDATE approvals SET approved_list = '[1]'",
+        "DELETE FROM approvals",
+    ] {
+        assert!(conn.execute(sql).await.is_err(), "{sql}");
+    }
+
+    // Tallies: content is final; publication sets two fields once.
+    conn.execute(
+        "INSERT INTO tallies (position_session_id, counts, invalid_count, merkle_root)
+         VALUES (1, '{}', 0, 'root')",
+    )
+    .await
+    .unwrap();
+    for sql in [
+        "UPDATE tallies SET counts = '{\"1\":5}'",
+        "UPDATE tallies SET invalid_count = 1",
+        "UPDATE tallies SET merkle_root = 'other'",
+        "UPDATE tallies SET signature = x'00'",
+        "DELETE FROM tallies",
+    ] {
+        assert!(conn.execute(sql).await.is_err(), "{sql}");
+    }
+    conn.execute(
+        "UPDATE tallies SET published_at = '2026-12-06T09:00:00Z', publish_reason = 'reviewed'",
+    )
+    .await
+    .unwrap();
+    for sql in [
+        "UPDATE tallies SET published_at = '2026-12-06T10:00:00Z'",
+        "UPDATE tallies SET publish_reason = 'again'",
+    ] {
+        assert!(conn.execute(sql).await.is_err(), "{sql}");
+    }
+}
