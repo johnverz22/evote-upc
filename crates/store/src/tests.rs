@@ -1197,6 +1197,7 @@ async fn admin_settings_validate_range_and_audit() {
     assert_eq!(defaults.s1_default_seconds, 60);
     assert_eq!(defaults.s2_default_seconds, 60);
     assert!(!defaults.approve_enrollments);
+    assert_eq!(defaults.ballot_delay_max_seconds, 20);
 
     // Out-of-range durations refused.
     assert!(matches!(
@@ -1205,6 +1206,7 @@ async fn admin_settings_validate_range_and_audit() {
                 s1_default_seconds: 9,
                 s2_default_seconds: 60,
                 approve_enrollments: false,
+                ballot_delay_max_seconds: 20,
             })
             .await,
         Err(crate::StoreError::InvalidPositionRule(_))
@@ -1215,25 +1217,47 @@ async fn admin_settings_validate_range_and_audit() {
                 s1_default_seconds: 60,
                 s2_default_seconds: 3601,
                 approve_enrollments: false,
+                ballot_delay_max_seconds: 20,
             })
             .await,
         Err(crate::StoreError::InvalidPositionRule(_))
     ));
+    // The ballot delay is whole seconds from 0 to 20.
+    for bad in [-1, 21] {
+        assert!(matches!(
+            store
+                .update_admin_settings(crate::AdminSettings {
+                    s1_default_seconds: 60,
+                    s2_default_seconds: 60,
+                    approve_enrollments: false,
+                    ballot_delay_max_seconds: bad,
+                })
+                .await,
+            Err(crate::StoreError::InvalidPositionRule(_))
+        ));
+    }
 
     store
         .update_admin_settings(crate::AdminSettings {
             s1_default_seconds: 120,
             s2_default_seconds: 90,
             approve_enrollments: true,
+            ballot_delay_max_seconds: 0,
         })
         .await
         .unwrap();
     let updated = store.admin_settings().await.unwrap();
+    assert_eq!(updated.ballot_delay_max_seconds, 0);
+    assert_eq!(store.ballot_delay_max_seconds().await.unwrap(), 0);
     assert_eq!(updated.s1_default_seconds, 120);
     assert_eq!(updated.s2_default_seconds, 90);
     assert!(updated.approve_enrollments);
     let entries = store.audit_entries().await.unwrap();
-    assert!(entries.iter().any(|e| e.action == "settings_updated"));
+    let audited = entries
+        .iter()
+        .find(|e| e.action == "settings_updated")
+        .unwrap();
+    assert!(audited.detail.contains("ballot_delay_max_seconds=0"));
 }
 
 #[tokio::test]

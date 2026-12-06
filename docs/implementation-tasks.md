@@ -227,12 +227,12 @@ Decisions (settled here so none of them blocks work):
   - [x] **Elect unopposed** (decision 8)
   - [x] Bind the unlock to the open session (decision 15) and make the voter guard re-check it on every request
   - [x] Tests (manual clock): two parallel Start requests yield exactly one open session; a second position cannot start while the first is open, closed or awaiting review, and can after a void; at zero the session closes without any request, and a submit permit taken before zero finishes inside the grace while one taken after is refused; extend moves the deadline and is audited; extend at or after zero is refused; void from each state returns the position to `ready` and keeps the session row flagged; void of an elected position is refused; a single-nominee position cannot start and can be elected; a typed reason is required exactly for extend, void and resume, and none needs a step-up; a voter session bound to a closed session stops working
-- [ ] M5.3 SSE push with jittered polling fallback; 0 to 20 s ballot delay
-  - [ ] `GET /session/events` and `GET /session/state` (decision 13); the version number increases on every change; `Cache-Control: no-store`
-  - [ ] Embedded script `session-live.js` (no inline script, strict CSP): SSE with backoff, polling fallback with jitter, a local countdown from `performance.now()`, the random ballot delay of decision 14; a `<noscript>` refresh link
-  - [ ] Admin settings page field and validation for `ballot_delay_max_seconds`, audited like the other settings
-  - [ ] `/vote` shows "No position is open", the live announcement, or "paused"; after unlock it reveals the ballot link once the delay has passed (the ballot page itself is M6.3, so the link points at a placeholder until then)
-  - [ ] Tests: the first SSE event is the current state; start, extend, close and void each push one event; the polling body equals the SSE body; the payload keys are an exact allow-list (no `R`, turnout or voter data); the 1,501st stream gets 503 with `Retry-After`; 1,000 in-memory subscribers all receive a change; the delay stays inside 0 to the setting
+- [x] M5.3 SSE push with jittered polling fallback; 0 to 20 s ballot delay
+  - [x] `GET /session/events` and `GET /session/state` (decision 13); the version number increases on every change; `Cache-Control: no-store`
+  - [x] Embedded script `session-live.js` (no inline script, strict CSP): SSE with backoff, polling fallback with jitter, a local countdown from `performance.now()`, the random ballot delay of decision 14; a `<noscript>` refresh link
+  - [x] Admin settings page field and validation for `ballot_delay_max_seconds`, audited like the other settings
+  - [x] `/vote` shows "No position is open", the live announcement, or "paused"; after unlock it reveals the ballot link once the delay has passed (the ballot page itself is M6.3, so the link points at a placeholder until then); the unlock page shows the same announcement without the link
+  - [x] Tests: the first SSE event is the current state; start, extend, close and void each push one event; the polling body equals the SSE body; the payload keys are an exact allow-list (no `R`, turnout or voter data); the 1,501st stream gets 503 with `Retry-After`; 1,000 in-memory subscribers all receive a change; the delay stays inside 0 to the setting
 - [x] M5.4 Suspend on restart; resume or void
   - [x] Recovery step at start-up (decision 9), run before the listener binds, with the empty spool-replay hook in the same place
   - [x] **Resume** with a reason and seconds (no step-up, decision 19); void from suspended; the console shows the suspended session with exactly those two actions

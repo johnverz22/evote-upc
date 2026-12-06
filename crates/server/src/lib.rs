@@ -21,6 +21,7 @@ pub mod controller;
 pub mod enrollment;
 pub mod keys;
 pub mod limits;
+pub mod live;
 pub mod operator;
 mod session;
 pub mod startup;
@@ -43,6 +44,7 @@ pub(crate) struct AppState {
     pub(crate) device_locks: PerDeviceLocks,
     pub(crate) voter_sessions: VoterSessionStore,
     pub(crate) controller: SessionController,
+    pub(crate) sse_slots: live::StreamSlots,
 }
 
 impl FromRef<AppState> for Store {
@@ -94,6 +96,7 @@ impl AppState {
             pin_hasher: PinHasher::new(),
             device_locks: PerDeviceLocks::new(),
             voter_sessions: VoterSessionStore::new(),
+            sse_slots: live::StreamSlots::default(),
         }
     }
 }
@@ -251,13 +254,15 @@ fn router(state: AppState) -> Router {
         ));
 
     let protected_voter = Router::new()
-        .route("/vote", get(voter_web::vote_waiting_page))
+        .route("/vote", get(voter_web::vote_page))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             voter_web::require_voter_session,
         ));
 
     let voter_routes = Router::new()
+        .route("/session/events", get(live::events))
+        .route("/session/state", get(live::state_json_response))
         .route("/", get(voter_web::voter_landing))
         .route(
             "/enroll",
@@ -564,6 +569,7 @@ struct SettingsForm {
     s1_default_seconds: i64,
     s2_default_seconds: i64,
     approve_enrollments: Option<String>,
+    ballot_delay_max_seconds: i64,
 }
 
 async fn settings_page(State(store): State<Store>) -> Response {
@@ -585,20 +591,34 @@ async fn settings_page(State(store): State<Store>) -> Response {
          <input name=s2_default_seconds type=number min=10 max=3600 value=\"{}\" required></label>\
          <label><input type=checkbox name=approve_enrollments value=true{checked}> \
          Require operator approval for enrollments</label>\
+         <label>Longest random wait before a voter\u{2019}s browser asks for the ballot \
+         (0\u{2013}20 s; spreads the start-up burst, does not move the deadline) \
+         <input name=ballot_delay_max_seconds type=number min=0 max=20 value=\"{}\" required></label>\
          <button>Save settings</button></form>",
-        s.s1_default_seconds, s.s2_default_seconds,
+        s.s1_default_seconds, s.s2_default_seconds, s.ballot_delay_max_seconds,
     );
     web::page("Settings", &body).into_response()
 }
 
-async fn update_settings(State(store): State<Store>, Form(form): Form<SettingsForm>) -> Response {
+async fn update_settings(
+    State(store): State<Store>,
+    State(controller): State<SessionController>,
+    Form(form): Form<SettingsForm>,
+) -> Response {
     let settings = store::AdminSettings {
         s1_default_seconds: form.s1_default_seconds,
         s2_default_seconds: form.s2_default_seconds,
         approve_enrollments: form.approve_enrollments.as_deref() == Some("true"),
+        ballot_delay_max_seconds: form.ballot_delay_max_seconds,
     };
     match store.update_admin_settings(settings).await {
-        Ok(()) => Redirect::to("/operator/settings").into_response(),
+        Ok(()) => {
+            // Publish the new delay to every open page.
+            if let Err(error) = controller.refresh_ballot_delay().await {
+                return store_error_response(error, "/operator/settings");
+            }
+            Redirect::to("/operator/settings").into_response()
+        }
         Err(error) => store_error_response(error, "/operator/settings"),
     }
 }

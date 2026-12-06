@@ -61,6 +61,9 @@ pub struct AdminSettings {
     pub s1_default_seconds: i64,
     pub s2_default_seconds: i64,
     pub approve_enrollments: bool,
+    /// The longest random wait before a browser asks for its ballot, in whole
+    /// seconds, 0 to 20 (M5 decision 14).
+    pub ballot_delay_max_seconds: i64,
 }
 
 /// A roll voter record with its database ID and election ID.
@@ -559,13 +562,15 @@ impl Store {
     pub async fn admin_settings(&self) -> Result<AdminSettings, StoreError> {
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT key, value FROM settings
-             WHERE key IN ('s1_default_seconds', 's2_default_seconds', 'approve_enrollments')",
+             WHERE key IN ('s1_default_seconds', 's2_default_seconds', 'approve_enrollments',
+                           'ballot_delay_max_seconds')",
         )
         .fetch_all(&self.main_read)
         .await?;
         let mut s1 = 60;
         let mut s2 = 60;
         let mut approve = false;
+        let mut delay = 20;
         for (k, v) in rows {
             match k.as_str() {
                 "s1_default_seconds" => {
@@ -581,6 +586,11 @@ impl Store {
                 "approve_enrollments" => {
                     approve = v == "true";
                 }
+                "ballot_delay_max_seconds" => {
+                    if let Ok(n) = v.parse::<i64>() {
+                        delay = n;
+                    }
+                }
                 _ => {}
             }
         }
@@ -588,6 +598,7 @@ impl Store {
             s1_default_seconds: s1,
             s2_default_seconds: s2,
             approve_enrollments: approve,
+            ballot_delay_max_seconds: delay,
         })
     }
 

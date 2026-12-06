@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use tokio::sync::watch;
+
 use election_core::session::{self, Phase, SessionError, Stage};
 use store::{CloseTrigger, StartedSession, StartupReport, Store, StoreError};
 
@@ -61,6 +63,26 @@ pub struct PublicState {
     pub stage: Option<Stage>,
     /// Time left when the snapshot was taken; zero unless open.
     pub remaining_ms: u64,
+    /// The largest random ballot delay in seconds (decision 14).
+    pub ballot_delay_max_seconds: u32,
+}
+
+/// What the venue display and the voters' pages may say about the running
+/// position (decision 13). Display facts only: no `R`, turnout, nominees or
+/// voter data ever goes in here.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PublicInfo {
+    pub title: String,
+    pub department: String,
+    /// Who may vote, in words.
+    pub scope: String,
+}
+
+/// The public state together with the display facts of the running position.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveSnapshot {
+    pub state: PublicState,
+    pub info: Option<Arc<PublicInfo>>,
 }
 
 /// Timer facts shared between the controller and the permits it hands out.
@@ -122,24 +144,60 @@ struct Active {
     session_id: i64,
     position_id: i64,
     stage: Stage,
+    info: Arc<PublicInfo>,
     suspended: bool,
     trigger: CloseTrigger,
     timer: Arc<Timer>,
 }
 
 /// The parts of the public state whose change bumps the version.
-type StateKey = (PublicPhase, Option<i64>, Option<Stage>, u64);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StateKey {
+    phase: PublicPhase,
+    position_id: Option<i64>,
+    stage: Option<Stage>,
+    deadline: u64,
+    delay: u32,
+}
 
 struct State {
     active: Option<Active>,
     version: u64,
     key: StateKey,
+    delay: u32,
+    /// Carries the version to every subscriber (SSE streams) on each change.
+    changed: watch::Sender<u64>,
 }
 
 impl State {
+    fn new() -> Self {
+        Self {
+            active: None,
+            version: 0,
+            key: StateKey {
+                phase: PublicPhase::Waiting,
+                position_id: None,
+                stage: None,
+                deadline: 0,
+                delay: DEFAULT_BALLOT_DELAY_SECONDS,
+            },
+            delay: DEFAULT_BALLOT_DELAY_SECONDS,
+            changed: watch::channel(0).0,
+        }
+    }
+
     fn refresh(&mut self, now_ms: u64) -> PublicState {
         let (key, remaining_ms) = match &self.active {
-            None => ((PublicPhase::Waiting, None, None, 0), 0),
+            None => (
+                StateKey {
+                    phase: PublicPhase::Waiting,
+                    position_id: None,
+                    stage: None,
+                    deadline: 0,
+                    delay: self.delay,
+                },
+                0,
+            ),
             Some(active) => {
                 let deadline = active.timer.deadline();
                 let phase = if active.suspended {
@@ -155,12 +213,13 @@ impl State {
                     0
                 };
                 (
-                    (
+                    StateKey {
                         phase,
-                        Some(active.position_id),
-                        Some(active.stage),
+                        position_id: Some(active.position_id),
+                        stage: Some(active.stage),
                         deadline,
-                    ),
+                        delay: self.delay,
+                    },
                     remaining,
                 )
             }
@@ -168,15 +227,43 @@ impl State {
         if key != self.key {
             self.key = key;
             self.version += 1;
+            self.changed.send_replace(self.version);
         }
         PublicState {
             version: self.version,
-            phase: key.0,
-            position_id: key.1,
-            stage: key.2,
+            phase: key.phase,
+            position_id: key.position_id,
+            stage: key.stage,
             remaining_ms,
+            ballot_delay_max_seconds: key.delay,
         }
     }
+}
+
+/// Used until the setting has been read.
+const DEFAULT_BALLOT_DELAY_SECONDS: u32 = 20;
+/// The setting's upper bound (decision 14).
+const MAX_BALLOT_DELAY_SECONDS: u32 = 20;
+
+/// The display facts of a position. A failure here must not undo a session
+/// that is already committed, so it falls back to empty text.
+async fn load_info(store: &Store, election_id: i64, position_id: i64) -> Arc<PublicInfo> {
+    let found = match store.positions(election_id).await {
+        Ok(rows) => rows.into_iter().find(|p| p.id == position_id),
+        Err(error) => {
+            tracing::warn!(%error, "cannot read the position for the public state");
+            None
+        }
+    };
+    Arc::new(found.map_or_else(PublicInfo::default, |p| PublicInfo {
+        scope: crate::live::scope_text(
+            &p.scope_kind,
+            p.scope_district.as_deref(),
+            p.scope_section.as_deref(),
+        ),
+        title: p.title,
+        department: p.department_name,
+    }))
 }
 
 #[derive(Default)]
@@ -243,11 +330,7 @@ impl SessionController {
             inner: Arc::new(Inner {
                 store,
                 clocks,
-                state: Mutex::new(State {
-                    active: None,
-                    version: 0,
-                    key: (PublicPhase::Waiting, None, None, 0),
-                }),
+                state: Mutex::new(State::new()),
                 transitions: tokio::sync::Mutex::new(()),
                 gate: StartupGate::new(backup_dir, report),
                 watchdog: Mutex::new(Watchdog::default()),
@@ -268,6 +351,43 @@ impl SessionController {
     pub fn public_state(&self) -> PublicState {
         let now = self.now_ms();
         lock(&self.inner.state).refresh(now)
+    }
+
+    /// The public state with the display facts of the running position.
+    #[must_use]
+    pub fn live_snapshot(&self) -> LiveSnapshot {
+        let now = self.now_ms();
+        let mut state = lock(&self.inner.state);
+        let public = state.refresh(now);
+        LiveSnapshot {
+            state: public,
+            info: state.active.as_ref().map(|active| active.info.clone()),
+        }
+    }
+
+    /// A receiver that is woken with the new version on every change of the
+    /// public state. Cheap, and held in memory only.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        lock(&self.inner.state).changed.subscribe()
+    }
+
+    /// Reads `ballot_delay_max_seconds` and publishes it (decision 14). Call it
+    /// after the setting changes.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn refresh_ballot_delay(&self) -> Result<(), StoreError> {
+        let stored = self.inner.store.ballot_delay_max_seconds().await?;
+        let delay = u32::try_from(stored)
+            .unwrap_or(0)
+            .min(MAX_BALLOT_DELAY_SECONDS);
+        let now = self.now_ms();
+        let mut state = lock(&self.inner.state);
+        state.delay = delay;
+        state.refresh(now);
+        Ok(())
     }
 
     /// The start-up checks as they stand now.
@@ -341,6 +461,7 @@ impl SessionController {
         let this = self.clone();
         detached(async move {
             let _guard = this.inner.transitions.lock().await;
+            this.refresh_ballot_delay().await?;
             let newly_suspended = this.inner.store.suspend_all_sessions().await?;
             let record = this.inner.store.unfinished_session().await?;
             let waiting_session = match record {
@@ -352,6 +473,8 @@ impl SessionController {
                             detail: format!("session {} has stage {}", record.id, record.stage),
                         }
                     })?;
+                    let info =
+                        load_info(&this.inner.store, record.election_id, record.position_id).await;
                     let now = this.now_ms();
                     let mut state = lock(&this.inner.state);
                     // Nothing monotonic survives a restart; a suspended session
@@ -360,6 +483,7 @@ impl SessionController {
                         session_id: record.id,
                         position_id: record.position_id,
                         stage,
+                        info,
                         suspended: true,
                         trigger: CloseTrigger::Deadline,
                         timer: Timer::new(0),
@@ -397,12 +521,19 @@ impl SessionController {
                 .store
                 .start_session(position_id, stage, seconds)
                 .await?;
+            let info = match this.inner.store.unfinished_session().await {
+                Ok(Some(record)) => {
+                    load_info(&this.inner.store, record.election_id, position_id).await
+                }
+                _ => Arc::default(),
+            };
             let now = this.now_ms();
             let mut state = lock(&this.inner.state);
             state.active = Some(Active {
                 session_id: started.session_id,
                 position_id,
                 stage,
+                info,
                 suspended: false,
                 trigger: CloseTrigger::Deadline,
                 timer: Timer::new(now.saturating_add(u64::from(started.seconds) * 1000)),

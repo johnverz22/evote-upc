@@ -18,6 +18,7 @@ use roll::{Voter, normalize_license, valid_iso_date, validate_voter};
 use serde::Deserialize;
 use store::{StagedCorrection, StoreError};
 
+use crate::live;
 use crate::{
     AppState,
     enrollment::{
@@ -657,7 +658,7 @@ pub(crate) async fn enroll_done_page(
 // Voting unlock & session guard (M4.6 & M4.8)
 // ---------------------------------------------------------------------------
 
-fn render_unlock_page(error: Option<&str>) -> Html<String> {
+fn render_unlock_page(live: &str, error: Option<&str>) -> Html<String> {
     let err_html = error
         .map(|msg| format!("<p role=\"alert\">{}</p>", escape_html(msg)))
         .unwrap_or_default();
@@ -670,7 +671,7 @@ fn render_unlock_page(error: Option<&str>) -> Html<String> {
              <input type=\"hidden\" name=\"csrf\" value=\"{{{{csrf}}}}\">\
              <label>4-digit PIN <input type=\"password\" name=\"pin\" inputmode=\"numeric\" maxlength=\"4\" required autocomplete=\"current-password\"></label><br>\
              <button type=\"submit\">Unlock</button>\
-             </form>"
+             </form>{live}"
         ),
     )
 }
@@ -686,7 +687,11 @@ pub(crate) async fn vote_unlock_page(
         Err(err) => return store_error_response(err, "/enroll"),
     };
     match authenticate_device(&state.store, live_id, secret.as_deref(), now_unix_secs()).await {
-        Ok(DeviceAuthOutcome::Valid(_)) => render_unlock_page(None).into_response(),
+        Ok(DeviceAuthOutcome::Valid(_)) => render_unlock_page(
+            &live::live_block(&state.controller.live_snapshot(), false),
+            None,
+        )
+        .into_response(),
         Ok(DeviceAuthOutcome::PendingApproval(_)) => web::page(
             "Waiting for Approval",
             "<h1>Waiting for Approval</h1><p>Your enrollment is waiting for operator approval.</p>",
@@ -842,7 +847,10 @@ pub(crate) async fn vote_unlock_submit(
             .into_response(),
         Ok(UnlockOutcome::WrongPin { locked: false, .. }) => (
             StatusCode::UNPROCESSABLE_ENTITY,
-            render_unlock_page(Some("Incorrect PIN. Try again.")),
+            render_unlock_page(
+                &live::live_block(&state.controller.live_snapshot(), false),
+                Some("Incorrect PIN. Try again."),
+            ),
         )
             .into_response(),
         Ok(UnlockOutcome::RateLimited(retry_after)) => too_many_requests(retry_after),
@@ -940,8 +948,12 @@ pub(crate) async fn require_voter_session(
     next.run(request).await
 }
 
-pub(crate) async fn vote_waiting_page() -> Html<String> {
-    web::page("Voting", "<h1>Voting</h1><p>No position is open.</p>")
+/// The unlocked voter's page: the live announcement, and the link to the
+/// ballot once the random delay has passed (M5.3). The ballot page itself
+/// arrives with M6.3, so the link points at a placeholder until then.
+pub(crate) async fn vote_page(State(state): State<AppState>) -> Html<String> {
+    let live = live::live_block(&state.controller.live_snapshot(), true);
+    web::page("Voting", &format!("<h1>Voting</h1>{live}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1639,7 +1651,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(vote_page.status(), StatusCode::OK);
-        assert!(body_string(vote_page).await.contains("No position is open"));
+        let vote_body = body_string(vote_page).await;
+        // The live announcement for the running position, with every phase
+        // rendered and only the open one shown; the ballot link stays hidden
+        // until the script's random delay has passed (M5 decision 14).
+        assert!(vote_body.contains("<section data-phase=\"open\">"));
+        assert!(vote_body.contains("<section data-phase=\"waiting\" hidden>"));
+        assert!(vote_body.contains("President"));
+        assert!(vote_body.contains("Unlock rehearsal board"));
+        assert!(vote_body.contains("All registered voters"));
+        assert!(vote_body.contains("id=\"ballot-link\" hidden"));
+        assert!(vote_body.contains("<script src=\"/assets/session-live.js\" defer></script>"));
+        assert!(!vote_body.contains("<script>"));
+        assert!(vote_body.contains("<noscript>"));
+        // Nothing about turnout, voters or ballots reaches the page.
+        for forbidden in ["turnout", "Voters who have taken part", "nominee"] {
+            assert!(!vote_body.contains(forbidden), "{forbidden}");
+        }
+
+        // The unlock page carries the same announcement, without a ballot link.
+        let unlock_page = app
+            .clone()
+            .oneshot(
+                Request::get("/vote/unlock")
+                    .header(header::COOKIE, format!("{csrf_cookie}; {device_cookie}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unlock_page.status(), StatusCode::OK);
+        let unlock_body = body_string(unlock_page).await;
+        assert!(unlock_body.contains("<section data-phase=\"open\">"));
+        assert!(unlock_body.contains("President"));
+        assert!(!unlock_body.contains("ballot-link"));
 
         // The unlock ends with the session it was bound to.
         controller.void(position, "rehearsal").await.unwrap();
@@ -1737,6 +1782,7 @@ mod tests {
                 s1_default_seconds: 60,
                 s2_default_seconds: 60,
                 approve_enrollments: true,
+                ballot_delay_max_seconds: 20,
             })
             .await
             .unwrap();

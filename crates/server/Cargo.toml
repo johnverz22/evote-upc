@@ -13,6 +13,7 @@ axum.workspace = true
 ed25519-dalek.workspace = true
 election-core.workspace = true
 evidence-format.workspace = true
+futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 roll.workspace = true

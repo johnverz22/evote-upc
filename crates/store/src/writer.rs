@@ -2529,8 +2529,17 @@ async fn update_admin_settings(
             "default stage durations must be between 10 and 3600 seconds".into(),
         ));
     }
+    if !(0..=20).contains(&settings.ballot_delay_max_seconds) {
+        return Err(StoreError::InvalidPositionRule(
+            "the ballot delay must be between 0 and 20 seconds".into(),
+        ));
+    }
     let mut tx = conn.begin().await?;
     let pairs = [
+        (
+            "ballot_delay_max_seconds",
+            settings.ballot_delay_max_seconds.to_string(),
+        ),
         (
             "s1_default_seconds",
             settings.s1_default_seconds.to_string(),
@@ -2560,8 +2569,11 @@ async fn update_admin_settings(
         "operator",
         "settings_updated",
         &format!(
-            "s1_default_seconds={}; s2_default_seconds={}; approve_enrollments={}",
-            settings.s1_default_seconds, settings.s2_default_seconds, settings.approve_enrollments
+            "s1_default_seconds={}; s2_default_seconds={}; approve_enrollments={}; ballot_delay_max_seconds={}",
+            settings.s1_default_seconds,
+            settings.s2_default_seconds,
+            settings.approve_enrollments,
+            settings.ballot_delay_max_seconds
         ),
     )
     .await?;

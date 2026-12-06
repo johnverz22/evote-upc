@@ -2140,6 +2140,7 @@ dependencies = [
  "ed25519-dalek",
  "election-core",
  "evidence-format",
+ "futures-util",
  "getrandom 0.4.3",
  "hex",
  "roll",

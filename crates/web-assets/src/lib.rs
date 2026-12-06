@@ -18,6 +18,10 @@ pub fn asset(path: &str) -> Option<Asset> {
             content_type: "text/css; charset=utf-8",
             body: include_bytes!("../assets/app.css"),
         }),
+        "session-live.js" => Some(Asset {
+            content_type: "text/javascript; charset=utf-8",
+            body: include_bytes!("../assets/session-live.js"),
+        }),
         "htmx.min.js" => Some(Asset {
             content_type: "text/javascript; charset=utf-8",
             body: include_bytes!("../assets/htmx.min.js"),
@@ -54,6 +58,31 @@ mod tests {
         let js = asset("htmx.min.js").unwrap();
         assert!(js.content_type.starts_with("text/javascript"));
         assert!(!js.body.is_empty());
+    }
+
+    #[test]
+    fn the_live_script_is_embedded_and_uses_no_inline_or_eval_tricks() {
+        let js = asset("session-live.js").unwrap();
+        assert!(js.content_type.starts_with("text/javascript"));
+        let text = std::str::from_utf8(js.body).unwrap();
+        for needed in [
+            "EventSource",
+            "/session/state",
+            "getRandomValues",
+            "performance.now",
+        ] {
+            assert!(text.contains(needed), "{needed}");
+        }
+        for forbidden in [
+            "eval(",
+            "new Function",
+            "innerHTML",
+            "document.write",
+            "http://",
+            "https://",
+        ] {
+            assert!(!text.contains(forbidden), "{forbidden}");
+        }
     }
 
     #[test]
