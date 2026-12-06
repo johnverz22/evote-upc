@@ -509,6 +509,7 @@ async fn settings_have_defaults() {
         settings,
         [
             ("approve_enrollments".to_owned(), "false".to_owned()),
+            ("ballot_delay_max_seconds".to_owned(), "20".to_owned()),
             ("s1_default_seconds".to_owned(), "60".to_owned()),
             ("s2_default_seconds".to_owned(), "60".to_owned()),
         ]

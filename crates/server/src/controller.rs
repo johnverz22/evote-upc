@@ -1,0 +1,817 @@
+//! The one in-process session controller. It owns the monotonic deadline; the
+//! database holds only what must survive a restart.
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use election_core::session::{self, Phase, SessionError, Stage};
+use store::{CloseTrigger, StartedSession, StartupReport, Store, StoreError};
+
+use crate::clock::Clocks;
+use crate::startup::{GateRefusal, StartupGate, StartupStatus};
+
+/// Wall and monotonic advances may differ by this much before it is a jump.
+const JUMP_TOLERANCE_MS: u64 = 2_000;
+/// At most one `clock_jump` audit entry in this window.
+const JUMP_LOG_INTERVAL_MS: u64 = 60_000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ControllerError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Session(#[from] SessionError),
+    #[error(transparent)]
+    Gate(#[from] GateRefusal),
+    #[error("there is no such running session")]
+    NoSession,
+    #[error("the session is suspended")]
+    Suspended,
+    #[error("the session is not suspended")]
+    NotSuspended,
+}
+
+/// What voters and the venue display may know about the current session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PublicPhase {
+    Waiting,
+    Open,
+    Closing,
+    Paused,
+}
+
+/// A snapshot of the public session state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PublicState {
+    /// Increases on every change.
+    pub version: u64,
+    pub phase: PublicPhase,
+    pub position_id: Option<i64>,
+    pub stage: Option<Stage>,
+    /// Time left when the snapshot was taken; zero unless open.
+    pub remaining_ms: u64,
+}
+
+/// Timer facts shared between the controller and the permits it hands out.
+struct Timer {
+    deadline_ms: AtomicU64,
+    permits: AtomicUsize,
+    voided: AtomicBool,
+}
+
+impl Timer {
+    fn new(deadline_ms: u64) -> Arc<Self> {
+        Arc::new(Self {
+            deadline_ms: AtomicU64::new(deadline_ms),
+            permits: AtomicUsize::new(0),
+            voided: AtomicBool::new(false),
+        })
+    }
+
+    fn deadline(&self) -> u64 {
+        self.deadline_ms.load(Ordering::SeqCst)
+    }
+
+    fn phase(&self, now_ms: u64) -> Phase {
+        session::phase(now_ms, self.deadline(), self.permits.load(Ordering::SeqCst))
+    }
+}
+
+/// The right of a submit admitted before the deadline to finish committing.
+/// Dropping it releases the right.
+pub struct SubmitPermit {
+    session_id: i64,
+    timer: Arc<Timer>,
+    clocks: Clocks,
+}
+
+impl SubmitPermit {
+    /// The session the submit belongs to.
+    #[must_use]
+    pub fn session_id(&self) -> i64 {
+        self.session_id
+    }
+
+    /// Whether a commit may still start: the grace has not ended and the
+    /// session was not voided.
+    #[must_use]
+    pub fn may_commit(&self) -> bool {
+        !self.timer.voided.load(Ordering::SeqCst)
+            && self.clocks.monotonic.now_ms() < session::grace_end(self.timer.deadline())
+    }
+}
+
+impl Drop for SubmitPermit {
+    fn drop(&mut self) {
+        self.timer.permits.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct Active {
+    session_id: i64,
+    position_id: i64,
+    stage: Stage,
+    suspended: bool,
+    trigger: CloseTrigger,
+    timer: Arc<Timer>,
+}
+
+/// The parts of the public state whose change bumps the version.
+type StateKey = (PublicPhase, Option<i64>, Option<Stage>, u64);
+
+struct State {
+    active: Option<Active>,
+    version: u64,
+    key: StateKey,
+}
+
+impl State {
+    fn refresh(&mut self, now_ms: u64) -> PublicState {
+        let (key, remaining_ms) = match &self.active {
+            None => ((PublicPhase::Waiting, None, None, 0), 0),
+            Some(active) => {
+                let deadline = active.timer.deadline();
+                let phase = if active.suspended {
+                    PublicPhase::Paused
+                } else if active.timer.phase(now_ms) == Phase::Open {
+                    PublicPhase::Open
+                } else {
+                    PublicPhase::Closing
+                };
+                let remaining = if phase == PublicPhase::Open {
+                    deadline.saturating_sub(now_ms)
+                } else {
+                    0
+                };
+                (
+                    (phase, Some(active.position_id), Some(active.stage), deadline),
+                    remaining,
+                )
+            }
+        };
+        if key != self.key {
+            self.key = key;
+            self.version += 1;
+        }
+        PublicState {
+            version: self.version,
+            phase: key.0,
+            position_id: key.1,
+            stage: key.2,
+            remaining_ms,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Watchdog {
+    last_sample: Option<(u64, i64)>,
+    last_logged_ms: Option<u64>,
+    jumped: bool,
+}
+
+struct Inner {
+    store: Store,
+    clocks: Clocks,
+    state: Mutex<State>,
+    /// Held across each database transition, so memory and disk change in step.
+    transitions: tokio::sync::Mutex<()>,
+    gate: StartupGate,
+    watchdog: Mutex<Watchdog>,
+}
+
+/// Cheap to clone; all clones drive the same session.
+#[derive(Clone)]
+pub struct SessionController {
+    inner: Arc<Inner>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().expect("controller lock poisoned")
+}
+
+/// Runs a transition in its own task, so that a dropped request cannot leave a
+/// committed change without its in-memory half.
+async fn detached<T: Send + 'static>(
+    transition: impl Future<Output = Result<T, ControllerError>> + Send + 'static,
+) -> Result<T, ControllerError> {
+    tokio::spawn(transition)
+        .await
+        .map_err(|_| StoreError::WriterStopped)?
+}
+
+impl SessionController {
+    /// A controller with a closed start-up gate and no backup directory.
+    #[must_use]
+    pub fn new(store: Store, clocks: Clocks) -> Self {
+        Self::configured(store, clocks, None, None)
+    }
+
+    /// A controller as the running server builds it.
+    #[must_use]
+    pub fn configured(
+        store: Store,
+        clocks: Clocks,
+        backup_dir: Option<PathBuf>,
+        report: Option<StartupReport>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                store,
+                clocks,
+                state: Mutex::new(State {
+                    active: None,
+                    version: 0,
+                    key: (PublicPhase::Waiting, None, None, 0),
+                }),
+                transitions: tokio::sync::Mutex::new(()),
+                gate: StartupGate::new(backup_dir, report),
+                watchdog: Mutex::new(Watchdog::default()),
+            }),
+        }
+    }
+
+    pub(crate) fn store(&self) -> &Store {
+        &self.inner.store
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.inner.clocks.monotonic.now_ms()
+    }
+
+    /// The current public state.
+    #[must_use]
+    pub fn public_state(&self) -> PublicState {
+        let now = self.now_ms();
+        lock(&self.inner.state).refresh(now)
+    }
+
+    /// The start-up checks as they stand now.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn startup_status(&self) -> Result<StartupStatus, StoreError> {
+        self.inner
+            .gate
+            .status(&self.inner.store, self.inner.clocks.wall.as_ref())
+            .await
+    }
+
+    /// Records the operator's confirmation of the displayed UTC time.
+    ///
+    /// # Errors
+    ///
+    /// Refused while the clock is earlier than the last audit entry.
+    pub async fn confirm_clock(&self, actor: &str) -> Result<(), ControllerError> {
+        let status = self.startup_status().await?;
+        if !status.clock_ok {
+            return Err(GateRefusal::ClockBehind.into());
+        }
+        self.inner
+            .store
+            .append_audit(actor, "clock_confirmed", &format!("utc={}", status.now_utc))
+            .await?;
+        self.inner.gate.set_confirmed();
+        Ok(())
+    }
+
+    /// Allows sessions without backup media until the next restart.
+    ///
+    /// # Errors
+    ///
+    /// A typed reason is required.
+    pub async fn override_backup(&self, actor: &str, reason: &str) -> Result<(), ControllerError> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(StoreError::ReasonRequired.into());
+        }
+        self.inner
+            .store
+            .append_audit(actor, "backup_override", &format!("reason={reason}"))
+            .await?;
+        self.inner.gate.set_override(reason);
+        Ok(())
+    }
+
+    async fn check_gate(&self) -> Result<(), ControllerError> {
+        match self.startup_status().await?.blocker() {
+            Some(refusal) => Err(refusal.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Starts a session and arms its monotonic deadline.
+    ///
+    /// # Errors
+    ///
+    /// Refused by the start-up gate or by the start rules.
+    pub async fn start(
+        &self,
+        position_id: i64,
+        stage: Stage,
+        seconds: i64,
+    ) -> Result<StartedSession, ControllerError> {
+        let this = self.clone();
+        detached(async move {
+            let _guard = this.inner.transitions.lock().await;
+            this.check_gate().await?;
+            let started = this
+                .inner
+                .store
+                .start_session(position_id, stage, seconds)
+                .await?;
+            let now = this.now_ms();
+            let mut state = lock(&this.inner.state);
+            state.active = Some(Active {
+                session_id: started.session_id,
+                position_id,
+                stage,
+                suspended: false,
+                trigger: CloseTrigger::Deadline,
+                timer: Timer::new(now.saturating_add(u64::from(started.seconds) * 1000)),
+            });
+            state.refresh(now);
+            Ok(started)
+        })
+        .await
+    }
+
+    /// Stops new submits at once; the session closes when the permits are
+    /// released or the grace ends.
+    ///
+    /// # Errors
+    ///
+    /// Refused when the session is not open.
+    pub async fn close_now(&self, session_id: i64) -> Result<(), ControllerError> {
+        {
+            let _guard = self.inner.transitions.lock().await;
+            let now = self.now_ms();
+            let mut state = lock(&self.inner.state);
+            let active = state
+                .active
+                .as_mut()
+                .filter(|active| active.session_id == session_id)
+                .ok_or(ControllerError::NoSession)?;
+            if active.suspended {
+                return Err(ControllerError::Suspended);
+            }
+            if !session::admit_submit(now, active.timer.deadline()) {
+                return Err(SessionError::DeadlinePassed.into());
+            }
+            active.timer.deadline_ms.store(now, Ordering::SeqCst);
+            active.trigger = CloseTrigger::Operator;
+            state.refresh(now);
+        }
+        self.tick().await
+    }
+
+    /// Moves the deadline later.
+    ///
+    /// # Errors
+    ///
+    /// Refused after the deadline, while suspended, or for a bad length or reason.
+    pub async fn extend(
+        &self,
+        session_id: i64,
+        seconds: i64,
+        reason: &str,
+    ) -> Result<(), ControllerError> {
+        let this = self.clone();
+        let reason = reason.to_owned();
+        detached(async move {
+            let _guard = this.inner.transitions.lock().await;
+            let (timer, deadline) = {
+                let state = lock(&this.inner.state);
+                let active = state
+                    .active
+                    .as_ref()
+                    .filter(|active| active.session_id == session_id)
+                    .ok_or(ControllerError::NoSession)?;
+                if active.suspended {
+                    return Err(ControllerError::Suspended);
+                }
+                let deadline = session::extend(this.now_ms(), active.timer.deadline(), seconds)?;
+                (active.timer.clone(), deadline)
+            };
+            this.inner
+                .store
+                .extend_session(session_id, seconds, &reason)
+                .await?;
+            timer.deadline_ms.store(deadline, Ordering::SeqCst);
+            this.public_state();
+            Ok(())
+        })
+        .await
+    }
+
+    /// Voids a position's unfinished work (decision 7).
+    ///
+    /// # Errors
+    ///
+    /// Refused when there is nothing to void or no reason is given.
+    pub async fn void(&self, position_id: i64, reason: &str) -> Result<(), ControllerError> {
+        let this = self.clone();
+        let reason = reason.to_owned();
+        detached(async move {
+            let _guard = this.inner.transitions.lock().await;
+            this.inner.store.void_position(position_id, &reason).await?;
+            let now = this.now_ms();
+            let mut state = lock(&this.inner.state);
+            if let Some(active) = state
+                .active
+                .take_if(|active| active.position_id == position_id)
+            {
+                active.timer.voided.store(true, Ordering::SeqCst);
+            }
+            state.refresh(now);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Reopens a suspended session for `seconds` from now.
+    ///
+    /// # Errors
+    ///
+    /// Refused by the start-up gate, or when the session is not suspended.
+    pub async fn resume(
+        &self,
+        session_id: i64,
+        seconds: i64,
+        reason: &str,
+    ) -> Result<(), ControllerError> {
+        let this = self.clone();
+        let reason = reason.to_owned();
+        detached(async move {
+            let _guard = this.inner.transitions.lock().await;
+            this.check_gate().await?;
+            {
+                let state = lock(&this.inner.state);
+                let active = state
+                    .active
+                    .as_ref()
+                    .filter(|active| active.session_id == session_id)
+                    .ok_or(ControllerError::NoSession)?;
+                if !active.suspended {
+                    return Err(ControllerError::NotSuspended);
+                }
+            }
+            let seconds = session::validate_duration(seconds)?;
+            this.inner
+                .store
+                .resume_session(session_id, i64::from(seconds), &reason)
+                .await?;
+            let now = this.now_ms();
+            let mut state = lock(&this.inner.state);
+            if let Some(active) = state.active.as_mut() {
+                active.suspended = false;
+                active.trigger = CloseTrigger::Deadline;
+                active.timer = Timer::new(now.saturating_add(u64::from(seconds) * 1000));
+            }
+            state.refresh(now);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Elects the only nominee of a position.
+    ///
+    /// # Errors
+    ///
+    /// Refused unless the position is ready with exactly one nominee.
+    pub async fn elect_unopposed(&self, position_id: i64) -> Result<i64, ControllerError> {
+        let _guard = self.inner.transitions.lock().await;
+        Ok(self.inner.store.elect_unopposed(position_id).await?)
+    }
+
+    /// Admits a submit to the open session, if the deadline has not passed.
+    #[must_use]
+    pub fn admit_submit(&self) -> Option<SubmitPermit> {
+        let state = lock(&self.inner.state);
+        let active = state.active.as_ref().filter(|active| !active.suspended)?;
+        if !session::admit_submit(self.now_ms(), active.timer.deadline()) {
+            return None;
+        }
+        active.timer.permits.fetch_add(1, Ordering::SeqCst);
+        Some(SubmitPermit {
+            session_id: active.session_id,
+            timer: active.timer.clone(),
+            clocks: self.inner.clocks.clone(),
+        })
+    }
+
+    /// Performs every time-driven transition. A failed close is retried on the
+    /// next call.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the close cannot be written.
+    pub async fn tick(&self) -> Result<(), ControllerError> {
+        let this = self.clone();
+        detached(async move {
+            let _guard = this.inner.transitions.lock().await;
+            let due = {
+                let now = this.now_ms();
+                let mut state = lock(&this.inner.state);
+                state.refresh(now);
+                state
+                    .active
+                    .as_ref()
+                    .filter(|a| !a.suspended && a.timer.phase(now) == Phase::Closed)
+                    .map(|a| (a.session_id, a.trigger))
+            };
+            if let Some((session_id, trigger)) = due {
+                this.inner.store.close_session(session_id, trigger).await?;
+                let now = this.now_ms();
+                let mut state = lock(&this.inner.state);
+                state.active = None;
+                state.refresh(now);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Compares how far the two clocks moved since the last call (decision 12).
+    /// It never changes a deadline.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a jump cannot be recorded.
+    pub async fn watchdog(&self) -> Result<(), StoreError> {
+        let monotonic = self.now_ms();
+        let wall = self.inner.clocks.wall.unix_ms();
+        let to_log = {
+            let mut watchdog = lock(&self.inner.watchdog);
+            let previous = watchdog.last_sample.replace((monotonic, wall));
+            previous.and_then(|(last_monotonic, last_wall)| {
+                let elapsed =
+                    i64::try_from(monotonic.saturating_sub(last_monotonic)).unwrap_or(i64::MAX);
+                let difference = wall.saturating_sub(last_wall).saturating_sub(elapsed);
+                if difference.unsigned_abs() <= JUMP_TOLERANCE_MS {
+                    return None;
+                }
+                watchdog.jumped = true;
+                let due = watchdog
+                    .last_logged_ms
+                    .is_none_or(|at| monotonic.saturating_sub(at) >= JUMP_LOG_INTERVAL_MS);
+                if due {
+                    watchdog.last_logged_ms = Some(monotonic);
+                }
+                due.then_some(difference)
+            })
+        };
+        if let Some(difference) = to_log {
+            self.inner
+                .store
+                .append_audit("system", "clock_jump", &format!("difference_ms={difference}"))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Whether a clock jump has been seen since the server started.
+    #[must_use]
+    pub fn clock_jump_seen(&self) -> bool {
+        lock(&self.inner.watchdog).jumped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use store::ElectionScope;
+
+    use super::*;
+
+    async fn two_positions(store: &Store) -> [i64; 2] {
+        store.create_district("North").await.unwrap();
+        store.create_section("North", "Alpha").await.unwrap();
+        let department = store.create_department("Board").await.unwrap();
+        let election = store
+            .create_election("Test", "2026-12-06", ElectionScope::National)
+            .await
+            .unwrap();
+        store.start_registration(election).await.unwrap();
+        let mut positions = [0; 2];
+        for (index, position) in positions.iter_mut().enumerate() {
+            *position = store
+                .create_position(
+                    election,
+                    store::PositionInput {
+                        department_id: department,
+                        title: format!("Position {index}"),
+                        scope: ElectionScope::National,
+                        min_license_rank: None,
+                        min_age: None,
+                        max_age: None,
+                        sex_rule: "any".into(),
+                        s1_seconds: 60,
+                        s2_seconds: 60,
+                    },
+                )
+                .await
+                .unwrap();
+            for name in ["First", "Second"] {
+                store
+                    .add_outside_nominee(*position, name, None, "invited")
+                    .await
+                    .unwrap();
+            }
+            store.mark_position_ready(*position).await.unwrap();
+        }
+        store
+            .add_roll_voter(
+                election,
+                roll::Voter {
+                    first_name: "Ana".into(),
+                    middle_name: None,
+                    last_name: "Example".into(),
+                    license_number: "L-1".into(),
+                    birth_date: "1990-01-01".into(),
+                    sex: "F".into(),
+                    district: "North".into(),
+                    section: "Alpha".into(),
+                    license_level: None,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .import_election_public_key(election, &[7; 32])
+            .await
+            .unwrap();
+        store.open_election(election, "start").await.unwrap();
+        positions
+    }
+
+    async fn pass_gate(controller: &SessionController) {
+        controller.confirm_clock("admin").await.unwrap();
+        controller
+            .override_backup("admin", "rehearsal")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_closes_at_zero_after_admitted_submits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let [first, second] = two_positions(&store).await;
+        let (clocks, manual) = Clocks::manual();
+        let controller = SessionController::new(store.clone(), clocks);
+        pass_gate(&controller).await;
+
+        controller.start(first, Stage::One, 60).await.unwrap();
+        manual.advance_ms(59_999);
+        let permit = controller.admit_submit().unwrap();
+        manual.advance_ms(1);
+        assert!(controller.admit_submit().is_none());
+        controller.tick().await.unwrap();
+        assert_eq!(controller.public_state().phase, PublicPhase::Closing);
+        assert!(permit.may_commit());
+        drop(permit);
+        controller.tick().await.unwrap();
+        assert_eq!(controller.public_state().phase, PublicPhase::Waiting);
+        assert!(store.unfinished_session().await.unwrap().is_none());
+        assert!(matches!(
+            controller.start(second, Stage::One, 60).await,
+            Err(ControllerError::Store(StoreError::AnotherPositionUnfinished))
+        ));
+    }
+
+    #[tokio::test]
+    async fn grace_ends_even_with_a_permit_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let [first, _] = two_positions(&store).await;
+        let (clocks, manual) = Clocks::manual();
+        let controller = SessionController::new(store.clone(), clocks);
+        pass_gate(&controller).await;
+
+        let started = controller.start(first, Stage::One, 60).await.unwrap();
+        controller
+            .extend(started.session_id, 10, "slow network")
+            .await
+            .unwrap();
+        manual.advance_ms(60_000);
+        let permit = controller.admit_submit().unwrap();
+        controller.close_now(started.session_id).await.unwrap();
+        assert!(controller.extend(started.session_id, 10, "late").await.is_err());
+        manual.advance_ms(session::COMMIT_GRACE_MS);
+        assert!(!permit.may_commit());
+        controller.tick().await.unwrap();
+        assert!(store.unfinished_session().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn parallel_starts_open_exactly_one_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let [first, second] = two_positions(&store).await;
+        let (clocks, _) = Clocks::manual();
+        let controller = SessionController::new(store, clocks);
+        pass_gate(&controller).await;
+
+        let (a, b) = tokio::join!(
+            controller.start(first, Stage::One, 60),
+            controller.start(second, Stage::One, 60)
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+    }
+
+    #[tokio::test]
+    async fn start_needs_a_gate_that_is_closed_again_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let [first, _] = two_positions(&store).await;
+        let (clocks, manual) = Clocks::manual();
+        let media = tempfile::tempdir().unwrap();
+        let missing = media.path().join("not-there");
+        let controller = SessionController::configured(
+            store.clone(),
+            clocks.clone(),
+            Some(missing.clone()),
+            None,
+        );
+
+        let refused = |result: Result<StartedSession, ControllerError>| match result {
+            Err(ControllerError::Gate(refusal)) => refusal,
+            _ => panic!("expected the start-up gate to refuse"),
+        };
+        assert_eq!(
+            refused(controller.start(first, Stage::One, 60).await),
+            GateRefusal::ClockUnconfirmed
+        );
+        controller.confirm_clock("admin").await.unwrap();
+        assert_eq!(
+            refused(controller.start(first, Stage::One, 60).await),
+            GateRefusal::BackupMissing
+        );
+        assert!(controller.override_backup("admin", "  ").await.is_err());
+
+        // The directory appearing is enough; no override is needed.
+        std::fs::create_dir(&missing).unwrap();
+        assert_eq!(controller.startup_status().await.unwrap().blocker(), None);
+
+        // A clock behind the audit log blocks even after confirmation.
+        let good = clocks.wall.unix_ms();
+        manual.set_unix_ms(0);
+        assert_eq!(
+            refused(controller.start(first, Stage::One, 60).await),
+            GateRefusal::ClockBehind
+        );
+        assert!(controller.confirm_clock("admin").await.is_err());
+        manual.set_unix_ms(good);
+
+        let restarted = SessionController::configured(store, clocks, Some(missing), None);
+        assert_eq!(
+            restarted.startup_status().await.unwrap().blocker(),
+            Some(GateRefusal::ClockUnconfirmed)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_is_not_backup_media_and_the_override_is_audited() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let file = dir.path().join("plain-file");
+        std::fs::write(&file, "x").unwrap();
+        let (clocks, _) = Clocks::manual();
+        let controller = SessionController::configured(store.clone(), clocks, Some(file), None);
+        controller.confirm_clock("admin").await.unwrap();
+        assert_eq!(
+            controller.startup_status().await.unwrap().blocker(),
+            Some(GateRefusal::BackupMissing)
+        );
+        controller
+            .override_backup("admin", "rehearsal")
+            .await
+            .unwrap();
+        assert_eq!(controller.startup_status().await.unwrap().blocker(), None);
+        assert_eq!(
+            store.recent_audit(1).await.unwrap()[0].action,
+            "backup_override"
+        );
+    }
+
+    #[tokio::test]
+    async fn clock_jumps_are_logged_at_most_once_a_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let (clocks, manual) = Clocks::manual();
+        let controller = SessionController::new(store.clone(), clocks.clone());
+        controller.watchdog().await.unwrap();
+        manual.advance_ms(1_000);
+        controller.watchdog().await.unwrap();
+        assert!(!controller.clock_jump_seen());
+        for _ in 0..3 {
+            manual.set_unix_ms(clocks.wall.unix_ms() + 10_000);
+            controller.watchdog().await.unwrap();
+        }
+        assert!(controller.clock_jump_seen());
+        assert_eq!(store.verify_audit_chain().await.unwrap(), 1);
+    }
+}

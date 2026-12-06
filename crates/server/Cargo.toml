@@ -19,6 +19,7 @@ roll.workspace = true
 rpassword.workspace = true
 serde.workspace = true
 store.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 totp-rs.workspace = true
 tracing.workspace = true

@@ -14,14 +14,19 @@ use roll::{ExistingRoll, RowStatus, Voter, preview_import};
 use serde::Deserialize;
 use store::{ElectionScope, PositionInput, Store, StoreError};
 
+pub mod clock;
+pub mod controller;
 pub mod enrollment;
 pub mod keys;
 pub mod limits;
 pub mod operator;
 mod session;
+pub mod startup;
 mod voter_web;
 mod web;
 
+use clock::Clocks;
+use controller::SessionController;
 use enrollment::{EnrollmentTicketStore, PerDeviceLocks, PinHasher, VoterSessionStore};
 use limits::RateLimiters;
 use session::{AuthenticatedOperator, SESSION_COOKIE, SessionStore};
@@ -35,6 +40,7 @@ pub(crate) struct AppState {
     pub(crate) pin_hasher: PinHasher,
     pub(crate) device_locks: PerDeviceLocks,
     pub(crate) voter_sessions: VoterSessionStore,
+    pub(crate) controller: SessionController,
 }
 
 impl FromRef<AppState> for Store {
@@ -49,6 +55,12 @@ impl FromRef<AppState> for SessionStore {
     }
 }
 
+impl FromRef<AppState> for SessionController {
+    fn from_ref(state: &AppState) -> Self {
+        state.controller.clone()
+    }
+}
+
 /// Builds the application router.
 pub fn app() -> Router {
     Router::new()
@@ -60,9 +72,15 @@ pub fn app() -> Router {
 
 /// Builds routes that operate on the writer-owned store, with operator
 /// session authentication guarding every `/operator/*` route except login.
-pub fn app_with_store(store: Store) -> Router {
+pub fn app_with_store(store: Store, clocks: Clocks) -> Router {
+    app_with_controller(SessionController::new(store, clocks))
+}
+
+/// Like [`app_with_store`], for a caller that also drives the controller.
+pub fn app_with_controller(controller: SessionController) -> Router {
     let state = AppState {
-        store,
+        store: controller.store().clone(),
+        controller,
         sessions: SessionStore::new(),
         limits: RateLimiters::new(),
         enroll_tickets: EnrollmentTicketStore::new(),
@@ -72,6 +90,12 @@ pub fn app_with_store(store: Store) -> Router {
     };
     let protected_operator = Router::new()
         .route("/operator/logout", post(logout_submit))
+        .route("/operator/startup", get(startup::page))
+        .route("/operator/startup/confirm", post(startup::confirm))
+        .route(
+            "/operator/startup/backup-override",
+            post(startup::backup_override),
+        )
         .route("/operator/step-up", get(step_up_page).post(step_up_submit))
         .route(
             "/operator/elections",
@@ -596,7 +620,7 @@ async fn election_page(State(store): State<Store>) -> Response {
             escape_html(&e.name), escape_html(&e.date), escape_html(&e.scope), escape_html(&e.status), e.id, e.id
         )
     }).collect::<String>();
-    web::page("Election setup", &format!("<h1>Election setup</h1><p><a href=\"/operator/departments\">Departments</a> | <a href=\"/operator/settings\">Settings</a> | <a href=\"/operator/step-up?next=/operator/elections\">Step up (TOTP)</a></p><ul>{rows}</ul><h2>Create event</h2><form method=post>
+    web::page("Election setup", &format!("<h1>Election setup</h1><p><a href=\"/operator/departments\">Departments</a> | <a href=\"/operator/settings\">Settings</a> | <a href=\"/operator/startup\">Start-up checks</a> | <a href=\"/operator/step-up?next=/operator/elections\">Step up (TOTP)</a></p><ul>{rows}</ul><h2>Create event</h2><form method=post>
         <label>Name <input name=name required></label><label>Date <input name=date type=date required></label>
         <label>Scope <select name=scope><option value=national>National</option><option value=district>District</option><option value=section>Section</option></select></label>
         <label>District <input name=district></label><label>Section <input name=section></label><button>Create draft event</button></form>")).into_response()
@@ -929,12 +953,21 @@ pub(crate) fn store_error_response(error: StoreError, back_href: &str) -> Respon
         | StoreError::AnotherElectionLive
         | StoreError::OpenRequirementsNotMet(_)
         | StoreError::OpenSessionExists
+        | StoreError::ElectionNotOpen
+        | StoreError::PositionState
+        | StoreError::AnotherPositionUnfinished
+        | StoreError::NotEnoughNominees
+        | StoreError::NotUnopposed
+        | StoreError::SessionNotFound
+        | StoreError::SessionSuspended
+        | StoreError::SessionNotSuspended
         | StoreError::DuplicateNominee => StatusCode::CONFLICT,
         StoreError::PositionOutOfScope
         | StoreError::InvalidPositionRule(_)
         | StoreError::InvalidReference(_)
         | StoreError::ExceptionReasonRequired
         | StoreError::ReasonRequired
+        | StoreError::SessionRule(_)
         | StoreError::NoNominees => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -2031,7 +2064,7 @@ mod tests {
     #[tokio::test]
     async fn operator_routes_require_session_and_redirect_to_login() {
         let (_dir, store, _) = setup_store_with_operator().await;
-        let app = super::app_with_store(store);
+        let app = super::app_with_store(store, crate::clock::Clocks::system());
 
         let response = app
             .clone()
@@ -2061,7 +2094,7 @@ mod tests {
     #[tokio::test]
     async fn login_generic_failure_success_logout_and_restart_clears_sessions() {
         let (dir, store, secret) = setup_store_with_operator().await;
-        let app = super::app_with_store(store.clone());
+        let app = super::app_with_store(store.clone(), crate::clock::Clocks::system());
 
         // Fetch login page to obtain CSRF cookie.
         let login_get = app
@@ -2180,7 +2213,8 @@ mod tests {
         drop(app);
         drop(store);
         let restarted_store = store::Store::open(dir.path()).await.unwrap();
-        let restarted_app = super::app_with_store(restarted_store.clone());
+        let restarted_app =
+            super::app_with_store(restarted_store.clone(), crate::clock::Clocks::system());
 
         let after_restart = restarted_app
             .clone()
@@ -2216,7 +2250,7 @@ mod tests {
         // Seed an earlier last_totp_step so we can use the current step cleanly.
         let now = super::unix_now();
         let current_code = super::operator::generate_totp(&secret, "admin", now);
-        let app = super::app_with_store(store.clone());
+        let app = super::app_with_store(store.clone(), crate::clock::Clocks::system());
 
         let login_get = app
             .clone()
@@ -2318,7 +2352,7 @@ mod tests {
         let hash = crate::operator::hash_password("correct-horse-battery-staple").unwrap();
         let secret = b"12345678901234567890";
         store.create_operator("admin", &hash, secret).await.unwrap();
-        let app = super::app_with_store(store.clone());
+        let app = super::app_with_store(store.clone(), crate::clock::Clocks::system());
 
         // Obtain CSRF cookie and sign in.
         let login_get = app

@@ -1,4 +1,5 @@
 use election_core::audit::ChainError;
+use election_core::session::SessionError;
 
 /// Errors from the store.
 #[derive(Debug, thiserror::Error)]
@@ -70,4 +71,24 @@ pub enum StoreError {
     DeviceState,
     #[error("license number is already used in this election")]
     DuplicateLicense,
+    #[error("start-up check failed: {check}: {detail}")]
+    StartupCheck { check: &'static str, detail: String },
+    #[error("{0}")]
+    SessionRule(#[from] SessionError),
+    #[error("the election is not open")]
+    ElectionNotOpen,
+    #[error("the position is not in a state that allows this")]
+    PositionState,
+    #[error("another position is unfinished")]
+    AnotherPositionUnfinished,
+    #[error("a position needs at least two nominees to be voted on")]
+    NotEnoughNominees,
+    #[error("only a position with exactly one nominee is unopposed")]
+    NotUnopposed,
+    #[error("there is no such unfinished session")]
+    SessionNotFound,
+    #[error("the session is suspended")]
+    SessionSuspended,
+    #[error("the session is not suspended")]
+    SessionNotSuspended,
 }

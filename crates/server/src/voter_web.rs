@@ -1148,7 +1148,7 @@ mod tests {
     #[tokio::test]
     async fn match_has_no_oracle_refuses_draft_closed_and_rate_limits() {
         let (_dir, store, eid, _) = seed_store_with_voter().await;
-        let app = app_with_store(store.clone());
+        let app = app_with_store(store.clone(), crate::clock::Clocks::system());
 
         // Draft election refuses enrollment.
         let (csrf_cookie, csrf_token) = get_csrf(&app).await;
@@ -1242,7 +1242,7 @@ mod tests {
     async fn confirm_stages_edits_without_db_write_and_pin_lockout_survives_reopen() {
         let (dir, store, eid, _) = seed_store_with_voter().await;
         store.start_registration(eid).await.unwrap();
-        let app = app_with_store(store.clone());
+        let app = app_with_store(store.clone(), crate::clock::Clocks::system());
         let (csrf_cookie, csrf_token) = get_csrf(&app).await;
 
         // 1. Match LIC-100.
@@ -1381,7 +1381,7 @@ mod tests {
         drop(app);
         drop(store);
         let reopened_store = Store::open(dir.path()).await.unwrap();
-        let reopened_app = app_with_store(reopened_store);
+        let reopened_app = app_with_store(reopened_store, crate::clock::Clocks::system());
         let sixth = reopened_app
             .oneshot(
                 Request::post("/vote/unlock")
@@ -1399,7 +1399,7 @@ mod tests {
     async fn enrollment_checkpoint() {
         let (_dir, store, eid, totp_secret) = seed_store_with_voter().await;
         store.start_registration(eid).await.unwrap();
-        let app = app_with_store(store.clone());
+        let app = app_with_store(store.clone(), crate::clock::Clocks::system());
 
         // Sign in as operator.
         let (csrf_cookie, csrf_token) = get_csrf(&app).await;

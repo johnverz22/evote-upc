@@ -7,6 +7,7 @@
 //! separate read-only pool. Migrations are embedded in the binary.
 
 mod error;
+mod sessions;
 mod writer;
 
 use std::path::Path;
@@ -18,6 +19,7 @@ use sqlx::{
 };
 
 pub use error::StoreError;
+pub use sessions::{CloseTrigger, SessionRecord, StartedSession, StartupReport};
 use roll::{ReferenceData, Voter};
 use writer::WriterHandle;
 
@@ -1413,5 +1415,7 @@ fn options(path: &Path, foreign_keys: bool) -> SqliteConnectOptions {
         .disable_statement_logging()
 }
 
+#[cfg(test)]
+mod session_tests;
 #[cfg(test)]
 mod tests;

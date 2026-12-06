@@ -1,8 +1,11 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Context;
 use election_core::audit::sha256_hex;
+use server::clock::Clocks;
+use server::controller::SessionController;
 use store::Store;
 
 #[tokio::main]
@@ -19,16 +22,12 @@ async fn main() -> anyhow::Result<()> {
 
     let data_dir =
         PathBuf::from(std::env::var("EVOTE_DATA_DIR").unwrap_or_else(|_| "data".to_owned()));
-    let store = Store::open(&data_dir)
+    // Refuse to run on a damaged database or a tampered audit log. The error
+    // names the failed check; the operator then uses the cold spare.
+    let (store, report) = Store::open_checked(&data_dir)
         .await
-        .with_context(|| format!("cannot open the databases in {}", data_dir.display()))?;
-
-    // Refuse to run on a tampered audit log.
-    let verified = store
-        .verify_audit_chain()
-        .await
-        .context("the audit log failed verification")?;
-    tracing::info!(entries = verified, "audit chain verified");
+        .with_context(|| format!("cannot start from the databases in {}", data_dir.display()))?;
+    tracing::info!(entries = report.audit_entries, "start-up checks passed");
 
     match std::env::args().nth(1).as_deref() {
         None => {}
@@ -51,6 +50,18 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("cannot record the start in the audit log")?;
 
+    store
+        .append_audit(
+            "system",
+            "startup_checks",
+            &format!(
+                "integrity_main=ok; foreign_keys_main=ok; integrity_ballots=ok; audit_chain=ok; audit_entries={}",
+                report.audit_entries
+            ),
+        )
+        .await
+        .context("cannot record the start-up checks in the audit log")?;
+
     // The venue serves on port 80; development defaults to an unprivileged local port.
     let addr = std::env::var("EVOTE_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
     let _socket_addr: SocketAddr = addr
@@ -61,15 +72,45 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("cannot listen on {addr}"))?;
     tracing::info!(%addr, "listening");
 
+    let backup_dir = std::env::var_os("EVOTE_BACKUP_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let controller = SessionController::configured(store, Clocks::system(), backup_dir, Some(report));
+    drive(controller.clone());
+
     axum::serve(
         listener,
-        server::app_with_store(store).into_make_service_with_connect_info::<SocketAddr>(),
+        server::app_with_controller(controller)
+            .into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await?;
     Ok(())
+}
+
+/// Runs the time-driven session work for as long as the server lives.
+fn drive(controller: SessionController) {
+    let ticker = controller.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            interval.tick().await;
+            if let Err(error) = ticker.tick().await {
+                tracing::warn!(%error, "session tick failed; retrying");
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            interval.tick().await;
+            if let Err(error) = controller.watchdog().await {
+                tracing::warn!(%error, "clock watchdog failed");
+            }
+        }
+    });
 }
 
 fn binary_hash() -> std::io::Result<String> {
