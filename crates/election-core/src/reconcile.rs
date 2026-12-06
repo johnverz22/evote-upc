@@ -29,9 +29,15 @@ pub enum R1 {
     Pass,
     /// More ballots than participation rows: `ballots - participation` ballots
     /// have no receipt (the `D` of plan 9.2).
-    UnreceiptedBallots { participation: u64, ballots: u64 },
+    UnreceiptedBallots {
+        participation: u64,
+        ballots: u64,
+    },
     /// More participation rows than ballots: receipts exist without a ballot.
-    MissingBallots { participation: u64, ballots: u64 },
+    MissingBallots {
+        participation: u64,
+        ballots: u64,
+    },
 }
 
 /// R1 over the two counts of one session.

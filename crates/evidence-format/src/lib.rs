@@ -473,12 +473,21 @@ mod tests {
             ("roll_hash", edit(|b| b.roll_hash = hex_of('9', 64))),
             ("registered_count", edit(|b| b.registered_count += 1)),
             ("candidates", edit(|b| b.candidates[0].nominee_id += 1)),
-            ("candidate name", edit(|b| b.candidates[0].display_name.push('x'))),
-            ("counts.participation", edit(|b| b.counts.participation += 1)),
+            (
+                "candidate name",
+                edit(|b| b.candidates[0].display_name.push('x')),
+            ),
+            (
+                "counts.participation",
+                edit(|b| b.counts.participation += 1),
+            ),
             ("counts.ballots", edit(|b| b.counts.ballots += 1)),
             ("counts.spool", edit(|b| b.counts.spool += 1)),
             ("counts.receipts", edit(|b| b.counts.receipts += 1)),
-            ("tally.votes", edit(|b| *b.tally.votes.get_mut(&7).unwrap() += 1)),
+            (
+                "tally.votes",
+                edit(|b| *b.tally.votes.get_mut(&7).unwrap() += 1),
+            ),
             ("tally.abstain", edit(|b| b.tally.abstain += 1)),
             ("tally.invalid", edit(|b| b.tally.invalid += 1)),
             (
@@ -488,12 +497,27 @@ mod tests {
                 }),
             ),
             ("merkle_root", edit(|b| b.merkle_root = hex_of('9', 64))),
-            ("ballot hash", edit(|b| b.ballots[0].inclusion_hash = hex_of('0', 64))),
-            ("ballot payload", edit(|b| b.ballots[0].sealed_payload = hex_of('c', 608))),
+            (
+                "ballot hash",
+                edit(|b| b.ballots[0].inclusion_hash = hex_of('0', 64)),
+            ),
+            (
+                "ballot payload",
+                edit(|b| b.ballots[0].sealed_payload = hex_of('c', 608)),
+            ),
             ("ballot removed", edit(|b| drop(b.ballots.pop()))),
-            ("audit.first_prev_hash", edit(|b| b.audit.first_prev_hash = hex_of('9', 64))),
-            ("audit entry detail", edit(|b| b.audit.entries[0].detail.push('x'))),
-            ("audit.head_hash", edit(|b| b.audit.head_hash = hex_of('9', 64))),
+            (
+                "audit.first_prev_hash",
+                edit(|b| b.audit.first_prev_hash = hex_of('9', 64)),
+            ),
+            (
+                "audit entry detail",
+                edit(|b| b.audit.entries[0].detail.push('x')),
+            ),
+            (
+                "audit.head_hash",
+                edit(|b| b.audit.head_hash = hex_of('9', 64)),
+            ),
             ("binary_hash", edit(|b| b.binary_hash = hex_of('9', 64))),
             (
                 "election_key_fingerprint",
@@ -507,7 +531,11 @@ mod tests {
         for (name, edit) in &edits {
             let mut body = sample();
             edit(&mut body);
-            assert_ne!(body.signing_bytes(), base, "editing {name} must change the bytes");
+            assert_ne!(
+                body.signing_bytes(),
+                base,
+                "editing {name} must change the bytes"
+            );
         }
     }
 
@@ -565,7 +593,11 @@ mod tests {
         assert_eq!(package.check_shape(), Err(ShapeError::BadHex("signature")));
     }
 
-    fn collect_keys(value: &serde_json::Value, skip_children_of: &[&str], out: &mut BTreeSet<String>) {
+    fn collect_keys(
+        value: &serde_json::Value,
+        skip_children_of: &[&str],
+        out: &mut BTreeSet<String>,
+    ) {
         match value {
             serde_json::Value::Object(map) => {
                 for (key, child) in map {

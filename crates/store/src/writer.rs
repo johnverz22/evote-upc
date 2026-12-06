@@ -2508,7 +2508,9 @@ async fn open_election(
     // kept in `settings` and never logged. It is not the signing key.
     let mut stamp_key = [0_u8; 32];
     getrandom::fill(&mut stamp_key).map_err(|_| {
-        StoreError::Io(std::io::Error::other("the operating system random source failed"))
+        StoreError::Io(std::io::Error::other(
+            "the operating system random source failed",
+        ))
     })?;
     sqlx::query("INSERT INTO settings (key, value) VALUES (?, ?)")
         .bind(stamp_key_setting(election_id))
@@ -2584,11 +2586,8 @@ async fn record_participation(
             keys.insert(entry.position_session_id, key);
             key
         };
-        let receipt_stamp = election_core::ballot::receipt_stamp(
-            &key,
-            entry.voter_id,
-            entry.position_session_id,
-        );
+        let receipt_stamp =
+            election_core::ballot::receipt_stamp(&key, entry.voter_id, entry.position_session_id);
         let inserted = sqlx::query(
             "INSERT INTO participation (voter_id, position_session_id, receipt_stamp)
              VALUES (?, ?, ?)

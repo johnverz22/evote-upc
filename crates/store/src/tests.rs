@@ -403,6 +403,7 @@ async fn main_db_has_every_planned_table() {
             "devices",
             "districts",
             "elections",
+            "evidence_packages",
             "license_levels",
             "nominees",
             "operator",

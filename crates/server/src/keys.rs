@@ -123,7 +123,10 @@ pub fn write_backup_key(output_dir: &Path, passphrase: &str) -> anyhow::Result<S
     let encrypted = encrypt_with_passphrase(secret.expose_secret().as_bytes(), passphrase)?;
 
     fs::write(output_dir.join("backup.key.age"), encrypted)?;
-    fs::write(output_dir.join("backup.recipient"), format!("{recipient}\n"))?;
+    fs::write(
+        output_dir.join("backup.recipient"),
+        format!("{recipient}\n"),
+    )?;
     Ok(sha256_hex(recipient.as_bytes()))
 }
 
@@ -302,8 +305,11 @@ mod tests {
             passphrase,
         )
         .unwrap();
-        let identity: age::x25519::Identity =
-            std::str::from_utf8(&secret).unwrap().trim().parse().unwrap();
+        let identity: age::x25519::Identity = std::str::from_utf8(&secret)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         let recipient: age::x25519::Recipient = recipient_text.trim().parse().unwrap();
         assert_eq!(identity.to_public().to_string(), recipient.to_string());
 
@@ -344,8 +350,13 @@ mod tests {
     fn backup_key_can_be_added_to_an_existing_key_set() {
         let dir = tempfile::tempdir().unwrap();
         let (election_seed, signing_seed) = ([1_u8; 32], [2_u8; 32]);
-        write_key_bundle(dir.path(), "invented-usb-passphrase", election_seed, signing_seed)
-            .unwrap();
+        write_key_bundle(
+            dir.path(),
+            "invented-usb-passphrase",
+            election_seed,
+            signing_seed,
+        )
+        .unwrap();
         assert!(!dir.path().join("backup.recipient").exists());
         let fingerprint = write_backup_key(dir.path(), "invented-usb-passphrase").unwrap();
         let recipient = fs::read_to_string(dir.path().join("backup.recipient")).unwrap();
@@ -365,16 +376,19 @@ mod tests {
             .unwrap();
         let signing_hex = fs::read_to_string(usb_dir.path().join("signing.pub")).unwrap();
         let signing = parse_public_key_hex(&signing_hex).unwrap();
-        let signing_fp = store.import_signing_public_key(eid, &signing).await.unwrap();
+        let signing_fp = store
+            .import_signing_public_key(eid, &signing)
+            .await
+            .unwrap();
         assert_eq!(signing_fp, summary.signing_fingerprint);
 
         let recipient_text = fs::read_to_string(usb_dir.path().join("backup.recipient")).unwrap();
         let recipient = parse_backup_recipient(&recipient_text).unwrap();
-        let backup_fp = store.import_backup_recipient(eid, &recipient).await.unwrap();
+        let backup_fp = store
+            .import_backup_recipient(eid, &recipient)
+            .await
+            .unwrap();
         assert_eq!(backup_fp, summary.backup_fingerprint);
-        assert_eq!(
-            store.backup_recipient(eid).await.unwrap(),
-            Some(recipient)
-        );
+        assert_eq!(store.backup_recipient(eid).await.unwrap(), Some(recipient));
     }
 }

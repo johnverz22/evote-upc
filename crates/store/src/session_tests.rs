@@ -463,12 +463,11 @@ async fn opening_an_election_makes_one_stamp_key_and_nothing_logs_it() {
     let store = Store::open(dir.path()).await.unwrap();
     let (election, _) = open_election(&store).await;
     let mut conn = raw(dir.path()).await;
-    let rows: Vec<(String,)> =
-        sqlx::query_as("SELECT value FROM settings WHERE key = ?")
-            .bind(format!("stamp_key_{election}"))
-            .fetch_all(&mut conn)
-            .await
-            .unwrap();
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = ?")
+        .bind(format!("stamp_key_{election}"))
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 1);
     let key = &rows[0].0;
     assert_eq!(key.len(), 64);
@@ -506,7 +505,10 @@ async fn participation_is_recorded_once_and_a_retry_gets_the_same_stamp() {
         position_session_id: started.session_id,
     };
 
-    assert_eq!(store.participation_count(started.session_id).await.unwrap(), 0);
+    assert_eq!(
+        store.participation_count(started.session_id).await.unwrap(),
+        0
+    );
     let first_try = store.record_participation(vec![entry]).await.unwrap();
     assert_eq!(first_try.len(), 1);
     assert!(first_try[0].newly_recorded);
@@ -517,7 +519,10 @@ async fn participation_is_recorded_once_and_a_retry_gets_the_same_stamp() {
     let retry = store.record_participation(vec![entry]).await.unwrap();
     assert!(!retry[0].newly_recorded);
     assert_eq!(retry[0].receipt_stamp, first_try[0].receipt_stamp);
-    assert_eq!(store.participation_count(started.session_id).await.unwrap(), 1);
+    assert_eq!(
+        store.participation_count(started.session_id).await.unwrap(),
+        1
+    );
     assert_eq!(store.turnout(started.session_id).await.unwrap(), 1);
     assert_eq!(store.ballot_count(started.session_id).await.unwrap(), 0);
 }
@@ -546,7 +551,10 @@ async fn an_unknown_session_records_nothing() {
         Err(StoreError::InvalidReference(_))
     ));
     // The whole group rolled back, including the good entry.
-    assert_eq!(store.participation_count(started.session_id).await.unwrap(), 0);
+    assert_eq!(
+        store.participation_count(started.session_id).await.unwrap(),
+        0
+    );
 }
 
 #[tokio::test]
@@ -561,12 +569,11 @@ async fn participation_rows_still_carry_no_time_or_order_and_stay_append_only() 
             .unwrap();
     let names: Vec<&str> = columns.iter().map(|(n,)| n.as_str()).collect();
     assert_eq!(names, ["voter_id", "position_session_id", "receipt_stamp"]);
-    let (without_rowid,): (i64,) = sqlx::query_as(
-        "SELECT wr FROM pragma_table_list('participation')",
-    )
-    .fetch_one(&mut conn)
-    .await
-    .unwrap();
+    let (without_rowid,): (i64,) =
+        sqlx::query_as("SELECT wr FROM pragma_table_list('participation')")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
     assert_eq!(without_rowid, 1);
     let index: Vec<(String,)> = sqlx::query_as(
         "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'participation_by_session'",
@@ -584,11 +591,17 @@ async fn signing_key_and_backup_recipient_are_imported_once() {
     let (election, _) = open_election(&store).await;
 
     let key = [9_u8; 32];
-    let fingerprint = store.import_signing_public_key(election, &key).await.unwrap();
+    let fingerprint = store
+        .import_signing_public_key(election, &key)
+        .await
+        .unwrap();
     assert_eq!(fingerprint, election_core::audit::sha256_hex(&key));
     // The same key again is accepted and adds nothing.
     assert_eq!(
-        store.import_signing_public_key(election, &key).await.unwrap(),
+        store
+            .import_signing_public_key(election, &key)
+            .await
+            .unwrap(),
         fingerprint
     );
     assert!(matches!(
@@ -605,17 +618,26 @@ async fn signing_key_and_backup_recipient_are_imported_once() {
     );
 
     let recipient = format!("age1{}", "q".repeat(58));
-    let recipient_fp = store.import_backup_recipient(election, &recipient).await.unwrap();
-    assert_eq!(recipient_fp, election_core::audit::sha256_hex(recipient.as_bytes()));
+    let recipient_fp = store
+        .import_backup_recipient(election, &recipient)
+        .await
+        .unwrap();
+    assert_eq!(
+        recipient_fp,
+        election_core::audit::sha256_hex(recipient.as_bytes())
+    );
     assert_eq!(
         store.backup_recipient(election).await.unwrap(),
         Some(recipient.clone())
     );
     for bad in ["not-a-key", "age1abc!", ""] {
-        assert!(matches!(
-            store.import_backup_recipient(election, bad).await,
-            Err(StoreError::InvalidReference(_))
-        ), "{bad}");
+        assert!(
+            matches!(
+                store.import_backup_recipient(election, bad).await,
+                Err(StoreError::InvalidReference(_))
+            ),
+            "{bad}"
+        );
     }
     assert!(matches!(
         store.import_signing_public_key(9999, &key).await,
@@ -628,11 +650,12 @@ async fn signing_key_and_backup_recipient_are_imported_once() {
         ("signing_public_key_imported", &fingerprint),
         ("backup_recipient_imported", &recipient_fp),
     ] {
-        let details: Vec<(String,)> = sqlx::query_as("SELECT detail FROM audit_log WHERE action = ?")
-            .bind(action)
-            .fetch_all(&mut conn)
-            .await
-            .unwrap();
+        let details: Vec<(String,)> =
+            sqlx::query_as("SELECT detail FROM audit_log WHERE action = ?")
+                .bind(action)
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
         assert_eq!(details.len(), 1, "{action}");
         assert!(details[0].0.contains(fp.as_str()));
         assert!(!details[0].0.contains(&"09".repeat(32)));
@@ -646,7 +669,10 @@ async fn imported_key_settings_are_write_once() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     let (election, _) = open_election(&store).await;
-    store.import_signing_public_key(election, &[9_u8; 32]).await.unwrap();
+    store
+        .import_signing_public_key(election, &[9_u8; 32])
+        .await
+        .unwrap();
     let mut conn = raw(dir.path()).await;
     let key = format!("signing_public_key_{election}");
     assert!(

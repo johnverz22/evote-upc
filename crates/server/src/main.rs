@@ -40,7 +40,9 @@ async fn main() -> anyhow::Result<()> {
         None => {}
         Some("operator-init") => return operator_init(&store).await,
         Some(other) => {
-            anyhow::bail!("unknown command {other:?}; valid commands are operator-init, keygen and backup-keygen")
+            anyhow::bail!(
+                "unknown command {other:?}; valid commands are operator-init, keygen and backup-keygen"
+            )
         }
     }
 
