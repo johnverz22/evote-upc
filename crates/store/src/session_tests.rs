@@ -2601,3 +2601,225 @@ async fn evidence_facts_are_refused_for_an_open_or_unknown_session() {
     ));
     assert!(store.evidence_facts(session + 50).await.is_err());
 }
+
+// ---- M7.2 group 2: R4 acknowledgement, publish check, R5 note ---------------
+
+/// A closed, sealed session whose one participant R4 flags (no active device).
+async fn closed_sealed_flagged(dir: &Path) -> (Store, i64) {
+    use election_core::ballot::Choice;
+    let (store, session, _) = started_first_session(dir).await;
+    let voter = only_voter(dir).await;
+    seed_session(dir, &store, session, &[Choice::Abstain], &[voter]).await;
+    store
+        .close_session(session, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    store.seal_session_ballots(session).await.unwrap();
+    (store, session)
+}
+
+async fn entries_of(store: &Store, action: &str) -> Vec<String> {
+    store
+        .recent_audit(100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.action == action)
+        .map(|e| e.detail)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_clean_session_may_publish_without_an_acknowledgement() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = closed_sealed(dir.path(), &[], &[]).await;
+    let check = store
+        .publish_check(session, SpoolState::EMPTY)
+        .await
+        .unwrap();
+    assert!(check.allowed);
+    assert!(!check.r4_acknowledged, "nothing was flagged to acknowledge");
+    assert_eq!(reconciliation_entries(&store).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_r4_flag_blocks_publish_until_acknowledged_with_a_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = closed_sealed_flagged(dir.path()).await;
+
+    let blocked = store
+        .publish_check(session, SpoolState::EMPTY)
+        .await
+        .unwrap();
+    assert!(!blocked.allowed);
+    assert!(!blocked.r4_acknowledged);
+    assert!(blocked.reconciliation.allows_tally());
+
+    for empty in ["", "   \n"] {
+        assert!(matches!(
+            store
+                .acknowledge_r4(session, "operator", empty, SpoolState::EMPTY)
+                .await,
+            Err(StoreError::InvalidReference(_))
+        ));
+    }
+    assert!(entries_of(&store, "r4_acknowledged").await.is_empty());
+
+    let flags = store
+        .acknowledge_r4(
+            session,
+            "operator",
+            "  voter enrolled late, paper roll checked  ",
+            SpoolState::EMPTY,
+        )
+        .await
+        .unwrap();
+    assert_eq!(flags, 1);
+    let acks = entries_of(&store, "r4_acknowledged").await;
+    assert_eq!(
+        acks,
+        vec![format!(
+            "session={session}; flags=1; reason=voter enrolled late, paper roll checked"
+        )]
+    );
+
+    let allowed = store
+        .publish_check(session, SpoolState::EMPTY)
+        .await
+        .unwrap();
+    assert!(allowed.allowed);
+    assert!(allowed.r4_acknowledged);
+}
+
+#[tokio::test]
+async fn an_acknowledgement_only_counts_for_the_flag_count_it_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = closed_sealed_flagged(dir.path()).await;
+    store
+        .acknowledge_r4(session, "operator", "checked", SpoolState::EMPTY)
+        .await
+        .unwrap();
+    assert!(store.r4_acknowledged(session, 1).await.unwrap());
+    assert!(!store.r4_acknowledged(session, 2).await.unwrap());
+    assert!(!store.r4_acknowledged(session + 1, 1).await.unwrap());
+}
+
+#[tokio::test]
+async fn nothing_to_acknowledge_on_a_clean_session_and_nothing_on_an_open_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = closed_sealed(dir.path(), &[], &[]).await;
+    assert!(matches!(
+        store
+            .acknowledge_r4(session, "operator", "why not", SpoolState::EMPTY)
+            .await,
+        Err(StoreError::InvalidReference(_))
+    ));
+    assert!(matches!(
+        store
+            .acknowledge_r4(session + 99, "operator", "why not", SpoolState::EMPTY)
+            .await,
+        Err(StoreError::InvalidReference(_))
+    ));
+    assert!(entries_of(&store, "r4_acknowledged").await.is_empty());
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, open_session, _) = started_first_session(dir.path()).await;
+    assert!(matches!(
+        store
+            .acknowledge_r4(open_session, "operator", "too early", SpoolState::EMPTY)
+            .await,
+        Err(StoreError::InvalidReference(_))
+    ));
+    assert!(matches!(
+        store.record_r5_note(open_session, "operator", "too early").await,
+        Err(StoreError::InvalidReference(_))
+    ));
+}
+
+#[tokio::test]
+async fn an_acknowledgement_never_overrides_a_failed_integrity_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = closed_sealed_flagged(dir.path()).await;
+    store
+        .acknowledge_r4(session, "operator", "checked", SpoolState::EMPTY)
+        .await
+        .unwrap();
+    let mut conn = ballots_conn(dir.path()).await;
+    conn.execute("DROP TRIGGER ballots_no_update")
+        .await
+        .unwrap();
+    conn.execute("UPDATE ballots SET sealed_payload = x'00'")
+        .await
+        .unwrap();
+    let check = store
+        .publish_check(session, SpoolState::EMPTY)
+        .await
+        .unwrap();
+    assert!(check.r4_acknowledged);
+    assert!(!check.allowed);
+    assert!(!check.reconciliation.allows_tally());
+
+    // A spool leftover blocks as well, on a session that is otherwise sound.
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = closed_sealed(dir.path(), &[], &[]).await;
+    let check = store
+        .publish_check(
+            session,
+            SpoolState {
+                segments_remaining: 1,
+                spooled_not_committed: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!check.allowed);
+}
+
+#[tokio::test]
+async fn each_publish_check_runs_the_checks_again_and_leaves_one_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = closed_sealed(dir.path(), &[], &[]).await;
+    for expected in 1..=3 {
+        store
+            .publish_check(session, SpoolState::EMPTY)
+            .await
+            .unwrap();
+        assert_eq!(reconciliation_entries(&store).await.len(), expected);
+    }
+}
+
+#[tokio::test]
+async fn an_r5_note_is_recorded_listed_and_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = closed_sealed(dir.path(), &[], &[]).await;
+    assert!(store.r5_notes(session).await.unwrap().is_empty());
+    store
+        .record_r5_note(session, "operator", "  paper count matched the report  ")
+        .await
+        .unwrap();
+    store
+        .record_r5_note(session, "operator", "witness signed")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.r5_notes(session).await.unwrap(),
+        vec![
+            "paper count matched the report".to_owned(),
+            "witness signed".to_owned()
+        ]
+    );
+    assert!(store.r5_notes(session + 1).await.unwrap().is_empty());
+
+    let before = audit_len(&store).await;
+    for bad in [String::new(), "   ".to_owned(), "x".repeat(R5_NOTE_MAX_CHARS + 1)] {
+        assert!(matches!(
+            store.record_r5_note(session, "operator", &bad).await,
+            Err(StoreError::InvalidReference(_))
+        ));
+    }
+    store
+        .record_r5_note(session, "operator", &"x".repeat(R5_NOTE_MAX_CHARS))
+        .await
+        .unwrap();
+    assert_eq!(audit_len(&store).await, before + 1);
+}

@@ -118,6 +118,20 @@ impl SpoolState {
     };
 }
 
+/// The longest R5 note, in characters.
+pub const R5_NOTE_MAX_CHARS: usize = 500;
+
+/// The result of the check made inside publish (M7 decision 13).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublishCheck {
+    /// The run made just now.
+    pub reconciliation: election_core::reconcile::Reconciliation,
+    /// An R4 flag exists and an acknowledgement was given for this flag count.
+    pub r4_acknowledged: bool,
+    /// Publication may proceed.
+    pub allowed: bool,
+}
+
 /// The open or suspended session. All times are informational wall-clock text.
 #[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub struct SessionRecord {
@@ -524,6 +538,166 @@ impl Store {
             .append_audit("system", "reconciliation", &detail)
             .await?;
         Ok(result)
+    }
+
+    /// Records the operator's typed acknowledgement of an R4 flag (M7 decision
+    /// 8). It re-runs R1 to R4 first and refuses unless R4 is flagged now, so
+    /// an acknowledgement always names the flag count it was given for
+    /// (`flags=N` in the `r4_acknowledged` entry). If the count later changes,
+    /// the acknowledgement no longer counts and a new one is needed. The entry
+    /// holds the count and the reason only, never a voter.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidReference`] for an unknown, open or voided session,
+    /// an empty reason, or an R4 that does not flag anything; otherwise a
+    /// database error.
+    pub async fn acknowledge_r4(
+        &self,
+        session_id: i64,
+        actor: &str,
+        reason: &str,
+        spool: SpoolState,
+    ) -> Result<usize, StoreError> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(StoreError::InvalidReference(
+                "an acknowledgement needs a reason".into(),
+            ));
+        }
+        self.require_closed_session(session_id).await?;
+        let run = self.reconcile_session(session_id, spool).await?;
+        let flags = run.audit_counts().1;
+        if flags == 0 {
+            return Err(StoreError::InvalidReference(
+                "reconciliation R4 flags nothing, so there is nothing to acknowledge".into(),
+            ));
+        }
+        self.writer
+            .append_audit(
+                actor,
+                "r4_acknowledged",
+                &format!("session={session_id}; flags={flags}; reason={reason}"),
+            )
+            .await?;
+        Ok(flags)
+    }
+
+    /// Whether an `r4_acknowledged` entry exists for this session that was
+    /// given for exactly `flags` flags.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn r4_acknowledged(&self, session_id: i64, flags: usize) -> Result<bool, StoreError> {
+        let prefix = format!("session={session_id}; flags={flags}; ");
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM audit_log
+             WHERE action = 'r4_acknowledged' AND substr(detail, 1, ?) = ?
+             LIMIT 1",
+        )
+        .bind(i64::try_from(prefix.len()).unwrap_or(i64::MAX))
+        .bind(&prefix)
+        .fetch_optional(&self.main_read)
+        .await?;
+        Ok(row.is_some())
+    }
+
+    /// The publish check (M7 decision 13): runs R1 to R4 again now, never
+    /// trusting an earlier run, and says whether publication may proceed. The
+    /// run writes its one `reconciliation` entry like any other.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the session does not exist or a read or the audit write fails.
+    /// A failed check is a result, not an error.
+    pub async fn publish_check(
+        &self,
+        session_id: i64,
+        spool: SpoolState,
+    ) -> Result<PublishCheck, StoreError> {
+        let reconciliation = self.reconcile_session(session_id, spool).await?;
+        let flags = reconciliation.audit_counts().1;
+        let r4_acknowledged = flags > 0 && self.r4_acknowledged(session_id, flags).await?;
+        let allowed = reconciliation.allows_publish(r4_acknowledged);
+        Ok(PublishCheck {
+            reconciliation,
+            r4_acknowledged,
+            allowed,
+        })
+    }
+
+    /// Records the optional R5 note typed after the event (the manual
+    /// check of the printed report). It does not gate anything.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidReference`] for an unknown or open session or a
+    /// note that is empty or longer than [`R5_NOTE_MAX_CHARS`]; otherwise a
+    /// database error.
+    pub async fn record_r5_note(
+        &self,
+        session_id: i64,
+        actor: &str,
+        note: &str,
+    ) -> Result<(), StoreError> {
+        let note = note.trim();
+        if note.is_empty() || note.chars().count() > R5_NOTE_MAX_CHARS {
+            return Err(StoreError::InvalidReference(format!(
+                "an R5 note is 1 to {R5_NOTE_MAX_CHARS} characters"
+            )));
+        }
+        self.require_closed_session(session_id).await?;
+        self.writer
+            .append_audit(
+                actor,
+                "r5_recorded",
+                &format!("session={session_id}; note={note}"),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The R5 notes recorded for a session, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn r5_notes(&self, session_id: i64) -> Result<Vec<String>, StoreError> {
+        let prefix = format!("session={session_id}; note=");
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT detail FROM audit_log
+             WHERE action = 'r5_recorded' AND substr(detail, 1, ?) = ?
+             ORDER BY id",
+        )
+        .bind(i64::try_from(prefix.len()).unwrap_or(i64::MAX))
+        .bind(&prefix)
+        .fetch_all(&self.main_read)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(detail,)| detail[prefix.len()..].to_owned())
+            .collect())
+    }
+
+    /// Refuses a session that does not exist, is still open or was voided.
+    async fn require_closed_session(&self, session_id: i64) -> Result<(), StoreError> {
+        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT closed_at, voided_at FROM position_sessions WHERE id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        match row {
+            None => Err(StoreError::InvalidReference("unknown session".into())),
+            Some((None, _)) => Err(StoreError::InvalidReference(
+                "the session is not closed".into(),
+            )),
+            Some((_, Some(_))) => Err(StoreError::InvalidReference(
+                "the session was voided".into(),
+            )),
+            Some((Some(_), None)) => Ok(()),
+        }
     }
 
     /// Reads what the evidence package of a closed session is built from.
