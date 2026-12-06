@@ -20,12 +20,9 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
-    "ISC",
     "Unicode-3.0",
     "Zlib",
     "CC0-1.0",
-    "MPL-2.0",
-    "0BSD",
 ]
 
 # Workspace crates are `publish = false` and carry no licence field.
@@ -36,6 +33,13 @@ ignore = true
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
+# Known duplicates that come from `age` (older base64 and thiserror 1.x) next to
+# the newer versions used by sqlx and our own crates. Remove when `age` catches up.
+skip = [
+    { crate = "base64@0.21.7", reason = "pulled in by age; sqlx uses 0.22" },
+    { crate = "thiserror@1.0.69", reason = "pulled in by age's i18n crates" },
+    { crate = "thiserror-impl@1.0.69", reason = "pulled in by age's i18n crates" },
+]
 
 [sources]
 unknown-registry = "deny"

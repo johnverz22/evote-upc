@@ -52,3 +52,22 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 debug = false
+
+# Unoptimized password hashing and curve code makes tests very slow (the age
+# fixture test took over 60 s in CI). Optimize only these crates in dev/test.
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
