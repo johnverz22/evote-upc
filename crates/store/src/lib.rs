@@ -77,8 +77,8 @@ pub struct SubmitItem {
 pub enum SubmitOutcome {
     /// Spooled and recorded, both durable. The stamp is the receipt's.
     Receipt { receipt_stamp: String },
-    /// The voter already has a participation row for this session; nothing was
-    /// spooled. (M6.5 refines this into the idempotent retry rules.)
+    /// The voter already has a participation row for this session, but the
+    /// supplied inclusion hash is not one of its existing session ballots.
     AlreadyVoted,
     /// The permit no longer allowed a commit; nothing was spooled.
     Closed,

@@ -306,8 +306,9 @@ Decisions (settled here so none of them blocks work; the two that were put to th
   - [x] Voter session ends and locks after the receipt (decision 13)
   - [x] Tests: in-scope voter gets a receipt and a participation row; out-of-scope, revoked or locked device, closed, voided and suspended sessions are refused and write nothing; a submit admitted before zero finishes inside the 10 s grace and one after is refused; the spool holds no voter data (decision 16); a failed `fdatasync` returns 503 and issues no receipt
 - [ ] M6.5 Idempotent submit; "already voted"; 503 with Retry-After
-  - [ ] Same code twice returns the same receipt and creates one ballot and one participation row; a different code from a voter with participation gets "already voted" and nothing is spooled; the retry rule of decision 8(c)
-  - [ ] Bounded channel and the 503 of decision 14; the browser retry reuses the code
+  - [x] Same code twice returns the same receipt and creates one spool record and one participation row; a different code from a voter with participation gets "already voted" and nothing is spooled
+  - [ ] Recovered retry rule of decision 8(c): only complete an unreceipted ballot when `D > 0`; refuse it when `D = 0` (M6.6 replay/counts)
+  - [x] Bounded channel and the 503 of decision 14; the browser retry reuses the code
   - [ ] Tests: repeated and concurrent submits yield one ballot and one participation; 200 parallel submits from distinct voters all succeed or get 503, never both a refusal and a row; a retry after a simulated crash (decision 8) completes with `D` falling by one; a retry from a voter without participation when `D = 0` is refused
 - [ ] M6.6 Batch writer: shuffled, at 20 or more and at close; WAL checkpoint
   - [ ] The batch writer of decision 10 and the spool replay (decision 15) in the slot M5.4 reserved, replacing the empty `replay_spool`

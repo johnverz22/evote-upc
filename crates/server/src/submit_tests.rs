@@ -39,6 +39,14 @@ impl store::SpoolFiles for FlakySpool {
             Ok(())
         }
     }
+
+    fn contains_inclusion_hash(
+        &mut self,
+        _session: i64,
+        _inclusion_hash: &[u8; 32],
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 struct Harness {
@@ -263,8 +271,24 @@ async fn an_eligible_voter_gets_a_receipt_and_is_locked_out_of_the_page() {
         "/vote/unlock"
     );
 
-    // Unlocking again and submitting a different code is "already voted";
-    // nothing more is spooled (M6.5 adds the retry rules).
+    // A retry with the same inclusion code returns the same stamp and does
+    // not add a second spool record.
+    let voter_again = h.unlock(&device, "4829").await;
+    let retry = h
+        .submit(&device, &voter_again, CODE, &sealed_hex("ee"))
+        .await;
+    assert_eq!(retry.status(), StatusCode::OK);
+    assert_eq!(
+        body_string(retry).await,
+        format!("{{\"receipt_stamp\":\"{stamp}\"}}")
+    );
+    assert_eq!(
+        std::fs::metadata(h.spool_segment(session)).unwrap().len(),
+        RECORD_LEN as u64
+    );
+
+    // A different code from the same voter is "already voted" and nothing
+    // more is spooled.
     let voter_again = h.unlock(&device, "4829").await;
     let again = h
         .submit(
@@ -280,6 +304,32 @@ async fn an_eligible_voter_gets_a_receipt_and_is_locked_out_of_the_page() {
         RECORD_LEN as u64
     );
     assert_eq!(h.store.participation_count(session).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_same_code_submits_create_one_receipt_and_one_record() {
+    let (h, eid) = Harness::new(seed_store_with_voter().await).await;
+    let device = h.enroll_ana().await;
+    let position = open_with_position(&h.store, eid).await;
+    let session = start_running(&h.controller, position).await;
+    let voter = h.unlock(&device, "4829").await;
+    let sealed = sealed_hex("cd");
+
+    let (first, second) = tokio::join!(
+        h.submit(&device, &voter, CODE, &sealed),
+        h.submit(&device, &voter, CODE, &sealed),
+    );
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::OK);
+    let first_body = body_string(first).await;
+    let second_body = body_string(second).await;
+    assert_eq!(first_body, second_body);
+    assert_eq!(h.store.participation_count(session).await.unwrap(), 1);
+    assert_eq!(h.store.ballot_count(session).await.unwrap(), 0);
+    assert_eq!(
+        std::fs::metadata(h.spool_segment(session)).unwrap().len(),
+        RECORD_LEN as u64
+    );
 }
 
 #[tokio::test]

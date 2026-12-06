@@ -598,12 +598,15 @@ mod submit {
 
     use super::*;
 
+    type SharedHashes = Arc<Mutex<std::collections::HashSet<(i64, [u8; 32])>>>;
+
     /// A spool that keeps nothing on disk, counts durable appends and can be
     /// told to fail them.
     #[derive(Clone, Default)]
     struct FakeSpool {
         appends: Arc<Mutex<Vec<(i64, usize)>>>,
         fail: Arc<AtomicBool>,
+        hashes: SharedHashes,
     }
 
     impl SpoolFiles for FakeSpool {
@@ -612,7 +615,26 @@ mod submit {
                 return Err(io::Error::other("injected fdatasync failure"));
             }
             self.appends.lock().unwrap().push((session, records.len()));
+            let mut hashes = self.hashes.lock().unwrap();
+            for bytes in records {
+                let decoded = decode(bytes);
+                if let Some(record) = decoded.records.first() {
+                    hashes.insert((session, record.inclusion_hash));
+                }
+            }
             Ok(())
+        }
+
+        fn contains_inclusion_hash(
+            &mut self,
+            session: i64,
+            inclusion_hash: &[u8; 32],
+        ) -> io::Result<bool> {
+            Ok(self
+                .hashes
+                .lock()
+                .unwrap()
+                .contains(&(session, *inclusion_hash)))
         }
     }
 
@@ -735,10 +757,15 @@ mod submit {
             .await
             .unwrap()
             .session_id;
-        store
+        let first = store
             .submit_ballot(item(voters[0], session, 1, true))
             .await
             .unwrap();
+        let same = store
+            .submit_ballot(item(voters[0], session, 1, true))
+            .await
+            .unwrap();
+        assert_eq!(same, first);
         let again = store
             .submit_ballot(item(voters[0], session, 2, true))
             .await
@@ -747,6 +774,29 @@ mod submit {
         let segment = dir.path().join(format!("spool/session-{session}/0.seg"));
         assert_eq!(std::fs::metadata(segment).unwrap().len(), RECORD_LEN as u64);
         assert_eq!(store.participation_count(session).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn same_code_submits_in_one_writer_group_share_one_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = FakeSpool::default();
+        let store = Store::open_with_spool(dir.path(), Box::new(spool.clone()))
+            .await
+            .unwrap();
+        let (position, voters) = election_with_voters(&store, 1).await;
+        let session = store
+            .start_session(position, Stage::One, 60)
+            .await
+            .unwrap()
+            .session_id;
+        let futures = (0..2).map(|_| store.submit_ballot(item(voters[0], session, 9, true)));
+        let outcomes = futures_join_all(futures).await;
+        let first = outcomes[0].as_ref().unwrap();
+        let second = outcomes[1].as_ref().unwrap();
+        assert_eq!(first, second);
+        assert!(matches!(first, SubmitOutcome::Receipt { .. }));
+        assert_eq!(store.participation_count(session).await.unwrap(), 1);
+        assert_eq!(*spool.appends.lock().unwrap(), vec![(session, 1)]);
     }
 
     #[tokio::test]
@@ -821,6 +871,32 @@ mod submit {
         assert_eq!(store.participation_count(session).await.unwrap(), 10);
         // One fdatasync for the whole group, carrying all ten records.
         assert_eq!(*spool.appends.lock().unwrap(), vec![(session, 10)]);
+    }
+
+    #[tokio::test]
+    async fn two_hundred_parallel_distinct_voters_never_get_a_refusal_with_a_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let (position, voters) = election_with_voters(&store, 200).await;
+        let session = store
+            .start_session(position, Stage::One, 60)
+            .await
+            .unwrap()
+            .session_id;
+        let outcomes = futures_join_all(voters.iter().enumerate().map(|(n, voter)| {
+            store.submit_ballot(item(*voter, session, u8::try_from(n).unwrap(), true))
+        }))
+        .await;
+        let mut receipts = 0_i64;
+        for outcome in outcomes {
+            match outcome {
+                Ok(SubmitOutcome::Receipt { .. }) => receipts += 1,
+                Err(StoreError::Busy) => {}
+                other => panic!("unexpected submit outcome: {other:?}"),
+            }
+        }
+        assert_eq!(store.participation_count(session).await.unwrap(), receipts);
+        assert!(receipts > 0);
     }
 
     /// `join_all` without a new dependency: poll every future on this task.

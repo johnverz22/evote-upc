@@ -234,7 +234,13 @@ impl WriterHandle {
         self.tx
             .try_send(Command::Submit { item, reply })
             .map_err(map_send_error)?;
-        response.await.map_err(|_| StoreError::WriterStopped)?
+        match tokio::time::timeout(std::time::Duration::from_secs(1), response).await {
+            Ok(result) => result.map_err(|_| StoreError::WriterStopped)?,
+            // The writer still owns the queued command and may complete it.
+            // The browser retries with the same inclusion code, which the
+            // writer recognizes from the durable spool.
+            Err(_) => Err(StoreError::Busy),
+        }
     }
 
     pub(crate) async fn append_audit(
@@ -2595,7 +2601,9 @@ async fn submit_group(
     let mut results: Vec<Option<Result<SubmitOutcome, StoreError>>> =
         group.iter().map(|_| None).collect();
     let mut admitted: Vec<usize> = Vec::new();
-    let mut seen: std::collections::HashSet<(i64, i64)> = std::collections::HashSet::new();
+    let mut seen: std::collections::HashMap<(i64, i64), ([u8; 32], usize)> =
+        std::collections::HashMap::new();
+    let mut same_request: Vec<Option<usize>> = vec![None; group.len()];
 
     for (index, (item, _)) in group.iter().enumerate() {
         if !(item.may_commit)() {
@@ -2603,27 +2611,75 @@ async fn submit_group(
             continue;
         }
         let key = (item.voter_id, item.position_session_id);
-        let already = if seen.insert(key) {
-            match has_participation(conn, item.voter_id, item.position_session_id).await {
-                Ok(found) => found,
+        if let Some((first_hash, first_index)) = seen.get(&key) {
+            if first_hash == &item.inclusion_hash {
+                same_request[index] = Some(*first_index);
+            } else {
+                results[index] = Some(Ok(SubmitOutcome::AlreadyVoted));
+            }
+            continue;
+        }
+        seen.insert(key, (item.inclusion_hash, index));
+        let already = match has_participation(conn, item.voter_id, item.position_session_id).await {
+            Ok(found) => found,
+            Err(error) => {
+                fail_group(&mut results, &admitted, &error.to_string());
+                results[index] = Some(Err(StoreError::SubmitFailed(error.to_string())));
+                break;
+            }
+        };
+        if already {
+            match spool.contains_inclusion_hash(item.position_session_id, &item.inclusion_hash) {
+                Ok(true) => {
+                    match participation_stamp(conn, item.voter_id, item.position_session_id).await {
+                        Ok(Some(receipt_stamp)) => {
+                            results[index] = Some(Ok(SubmitOutcome::Receipt { receipt_stamp }));
+                        }
+                        Ok(None) => results[index] = Some(Ok(SubmitOutcome::AlreadyVoted)),
+                        Err(error) => {
+                            results[index] = Some(Err(StoreError::SubmitFailed(error.to_string())));
+                            break;
+                        }
+                    }
+                }
+                Ok(false) => results[index] = Some(Ok(SubmitOutcome::AlreadyVoted)),
                 Err(error) => {
-                    fail_group(&mut results, &admitted, &error.to_string());
-                    results[index] = Some(Err(StoreError::SubmitFailed(error.to_string())));
+                    results[index] = Some(Err(StoreError::SubmitFailed(error.kind().to_string())));
                     break;
                 }
             }
         } else {
-            true
-        };
-        if already {
-            results[index] = Some(Ok(SubmitOutcome::AlreadyVoted));
-        } else {
-            admitted.push(index);
+            match spool.contains_inclusion_hash(item.position_session_id, &item.inclusion_hash) {
+                Ok(true) => {
+                    // The spool entry survived but participation did not. M6.6
+                    // recovery decides whether D permits completing this retry.
+                    results[index] = Some(Err(StoreError::SubmitFailed(
+                        "unreceipted spool record awaits recovery".into(),
+                    )));
+                }
+                Ok(false) => admitted.push(index),
+                Err(error) => {
+                    results[index] = Some(Err(StoreError::SubmitFailed(error.kind().to_string())));
+                    break;
+                }
+            }
         }
     }
 
     if !admitted.is_empty() {
         commit_admitted(conn, spool, &group, &admitted, &mut results).await;
+    }
+
+    for (index, first) in same_request.into_iter().enumerate() {
+        let Some(first) = first else { continue };
+        results[index] = Some(match results[first].as_ref() {
+            Some(Ok(SubmitOutcome::Receipt { receipt_stamp })) => Ok(SubmitOutcome::Receipt {
+                receipt_stamp: receipt_stamp.clone(),
+            }),
+            Some(Ok(SubmitOutcome::Closed)) => Ok(SubmitOutcome::Closed),
+            Some(Ok(SubmitOutcome::AlreadyVoted)) => Ok(SubmitOutcome::AlreadyVoted),
+            Some(Err(_)) | None => Err(StoreError::SubmitFailed("submit group failed".into())),
+        });
     }
 
     for ((_, reply), result) in group.into_iter().zip(results) {
@@ -2634,6 +2690,21 @@ async fn submit_group(
         });
         let _ = reply.send(result);
     }
+}
+
+async fn participation_stamp(
+    conn: &mut SqliteConnection,
+    voter_id: i64,
+    position_session_id: i64,
+) -> Result<Option<String>, StoreError> {
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT receipt_stamp FROM participation WHERE voter_id = ? AND position_session_id = ?",
+    )
+    .bind(voter_id)
+    .bind(position_session_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.map(|(stamp,)| stamp))
 }
 
 fn fail_group(

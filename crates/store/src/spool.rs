@@ -25,6 +25,15 @@ pub trait SpoolFiles: Send + 'static {
     ///
     /// Any I/O error, including a full disk or a failed sync.
     fn append_durable(&mut self, position_session_id: i64, records: &[Vec<u8>]) -> io::Result<()>;
+
+    /// Checks whether the session already contains an inclusion hash. This
+    /// lets the writer recognize a same-code retry without associating the
+    /// code with a voter in durable storage.
+    fn contains_inclusion_hash(
+        &mut self,
+        position_session_id: i64,
+        inclusion_hash: &[u8; 32],
+    ) -> io::Result<bool>;
 }
 
 /// The real spool under `EVOTE_DATA_DIR/spool`.
@@ -129,5 +138,42 @@ impl SpoolFiles for DiskSpool {
                 Err(error)
             }
         }
+    }
+
+    fn contains_inclusion_hash(
+        &mut self,
+        position_session_id: i64,
+        inclusion_hash: &[u8; 32],
+    ) -> io::Result<bool> {
+        let dir = self.session_dir(position_session_id);
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !name.ends_with(".seg") {
+                continue;
+            }
+            let bytes = fs::read(entry.path())?;
+            let decoded = election_core::spool::decode(&bytes);
+            if decoded.has_torn_tail(bytes.len()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "spool segment has an invalid tail",
+                ));
+            }
+            if decoded.records.iter().any(|record| {
+                record.position_session_id == position_session_id
+                    && &record.inclusion_hash == inclusion_hash
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
