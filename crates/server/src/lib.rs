@@ -194,6 +194,14 @@ fn router(state: AppState) -> Router {
             post(import_public_key),
         )
         .route(
+            "/operator/elections/{id}/signing-key",
+            post(import_signing_key),
+        )
+        .route(
+            "/operator/elections/{id}/backup-recipient",
+            post(import_backup_recipient),
+        )
+        .route(
             "/operator/elections/{id}/corrections",
             get(corrections_page),
         )
@@ -509,10 +517,16 @@ async fn election_page(State(store): State<Store>) -> Response {
                  <input name=public_key_hex placeholder=\"Election public key (64 hex)\" required>\
                  <input name=expected_fingerprint placeholder=\"Fingerprint (optional)\">\
                  <button>Import public key</button></form>\
+                 <form method=post action=\"/operator/elections/{}/signing-key\">\
+                 <input name=value placeholder=\"Signing public key, signing.pub (64 hex)\" required>\
+                 <button>Import signing key</button></form>\
+                 <form method=post action=\"/operator/elections/{}/backup-recipient\">\
+                 <input name=value placeholder=\"Backup recipient, backup.recipient (age1...)\" required>\
+                 <button>Import backup recipient</button></form>\
                  <form method=post action=\"/operator/elections/{}/open\">\
                  <input name=reason placeholder=\"Reason to open\" required>\
                  <button>Open election</button></form>",
-                e.id, e.id
+                e.id, e.id, e.id, e.id
             ),
             "open" => format!(
                 "<form method=post action=\"/operator/elections/{}/close\">\
@@ -816,6 +830,64 @@ async fn import_public_key(
     }
     match store.import_election_public_key(id, &key_bytes).await {
         Ok(_) => Redirect::to("/operator/elections").into_response(),
+        Err(error) => store_error_response(error, "/operator/elections"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ImportOnceKeyForm {
+    value: String,
+}
+
+fn key_imported_page(what: &str, fingerprint: &str) -> Response {
+    Html(format!(
+        "<p>{} imported. Fingerprint: <code>{}</code></p><a href=\"/operator/elections\">Back</a>",
+        escape_html(what),
+        escape_html(fingerprint)
+    ))
+    .into_response()
+}
+
+fn bad_key_response(error: &anyhow::Error) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Html(format!(
+            "<p>{}</p><a href=\"/operator/elections\">Back</a>",
+            escape_html(&error.to_string())
+        )),
+    )
+        .into_response()
+}
+
+/// Imports `signing.pub` once per election (M7 decision 6). Public material
+/// only; no private key ever reaches this route.
+async fn import_signing_key(
+    State(store): State<Store>,
+    Path(id): Path<i64>,
+    Form(form): Form<ImportOnceKeyForm>,
+) -> Response {
+    let key_bytes = match keys::parse_public_key_hex(form.value.trim()) {
+        Ok(k) => k,
+        Err(error) => return bad_key_response(&error),
+    };
+    match store.import_signing_public_key(id, &key_bytes).await {
+        Ok(fingerprint) => key_imported_page("Signing public key", &fingerprint),
+        Err(error) => store_error_response(error, "/operator/elections"),
+    }
+}
+
+/// Imports `backup.recipient` once per election (M7 decision 6).
+async fn import_backup_recipient(
+    State(store): State<Store>,
+    Path(id): Path<i64>,
+    Form(form): Form<ImportOnceKeyForm>,
+) -> Response {
+    let recipient = match keys::parse_backup_recipient(form.value.trim()) {
+        Ok(r) => r,
+        Err(error) => return bad_key_response(&error),
+    };
+    match store.import_backup_recipient(id, &recipient).await {
+        Ok(fingerprint) => key_imported_page("Backup recipient", &fingerprint),
         Err(error) => store_error_response(error, "/operator/elections"),
     }
 }
