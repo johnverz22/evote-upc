@@ -48,6 +48,67 @@ pub trait SpoolFiles: Send + 'static {
         let _ = position_session_id;
         Ok(Vec::new())
     }
+
+    /// The sessions that have spool files on disk, lowest id first. Replay at
+    /// start-up visits each one (M6 decision 15).
+    ///
+    /// The default is for test doubles that keep nothing.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error while listing the spool directory.
+    fn sessions(&mut self) -> io::Result<Vec<i64>> {
+        Ok(Vec::new())
+    }
+
+    /// Starts a batch (M6 decision 10): closes the session's current segment and
+    /// opens the next one, so new submits land in the new segment, then reads
+    /// every closed segment. A segment left behind by an earlier failed batch is
+    /// read again. Nothing is deleted yet.
+    ///
+    /// The default is for test doubles that keep nothing.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error. The spool is unchanged in content: nothing was deleted.
+    fn begin_batch(&mut self, position_session_id: i64) -> io::Result<SpoolBatch> {
+        let _ = position_session_id;
+        Ok(SpoolBatch::default())
+    }
+
+    /// Ends a batch: deletes its segments, then syncs the directory. The writer
+    /// calls it only after the ballots of the batch are committed to
+    /// `ballots.db`.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error. A segment that could not be deleted stays; replay drops
+    /// its records, which are already in `ballots.db` (`inclusion_hash` is
+    /// unique).
+    fn finish_batch(&mut self, position_session_id: i64, batch: &SpoolBatch) -> io::Result<()> {
+        let _ = (position_session_id, batch);
+        Ok(())
+    }
+}
+
+/// The closed segments of one session, read for a batch.
+#[derive(Debug, Default)]
+pub struct SpoolBatch {
+    /// Every whole record, in file order (submit order, so the writer shuffles
+    /// them before they reach `ballots.db`).
+    pub records: Vec<election_core::spool::SpoolRecord>,
+    /// Bytes after the last whole record of a segment: a write that a crash cut
+    /// off. Its submit was never answered, so it is dropped with the segment.
+    pub torn_bytes: usize,
+    segments: Vec<u64>,
+}
+
+impl SpoolBatch {
+    /// Whether the batch read any segment at all, even an empty or torn one.
+    #[must_use]
+    pub fn has_segments(&self) -> bool {
+        !self.segments.is_empty()
+    }
 }
 
 /// The real spool under `EVOTE_DATA_DIR/spool`.
@@ -218,5 +279,75 @@ impl SpoolFiles for DiskSpool {
         }
         Ok(hashes)
     }
+
+    fn sessions(&mut self) -> io::Result<Vec<i64>> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut sessions = Vec::new();
+        for entry in entries {
+            let name = entry?.file_name();
+            if let Some(id) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("session-"))
+                .and_then(|id| id.parse::<i64>().ok())
+            {
+                sessions.push(id);
+            }
+        }
+        sessions.sort_unstable();
+        Ok(sessions)
+    }
+
+    fn begin_batch(&mut self, position_session_id: i64) -> io::Result<SpoolBatch> {
+        let dir = self.session_dir(position_session_id);
+        let numbers = segment_numbers(&dir)?;
+        let Some(&highest) = numbers.last() else {
+            return Ok(SpoolBatch::default());
+        };
+        let mut closed: Vec<u64> = numbers
+            .iter()
+            .copied()
+            .filter(|&number| number != highest)
+            .collect();
+        let highest_len = fs::metadata(dir.join(format!("{highest}.seg")))?.len();
+        if highest_len > 0 {
+            // Close the current segment and open the next, durably, before
+            // anything is read: from here on, submits append to the new one.
+            let next = dir.join(format!("{}.seg", highest + 1));
+            let file = OpenOptions::new().create(true).append(true).open(&next)?;
+            file.sync_all()?;
+            sync_dir(&dir)?;
+            self.open.remove(&position_session_id);
+            closed.push(highest);
+        }
+        let mut batch = SpoolBatch::default();
+        for number in &closed {
+            let bytes = fs::read(dir.join(format!("{number}.seg")))?;
+            let decoded = election_core::spool::decode(&bytes);
+            batch.torn_bytes += bytes.len() - decoded.good_len;
+            batch.records.extend(decoded.records);
+        }
+        batch.segments = closed;
+        Ok(batch)
+    }
+
+    fn finish_batch(&mut self, position_session_id: i64, batch: &SpoolBatch) -> io::Result<()> {
+        if batch.segments.is_empty() {
+            return Ok(());
+        }
+        let dir = self.session_dir(position_session_id);
+        for number in &batch.segments {
+            match fs::remove_file(dir.join(format!("{number}.seg"))) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        sync_dir(&dir)
+    }
 }
+
 

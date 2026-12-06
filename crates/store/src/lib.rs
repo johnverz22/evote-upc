@@ -22,7 +22,7 @@ use sqlx::{
 pub use error::StoreError;
 use roll::{ReferenceData, Voter};
 pub use sessions::{CloseTrigger, SessionRecord, StartedSession, StartupReport};
-pub use spool::{DiskSpool, SpoolFiles};
+pub use spool::{DiskSpool, SpoolBatch, SpoolFiles};
 use writer::WriterHandle;
 
 /// File name of the main database inside the data directory.
@@ -130,6 +130,18 @@ impl BallotTotals {
     pub const fn unreceipted(&self) -> i64 {
         self.ballots - self.participation
     }
+}
+
+/// What replay did for one session at start-up (M6 decision 15). Counts only.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReplayedSession {
+    pub position_session_id: i64,
+    /// Spool records inserted into `ballots.db`.
+    pub moved: usize,
+    /// Spool records already in `ballots.db`, dropped.
+    pub dropped: usize,
+    /// `P` and `B` after the replay; `D` is [`BallotTotals::unreceipted`].
+    pub totals: BallotTotals,
 }
 
 /// Operator-configurable defaults stored in `settings`.
@@ -343,6 +355,22 @@ impl Store {
         data_dir: &Path,
         spool: Box<dyn SpoolFiles>,
     ) -> Result<Self, StoreError> {
+        Self::open_with_spool_seeded(data_dir, spool, None).await
+    }
+
+    /// Like [`Store::open_with_spool`] with the batch shuffle driven by a fixed
+    /// seed instead of the operating system. A test hook only: it makes the
+    /// shuffled order repeatable so a test can show it differs from submit
+    /// order. Production passes no seed (M6 decision 10).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::open`].
+    pub async fn open_with_spool_seeded(
+        data_dir: &Path,
+        spool: Box<dyn SpoolFiles>,
+        shuffle_seed: Option<u64>,
+    ) -> Result<Self, StoreError> {
         std::fs::create_dir_all(data_dir)?;
 
         let main_options = options(&data_dir.join(MAIN_DB), true);
@@ -373,7 +401,7 @@ impl Store {
         Ok(Self {
             main_read,
             ballots_read,
-            writer: WriterHandle::spawn(main_conn, ballots_conn, spool),
+            writer: WriterHandle::spawn(main_conn, ballots_conn, spool, shuffle_seed),
         })
     }
 

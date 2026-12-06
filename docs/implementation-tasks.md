@@ -310,10 +310,10 @@ Decisions (settled here so none of them blocks work; the two that were put to th
   - [x] Recovered retry rule of decision 8(c): only complete an unreceipted ballot when `D > 0`; refuse it when `D = 0` (M6.6 replay/counts)
   - [x] Bounded channel and the 503 of decision 14; the browser retry reuses the code
   - [x] Tests: repeated and concurrent submits yield one ballot and one participation; 200 parallel submits from distinct voters all succeed or get 503, never both a refusal and a row; a retry after a simulated crash (decision 8) completes with `D` falling by one; a retry from a voter without participation when `D = 0` is refused
-- [ ] M6.6 Batch writer: shuffled, at 20 or more and at close; WAL checkpoint
-  - [ ] The batch writer of decision 10 and the spool replay (decision 15) in the slot M5.4 reserved, replacing the empty `replay_spool`
-  - [ ] Close sequence: after the permits drain, the final batch runs, both WALs are checkpointed with `TRUNCATE`, one audit entry with the ballot and participation counts (no per-voter detail)
-  - [ ] Tests: no insert below 20 until close; at 20 or more the batch is shuffled (a fixed seed in the test hook shows order differs from submit order); the spool is truncated only after the ballot commit; a kill between spool and participation leaves `D > 0` and the audit entry says so; a kill mid-batch loses nothing and creates no duplicate (`inclusion_hash` is unique)
+- [x] M6.6 Batch writer: shuffled, at 20 or more and at close; WAL checkpoint
+  - [x] The batch writer of decision 10 and the spool replay (decision 15) in the slot M5.4 reserved, replacing the empty `replay_spool`
+  - [x] Close sequence: after the permits drain, the final batch runs, both WALs are checkpointed with `TRUNCATE`, one audit entry with the ballot and participation counts (no per-voter detail)
+  - [x] Tests: no insert below 20 until close; at 20 or more the batch is shuffled (a fixed seed in the test hook shows order differs from submit order); the spool is truncated only after the ballot commit; a kill between spool and participation leaves `D > 0` and the audit entry says so; a kill mid-batch loses nothing and creates no duplicate (`inclusion_hash` is unique)
 - [ ] M6.7 Receipt as text and QR; auto-lock
   - [ ] Receipt page of decision 12 with the vendored QR encoder (local, no network); Save and Print hints; the page clears the code and payload from memory and `sessionStorage`
   - [ ] Lock timer: a few seconds after display the page redirects to `/vote/unlock`; reload after submit cannot show `/vote` (decision 13)

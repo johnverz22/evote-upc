@@ -597,6 +597,8 @@ mod submit {
     use election_core::spool::{RECORD_LEN, decode};
 
     use super::*;
+    use crate::{BallotTotals, DiskSpool, SpoolBatch};
+    use sqlx::Connection;
 
     type SharedHashes = Arc<Mutex<std::collections::HashSet<(i64, [u8; 32])>>>;
 
@@ -1014,6 +1016,407 @@ mod submit {
         }
         assert_eq!(store.participation_count(session).await.unwrap(), receipts);
         assert!(receipts > 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // M6.6: batch writer, replay and the close sequence
+    // -----------------------------------------------------------------------
+
+    /// A real spool whose segment deletion can be made to fail, to show that
+    /// the spool is cleared only after the ballots are committed.
+    struct DeleteFails {
+        inner: DiskSpool,
+        fail: Arc<AtomicBool>,
+    }
+
+    impl SpoolFiles for DeleteFails {
+        fn append_durable(&mut self, session: i64, records: &[Vec<u8>]) -> io::Result<()> {
+            self.inner.append_durable(session, records)
+        }
+
+        fn contains_inclusion_hash(
+            &mut self,
+            session: i64,
+            inclusion_hash: &[u8; 32],
+        ) -> io::Result<bool> {
+            self.inner.contains_inclusion_hash(session, inclusion_hash)
+        }
+
+        fn hashes(&mut self, session: i64) -> io::Result<Vec<[u8; 32]>> {
+            self.inner.hashes(session)
+        }
+
+        fn sessions(&mut self) -> io::Result<Vec<i64>> {
+            self.inner.sessions()
+        }
+
+        fn begin_batch(&mut self, session: i64) -> io::Result<SpoolBatch> {
+            self.inner.begin_batch(session)
+        }
+
+        fn finish_batch(&mut self, session: i64, batch: &SpoolBatch) -> io::Result<()> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(io::Error::other("injected delete failure"));
+            }
+            self.inner.finish_batch(session, batch)
+        }
+    }
+
+    /// The `.seg` files a session still has, by name.
+    fn segments(dir: &Path, session: i64) -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir.join(format!("spool/session-{session}")))
+                .map(|entries| {
+                    entries
+                        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                        .filter(|name| name.ends_with(".seg"))
+                        .collect()
+                })
+                .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// Spool records still waiting for the session, read from its segments.
+    fn spooled(dir: &Path, session: i64) -> usize {
+        segments(dir, session)
+            .iter()
+            .map(|name| {
+                let bytes =
+                    std::fs::read(dir.join(format!("spool/session-{session}/{name}"))).unwrap();
+                decode(&bytes).records.len()
+            })
+            .sum()
+    }
+
+    /// Waits until the writer has finished everything queued before this call,
+    /// including a batch that runs right after a group commit. An empty
+    /// participation group is a writer command that writes nothing.
+    async fn barrier(store: &Store) {
+        store.record_participation(Vec::new()).await.unwrap();
+    }
+
+    async fn open_session_with_voters(store: &Store, voters: usize) -> (i64, Vec<i64>) {
+        let (position, voters) = election_with_voters(store, voters).await;
+        let session = store
+            .start_session(position, Stage::One, 60)
+            .await
+            .unwrap()
+            .session_id;
+        (session, voters)
+    }
+
+    async fn insert_ballot_directly(dir: &Path, session: i64, hash: [u8; 32]) {
+        let mut conn = SqliteConnectOptions::new()
+            .filename(dir.join(crate::BALLOTS_DB))
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO ballots (id, position_session_id, sealed_payload, inclusion_hash)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind([7_u8; 16].as_slice())
+        .bind(session)
+        .bind(vec![1_u8; SEALED_LEN])
+        .bind(hash.as_slice())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nothing_reaches_ballots_db_below_twenty_until_the_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let (session, voters) = open_session_with_voters(&store, 19).await;
+        for (n, voter) in voters.iter().enumerate() {
+            let outcome = store
+                .submit_ballot(item(*voter, session, u8::try_from(n).unwrap(), true))
+                .await
+                .unwrap();
+            assert!(matches!(outcome, SubmitOutcome::Receipt { .. }));
+        }
+        assert_eq!(store.ballot_count(session).await.unwrap(), 0);
+        assert_eq!(spooled(dir.path(), session), 19);
+
+        // The close runs the final batch, however few ballots wait.
+        let totals = store.finish_session_ballots(session).await.unwrap();
+        assert_eq!(
+            totals,
+            BallotTotals {
+                participation: 19,
+                ballots: 19
+            }
+        );
+        assert_eq!(store.ballot_count(session).await.unwrap(), 19);
+        assert_eq!(spooled(dir.path(), session), 0);
+    }
+
+    #[tokio::test]
+    async fn at_twenty_the_batch_runs_shuffled_and_the_spool_keeps_taking_submits() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = DiskSpool::new(dir.path().join("spool"));
+        let store = Store::open_with_spool_seeded(dir.path(), Box::new(spool), Some(42))
+            .await
+            .unwrap();
+        let (session, voters) = open_session_with_voters(&store, 25).await;
+        for (n, voter) in voters.iter().enumerate().take(19) {
+            store
+                .submit_ballot(item(*voter, session, u8::try_from(n).unwrap(), true))
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.ballot_count(session).await.unwrap(), 0);
+
+        // The twentieth waiting ballot starts the batch.
+        store
+            .submit_ballot(item(voters[19], session, 19, true))
+            .await
+            .unwrap();
+        barrier(&store).await;
+        assert_eq!(store.ballot_count(session).await.unwrap(), 20);
+        assert_eq!(spooled(dir.path(), session), 0);
+        assert_eq!(segments(dir.path(), session), vec!["1.seg".to_owned()]);
+
+        // The ballots got their ids in shuffled order: the hash behind the k-th
+        // id the seeded generator hands out is the k-th record of the shuffle,
+        // and that order is not submit order.
+        let mut shuffle = crate::writer::Shuffle::Seeded(42);
+        let submit_order: Vec<u8> = (0..20).collect();
+        let mut shuffled = submit_order.clone();
+        shuffle.shuffle(&mut shuffled).unwrap();
+        assert_ne!(shuffled, submit_order);
+        for expected in shuffled {
+            let id = shuffle.ballot_id().unwrap();
+            let (hash,): (Vec<u8>,) =
+                sqlx::query_as("SELECT inclusion_hash FROM ballots WHERE id = ?")
+                    .bind(id.as_slice())
+                    .fetch_one(&store.ballots_read)
+                    .await
+                    .unwrap();
+            assert_eq!(hash, vec![expected; 32]);
+        }
+
+        // Submits after the batch land in the next segment and wait.
+        for (n, voter) in voters.iter().enumerate().skip(20) {
+            store
+                .submit_ballot(item(*voter, session, u8::try_from(n).unwrap(), true))
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.ballot_count(session).await.unwrap(), 20);
+        assert_eq!(spooled(dir.path(), session), 5);
+        assert_eq!(store.participation_count(session).await.unwrap(), 25);
+    }
+
+    #[tokio::test]
+    async fn the_spool_is_cleared_only_after_the_ballots_are_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let fail = Arc::new(AtomicBool::new(true));
+        let spool = DeleteFails {
+            inner: DiskSpool::new(dir.path().join("spool")),
+            fail: Arc::clone(&fail),
+        };
+        let store = Store::open_with_spool(dir.path(), Box::new(spool))
+            .await
+            .unwrap();
+        let (session, voters) = open_session_with_voters(&store, 20).await;
+        for (n, voter) in voters.iter().enumerate() {
+            store
+                .submit_ballot(item(*voter, session, u8::try_from(n).unwrap(), true))
+                .await
+                .unwrap();
+        }
+        barrier(&store).await;
+        // The batch committed 20 ballots, then could not delete the segment: a
+        // kill at that point. Both copies exist and nothing is counted twice.
+        assert_eq!(store.ballot_count(session).await.unwrap(), 20);
+        assert_eq!(spooled(dir.path(), session), 20);
+
+        // Replay drops the records that are already in ballots.db.
+        fail.store(false, Ordering::SeqCst);
+        let replayed = store.replay_spool().await.unwrap();
+        assert_eq!(replayed.len(), 1);
+        assert_eq!((replayed[0].moved, replayed[0].dropped), (0, 20));
+        assert_eq!(replayed[0].totals.unreceipted(), 0);
+        assert_eq!(store.ballot_count(session).await.unwrap(), 20);
+        assert_eq!(spooled(dir.path(), session), 0);
+    }
+
+    #[tokio::test]
+    async fn a_kill_mid_batch_loses_nothing_and_creates_no_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let (session, voters) = open_session_with_voters(&store, 3).await;
+        for (n, voter) in voters.iter().enumerate() {
+            store
+                .submit_ballot(item(*voter, session, u8::try_from(n).unwrap(), true))
+                .await
+                .unwrap();
+        }
+        // One ballot of the segment is already in ballots.db, as after a batch
+        // that committed and was killed before it deleted the segment.
+        insert_ballot_directly(dir.path(), session, [1; 32]).await;
+
+        let replayed = store.replay_spool().await.unwrap();
+        assert_eq!((replayed[0].moved, replayed[0].dropped), (2, 1));
+        assert_eq!(store.ballot_count(session).await.unwrap(), 3);
+        assert_eq!(store.participation_count(session).await.unwrap(), 3);
+        assert_eq!(replayed[0].totals.unreceipted(), 0);
+        assert_eq!(spooled(dir.path(), session), 0);
+
+        // Replaying again has nothing to do and logs nothing new.
+        let entries = store.audit_entries().await.unwrap().len();
+        assert!(store.replay_spool().await.unwrap().is_empty());
+        assert_eq!(store.audit_entries().await.unwrap().len(), entries);
+    }
+
+    #[tokio::test]
+    async fn a_kill_between_spool_and_participation_leaves_d_above_zero_and_the_retry_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let (session, voters) = open_session_with_voters(&store, 4).await;
+        for (n, voter) in voters.iter().enumerate().take(3) {
+            store
+                .submit_ballot(item(*voter, session, u8::try_from(n).unwrap(), true))
+                .await
+                .unwrap();
+        }
+        // The fourth voter's record reached the spool and the process died
+        // before the participation commit: a durable record and no row.
+        let orphan = election_core::spool::encode(session, &[99; 32], &[0x5a; SEALED_LEN]);
+        let segment = dir.path().join(format!("spool/session-{session}/0.seg"));
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(segment)
+            .unwrap();
+        std::io::Write::write_all(&mut file, &orphan).unwrap();
+        drop(file);
+
+        let replayed = store.replay_spool().await.unwrap();
+        assert_eq!(
+            replayed[0].totals,
+            BallotTotals {
+                participation: 3,
+                ballots: 4
+            }
+        );
+        assert_eq!(replayed[0].totals.unreceipted(), 1);
+        let entry = store
+            .audit_entries()
+            .await
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find(|entry| entry.action == "spool_replayed")
+            .unwrap();
+        assert!(entry.detail.contains("unreceipted=1"), "{}", entry.detail);
+        assert!(entry.detail.contains("participation=3"), "{}", entry.detail);
+        assert!(entry.detail.contains("ballots=4"), "{}", entry.detail);
+
+        // The fourth voter retries with the same code: D falls by one, there
+        // is no second ballot, and the receipt comes back.
+        let completed = store
+            .submit_ballot(item(voters[3], session, 99, true))
+            .await
+            .unwrap();
+        assert!(matches!(completed, SubmitOutcome::Receipt { .. }));
+        assert_eq!(store.participation_count(session).await.unwrap(), 4);
+        assert_eq!(store.ballot_count(session).await.unwrap(), 4);
+        let totals = store.finish_session_ballots(session).await.unwrap();
+        assert_eq!(totals.unreceipted(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_torn_tail_is_ignored_and_dropped_with_its_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let (session, voters) = open_session_with_voters(&store, 2).await;
+        for (n, voter) in voters.iter().enumerate() {
+            store
+                .submit_ballot(item(*voter, session, u8::try_from(n).unwrap(), true))
+                .await
+                .unwrap();
+        }
+        // A write cut off by the crash: half a record at the end.
+        let partial = election_core::spool::encode(session, &[77; 32], &[0x11; SEALED_LEN]);
+        let segment = dir.path().join(format!("spool/session-{session}/0.seg"));
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(segment)
+            .unwrap();
+        std::io::Write::write_all(&mut file, &partial[..RECORD_LEN / 2]).unwrap();
+        drop(file);
+
+        let replayed = store.replay_spool().await.unwrap();
+        assert_eq!(replayed[0].moved, 2);
+        assert_eq!(replayed[0].totals.unreceipted(), 0);
+        assert_eq!(spooled(dir.path(), session), 0);
+        let entry = store
+            .audit_entries()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.action == "spool_replayed")
+            .unwrap();
+        assert!(
+            entry
+                .detail
+                .contains(&format!("torn_bytes={}", RECORD_LEN / 2)),
+            "{}",
+            entry.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn the_close_sequence_batches_audits_counts_and_truncates_both_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let (session, voters) = open_session_with_voters(&store, 5).await;
+        for (n, voter) in voters.iter().enumerate() {
+            store
+                .submit_ballot(item(*voter, session, u8::try_from(n).unwrap(), true))
+                .await
+                .unwrap();
+        }
+        let totals = store.finish_session_ballots(session).await.unwrap();
+        assert_eq!(
+            totals,
+            BallotTotals {
+                participation: 5,
+                ballots: 5
+            }
+        );
+        assert_eq!(store.ballot_count(session).await.unwrap(), 5);
+        assert_eq!(spooled(dir.path(), session), 0);
+
+        // One entry, counts only: no voter, device, code or choice.
+        let entries: Vec<_> = store
+            .audit_entries()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.action == "session_ballots_committed")
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].detail,
+            format!("session_id={session}; participation=5; ballots=5; unreceipted=0")
+        );
+        assert!(store.verify_audit_chain().await.is_ok());
+
+        // Both write-ahead logs were truncated.
+        for name in ["main.db-wal", "ballots.db-wal"] {
+            let len = std::fs::metadata(dir.path().join(name)).map_or(0, |meta| meta.len());
+            assert_eq!(len, 0, "{name} was not truncated");
+        }
+
+        // Repeating the close is safe: nothing moves twice.
+        let again = store.finish_session_ballots(session).await.unwrap();
+        assert_eq!(again, totals);
+        assert_eq!(store.ballot_count(session).await.unwrap(), 5);
     }
 
     /// `join_all` without a new dependency: poll every future on this task.

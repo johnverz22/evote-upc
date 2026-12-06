@@ -434,6 +434,40 @@ async fn a_closed_session_refuses_submit_without_writing() {
 }
 
 #[tokio::test]
+async fn closing_the_session_moves_the_spooled_ballots_into_ballots_db() {
+    let (h, eid) = Harness::new(seed_store_with_voter().await).await;
+    let device = h.enroll_ana().await;
+    let position = open_with_position(&h.store, eid).await;
+    let session = start_running(&h.controller, position).await;
+    let voter = h.unlock(&device, "4829").await;
+    let res = h.submit(&device, &voter, CODE, &sealed_hex("cd")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    // One waiting ballot is below the batch threshold of 20.
+    assert_eq!(h.store.ballot_count(session).await.unwrap(), 0);
+
+    // The permit is released, so the close needs no grace: the session closes
+    // and the final batch follows.
+    h.controller.close_now(session).await.unwrap();
+    h.controller.tick().await.unwrap();
+
+    assert_eq!(h.store.ballot_count(session).await.unwrap(), 1);
+    assert_eq!(h.store.participation_count(session).await.unwrap(), 1);
+    assert!(!h.spool_segment(session).exists());
+    let committed = h
+        .store
+        .recent_audit(5)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.action == "session_ballots_committed")
+        .unwrap();
+    assert_eq!(
+        committed.detail,
+        format!("session_id={session}; participation=1; ballots=1; unreceipted=0")
+    );
+}
+
+#[tokio::test]
 async fn a_suspended_session_refuses_submit_without_writing() {
     let (h, eid) = Harness::new(seed_store_with_voter().await).await;
     let device = h.enroll_ana().await;

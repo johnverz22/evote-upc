@@ -305,6 +305,9 @@ struct Inner {
     transitions: tokio::sync::Mutex<()>,
     gate: StartupGate,
     watchdog: Mutex<Watchdog>,
+    /// Sessions that are closed but whose final batch has not finished (M6.6).
+    /// Retried by every `tick`; the replay at the next start covers a crash.
+    final_batches: Mutex<Vec<i64>>,
 }
 
 /// Cheap to clone; all clones drive the same session.
@@ -325,14 +328,6 @@ async fn detached<T: Send + 'static>(
     tokio::spawn(transition)
         .await
         .map_err(|_| StoreError::WriterStopped)?
-}
-
-/// Replays spooled ballots that were durable but not yet committed when the
-/// process stopped. Empty until M6.6; it is called here so the order of the
-/// recovery step (suspend, then replay) is fixed now.
-#[allow(clippy::unused_async)]
-async fn replay_spool(_store: &Store) -> Result<(), StoreError> {
-    Ok(())
 }
 
 impl SessionController {
@@ -358,6 +353,7 @@ impl SessionController {
                 transitions: tokio::sync::Mutex::new(()),
                 gate: StartupGate::new(backup_dir, report),
                 watchdog: Mutex::new(Watchdog::default()),
+                final_batches: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -520,7 +516,10 @@ impl SessionController {
                     Some(record.id)
                 }
             };
-            replay_spool(&this.inner.store).await?;
+            // Spooled ballots that were durable but not yet committed when the
+            // process stopped move to ballots.db now, after the sessions are
+            // suspended and before the listener binds (M6 decision 15).
+            this.inner.store.replay_spool().await?;
             Ok(Recovery {
                 newly_suspended,
                 waiting_session,
@@ -787,6 +786,18 @@ impl SessionController {
                 }
                 state.active = None;
                 state.refresh(now);
+                drop(state);
+                lock(&this.inner.final_batches).push(session_id);
+            }
+            // The permits have drained and the session is closed: move its last
+            // ballots into ballots.db, checkpoint both logs and audit the
+            // counts. A failure keeps the session queued for the next tick.
+            let pending = std::mem::take(&mut *lock(&this.inner.final_batches));
+            for (done, session_id) in pending.iter().enumerate() {
+                if let Err(error) = this.inner.store.finish_session_ballots(*session_id).await {
+                    lock(&this.inner.final_batches).extend(pending[done..].iter().copied());
+                    return Err(error.into());
+                }
             }
             Ok(())
         })
@@ -1202,7 +1213,9 @@ mod tests {
         assert!(store.verify_audit_chain().await.is_ok());
         let actions = audit_actions(&store).await;
         assert!(actions.iter().any(|a| a == "session_resumed"));
-        assert_eq!(actions[0], "session_closed");
+        // The close sequence ends with one counts-only entry (M6.6).
+        assert_eq!(actions[0], "session_ballots_committed");
+        assert_eq!(actions[1], "session_closed");
     }
 
     #[tokio::test]

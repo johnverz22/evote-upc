@@ -202,6 +202,36 @@ impl Store {
         self.writer.submit_ballot(item).await
     }
 
+    /// The final step of a closed session (M6.6): moves every ballot still in
+    /// the spool into `ballots.db`, writes one audit entry with the counts, and
+    /// checkpoints both write-ahead logs with `TRUNCATE`. Call it once the
+    /// session's permits have drained and it is closed. Safe to repeat.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Busy`] when the writer queue is full, otherwise a spool or
+    /// database error. The ballots stay safe in the spool and the next replay
+    /// or call moves them.
+    pub async fn finish_session_ballots(
+        &self,
+        session_id: i64,
+    ) -> Result<crate::BallotTotals, StoreError> {
+        self.writer.finish_ballots(session_id).await
+    }
+
+    /// Replays the spool before the listener binds (M6 decision 15): for every
+    /// session with spool files, moves the records that are not in `ballots.db`
+    /// there, drops those that are, and writes one audit entry per session with
+    /// counts only. Returns what it did.
+    ///
+    /// # Errors
+    ///
+    /// A spool or database error. Nothing is lost: records leave the spool only
+    /// after their ballots are committed.
+    pub async fn replay_spool(&self) -> Result<Vec<crate::ReplayedSession>, StoreError> {
+        self.writer.replay_spool().await
+    }
+
     /// The time of the newest audit entry.
     pub async fn last_audit_time(&self) -> Result<Option<String>, StoreError> {
         let row: Option<(String,)> =

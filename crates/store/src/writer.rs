@@ -18,15 +18,18 @@ use std::collections::{HashMap, HashSet};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    AdminSettings, BallotTotals, ElectionScope, ParticipationEntry, ParticipationOutcome, PinAttemptResult,
-    PositionInput, SpoolFiles, StagedCorrection, StoreError, StoredVoter, SubmitItem,
-    SubmitOutcome,
+    AdminSettings, BallotTotals, ElectionScope, ParticipationEntry, ParticipationOutcome,
+    PinAttemptResult, PositionInput, ReplayedSession, SpoolFiles, StagedCorrection, StoreError,
+    StoredVoter, SubmitItem, SubmitOutcome,
 };
 
 const QUEUE_CAPACITY: usize = 256;
 /// The most submits one group commit takes: one `fdatasync` and one SQLite
 /// transaction for up to this many voters (M6 decision 7).
 const MAX_SUBMIT_GROUP: usize = 64;
+/// A session's waiting ballots move into `ballots.db` once this many are in the
+/// spool (M6 decision 10). Below it they wait for the close.
+const BATCH_AT: usize = 20;
 
 enum Command {
     Session(SessionCommand),
@@ -170,6 +173,13 @@ enum Command {
         settings: AdminSettings,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
+    FinishBallots {
+        position_session_id: i64,
+        reply: oneshot::Sender<Result<BallotTotals, StoreError>>,
+    },
+    ReplaySpool {
+        reply: oneshot::Sender<Result<Vec<ReplayedSession>, StoreError>>,
+    },
     RecordParticipation {
         entries: Vec<ParticipationEntry>,
         reply: oneshot::Sender<Result<Vec<ParticipationOutcome>, StoreError>>,
@@ -226,10 +236,34 @@ impl WriterHandle {
         conn: SqliteConnection,
         ballots_conn: SqliteConnection,
         spool: Box<dyn SpoolFiles>,
+        shuffle_seed: Option<u64>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
-        tokio::spawn(run(conn, BallotSide::new(ballots_conn, spool), rx));
+        let shuffle = shuffle_seed.map_or(Shuffle::Os, Shuffle::Seeded);
+        tokio::spawn(run(conn, BallotSide::new(ballots_conn, spool, shuffle), rx));
         Self { tx }
+    }
+
+    pub(crate) async fn finish_ballots(
+        &self,
+        position_session_id: i64,
+    ) -> Result<BallotTotals, StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::FinishBallots {
+                position_session_id,
+                reply,
+            })
+            .map_err(map_send_error)?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
+    }
+
+    pub(crate) async fn replay_spool(&self) -> Result<Vec<ReplayedSession>, StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::ReplaySpool { reply })
+            .map_err(map_send_error)?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
     }
 
     pub(crate) async fn submit_ballot(
@@ -724,6 +758,17 @@ async fn run(mut conn: SqliteConnection, mut side: BallotSide, mut rx: mpsc::Rec
                     }
                 }
                 submit_group(&mut conn, &mut side, group).await;
+            }
+            Command::FinishBallots {
+                position_session_id,
+                reply,
+            } => {
+                let result = finish_ballots(&mut conn, &mut side, position_session_id).await;
+                let _ = reply.send(result);
+            }
+            Command::ReplaySpool { reply } => {
+                let result = replay_spool(&mut conn, &mut side).await;
+                let _ = reply.send(result);
             }
             Command::CreateElection {
                 name,
@@ -2587,11 +2632,79 @@ type SubmitReply = oneshot::Sender<Result<SubmitOutcome, StoreError>>;
 struct BallotSide {
     conn: SqliteConnection,
     spool: Box<dyn SpoolFiles>,
+    shuffle: Shuffle,
+    /// Spool records waiting per session, kept so a group commit does not have
+    /// to read the spool to know whether a batch is due.
+    waiting: HashMap<i64, usize>,
 }
 
 impl BallotSide {
-    fn new(conn: SqliteConnection, spool: Box<dyn SpoolFiles>) -> Self {
-        Self { conn, spool }
+    fn new(conn: SqliteConnection, spool: Box<dyn SpoolFiles>, shuffle: Shuffle) -> Self {
+        Self {
+            conn,
+            spool,
+            shuffle,
+            waiting: HashMap::new(),
+        }
+    }
+}
+
+/// Where the batch writer gets its randomness (M6 decision 10).
+pub(crate) enum Shuffle {
+    /// The operating system's random source: production.
+    Os,
+    /// A fixed seed: the test hook of [`crate::Store::open_with_spool_seeded`].
+    /// Not a security measure.
+    Seeded(u64),
+}
+
+impl Shuffle {
+    fn fill(&mut self, bytes: &mut [u8]) -> Result<(), StoreError> {
+        match self {
+            Self::Os => getrandom::fill(bytes)
+                .map_err(|_| StoreError::SpoolFailed("no operating system randomness".into())),
+            Self::Seeded(state) => {
+                for chunk in bytes.chunks_mut(8) {
+                    // SplitMix64: enough to make a test order repeatable.
+                    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                    let mut z = *state;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    let word = (z ^ (z >> 31)).to_be_bytes();
+                    chunk.copy_from_slice(&word[..chunk.len()]);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// A uniform number below `bound` (`bound > 0`), without modulo bias.
+    fn below(&mut self, bound: u64) -> Result<u64, StoreError> {
+        let zone = u64::MAX - (u64::MAX % bound);
+        loop {
+            let mut word = [0_u8; 8];
+            self.fill(&mut word)?;
+            let value = u64::from_be_bytes(word);
+            if value < zone {
+                return Ok(value % bound);
+            }
+        }
+    }
+
+    /// Fisher-Yates.
+    pub(crate) fn shuffle<T>(&mut self, items: &mut [T]) -> Result<(), StoreError> {
+        for upper in (1..items.len()).rev() {
+            let pick = self.below(upper as u64 + 1)?;
+            items.swap(upper, usize::try_from(pick).unwrap_or(0));
+        }
+        Ok(())
+    }
+
+    /// A random 16-byte ballot id.
+    pub(crate) fn ballot_id(&mut self) -> Result<[u8; 16], StoreError> {
+        let mut id = [0_u8; 16];
+        self.fill(&mut id)?;
+        Ok(id)
     }
 }
 
@@ -2817,6 +2930,10 @@ async fn submit_group(
         });
     }
 
+    let touched: std::collections::BTreeSet<i64> = admitted
+        .iter()
+        .map(|&index| group[index].0.position_session_id)
+        .collect();
     for ((_, reply), result) in group.into_iter().zip(results) {
         let result = result.unwrap_or_else(|| {
             Err(StoreError::SubmitFailed(
@@ -2825,6 +2942,188 @@ async fn submit_group(
         });
         let _ = reply.send(result);
     }
+
+    // The receipts are out. A due batch runs now; if it fails, the records stay
+    // in the spool and the count stays above the threshold, so the next group
+    // tries again, and the close and the replay run it as well.
+    for session_id in touched {
+        if waiting_count(side, session_id) >= BATCH_AT {
+            let _ = run_batch(side, session_id).await;
+        }
+    }
+}
+
+/// How many records the session has waiting in the spool, read from disk once.
+fn waiting_count(side: &mut BallotSide, position_session_id: i64) -> usize {
+    if let Some(count) = side.waiting.get(&position_session_id) {
+        return *count;
+    }
+    let count = side
+        .spool
+        .hashes(position_session_id)
+        .map_or(0, |hashes| hashes.len());
+    side.waiting.insert(position_session_id, count);
+    count
+}
+
+/// What one batch did.
+struct BatchOutcome {
+    /// Records inserted into `ballots.db`.
+    moved: usize,
+    /// Records already there, dropped.
+    dropped: usize,
+    /// Bytes of a torn write that went with the deleted segments.
+    torn_bytes: usize,
+    /// Whether the spool had any segment to read.
+    had_work: bool,
+}
+
+/// Moves a session's spooled ballots into `ballots.db` (M6 decision 10):
+///
+/// 1. the spool closes the current segment and opens the next, so submits keep
+///    landing in the new one, and reads the closed segments;
+/// 2. the records are shuffled with a CSPRNG and inserted with random 16-byte
+///    ids in one `ballots.db` transaction (`inclusion_hash` is unique, so a
+///    record that is already there is dropped, not duplicated);
+/// 3. only after that commit are the segments deleted.
+///
+/// A failure before the commit leaves the spool as it was. A failure after it
+/// leaves the segments, which the next batch or replay drops record by record.
+async fn run_batch(
+    side: &mut BallotSide,
+    position_session_id: i64,
+) -> Result<BatchOutcome, StoreError> {
+    let batch = side
+        .spool
+        .begin_batch(position_session_id)
+        .map_err(|error| spool_error(&error))?;
+    let mut records = batch.records.clone();
+    side.shuffle.shuffle(&mut records)?;
+    let mut ids = Vec::with_capacity(records.len());
+    for _ in &records {
+        ids.push(side.shuffle.ballot_id()?);
+    }
+    let mut moved = 0_usize;
+    if !records.is_empty() {
+        let mut tx = side.conn.begin().await?;
+        for (record, id) in records.iter().zip(&ids) {
+            let inserted = sqlx::query(
+                "INSERT INTO ballots (id, position_session_id, sealed_payload, inclusion_hash)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT (inclusion_hash) DO NOTHING",
+            )
+            .bind(id.as_slice())
+            .bind(record.position_session_id)
+            .bind(record.sealed_payload.as_slice())
+            .bind(record.inclusion_hash.as_slice())
+            .execute(&mut *tx)
+            .await?;
+            moved += usize::try_from(inserted.rows_affected()).unwrap_or(0);
+        }
+        tx.commit().await?;
+    }
+    side.spool
+        .finish_batch(position_session_id, &batch)
+        .map_err(|error| spool_error(&error))?;
+    let remaining = side
+        .spool
+        .hashes(position_session_id)
+        .map_err(|error| spool_error(&error))?
+        .len();
+    side.waiting.insert(position_session_id, remaining);
+    Ok(BatchOutcome {
+        moved,
+        dropped: records.len() - moved,
+        torn_bytes: batch.torn_bytes,
+        had_work: batch.has_segments() || !records.is_empty(),
+    })
+}
+
+/// Truncates a write-ahead log. A reader that is still open can keep it busy for
+/// a moment; the writer waits a little and then leaves it, because SQLite
+/// truncates it at a later checkpoint anyway.
+async fn checkpoint_truncate(conn: &mut SqliteConnection) -> Result<(), StoreError> {
+    for attempt in 1..=5_u64 {
+        let (busy, _log, _checkpointed): (i64, i64, i64) =
+            sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+                .fetch_one(&mut *conn)
+                .await?;
+        if busy == 0 {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50 * attempt)).await;
+    }
+    Ok(())
+}
+
+/// The close sequence of one session (M6.6), after its permits have drained:
+/// the final batch, one audit entry with the counts, then `TRUNCATE`
+/// checkpoints of both logs. The entry holds counts only.
+async fn finish_ballots(
+    conn: &mut SqliteConnection,
+    side: &mut BallotSide,
+    position_session_id: i64,
+) -> Result<BallotTotals, StoreError> {
+    run_batch(side, position_session_id).await?;
+    let totals = session_totals(conn, side, position_session_id).await?;
+    append_audit(
+        conn,
+        "system",
+        "session_ballots_committed",
+        &format!(
+            "session_id={position_session_id}; participation={}; ballots={}; unreceipted={}",
+            totals.participation,
+            totals.ballots,
+            totals.unreceipted()
+        ),
+    )
+    .await?;
+    checkpoint_truncate(conn).await?;
+    checkpoint_truncate(&mut side.conn).await?;
+    Ok(totals)
+}
+
+/// Replay at start-up (M6 decision 15), after the sessions are suspended and
+/// before the listener binds: every session with spool files is batched, so a
+/// record that is not in `ballots.db` is moved there and one that is, is
+/// dropped. Each session that had spool files gets one audit entry with `P`,
+/// `B` and `D = B - P`, counts only.
+async fn replay_spool(
+    conn: &mut SqliteConnection,
+    side: &mut BallotSide,
+) -> Result<Vec<ReplayedSession>, StoreError> {
+    let sessions = side.spool.sessions().map_err(|error| spool_error(&error))?;
+    let mut replayed = Vec::new();
+    for position_session_id in sessions {
+        let outcome = run_batch(side, position_session_id).await?;
+        if !outcome.had_work {
+            continue;
+        }
+        let totals = session_totals(conn, side, position_session_id).await?;
+        append_audit(
+            conn,
+            "system",
+            "spool_replayed",
+            &format!(
+                "session_id={position_session_id}; moved={}; dropped={}; torn_bytes={}; \
+                 participation={}; ballots={}; unreceipted={}",
+                outcome.moved,
+                outcome.dropped,
+                outcome.torn_bytes,
+                totals.participation,
+                totals.ballots,
+                totals.unreceipted()
+            ),
+        )
+        .await?;
+        replayed.push(ReplayedSession {
+            position_session_id,
+            moved: outcome.moved,
+            dropped: outcome.dropped,
+            totals,
+        });
+    }
+    Ok(replayed)
 }
 
 /// Records participation for retries that claim an unreceipted ballot (rule 3).
@@ -2910,12 +3209,14 @@ async fn commit_admitted(
             ));
     }
     for (session_id, records) in &by_session {
+        let before = waiting_count(side, *session_id);
         if let Err(error) = side.spool.append_durable(*session_id, records) {
             // Sessions already appended stay in the spool unreceipted (the
             // crash-equivalent state); nobody gets a receipt.
             fail_group(results, &admitted, &format!("spool: {}", error.kind()));
             return;
         }
+        side.waiting.insert(*session_id, before + records.len());
     }
     let entries: Vec<ParticipationEntry> = admitted
         .iter()
