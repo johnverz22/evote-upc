@@ -503,11 +503,7 @@ impl Store {
     ///
     /// Fails, writing nothing, if the session is unknown, open, voided or
     /// already tallied.
-    pub async fn record_tally(
-        &self,
-        session_id: i64,
-        tally: TallyWrite,
-    ) -> Result<(), StoreError> {
+    pub async fn record_tally(&self, session_id: i64, tally: TallyWrite) -> Result<(), StoreError> {
         self.writer
             .session_command(|reply| SessionCommand::RecordTally {
                 session_id,
@@ -524,17 +520,25 @@ impl Store {
     ///
     /// Fails if the database cannot be read.
     pub async fn stored_tally(&self, session_id: i64) -> Result<Option<StoredTally>, StoreError> {
-        let row: Option<(String, i64, String, Option<Vec<u8>>, Vec<u8>, Option<String>)> =
-            sqlx::query_as(
-                "SELECT t.counts, t.invalid_count, t.merkle_root, t.signature, e.package,
+        // counts_json, invalid_count, merkle_root, signature, package, published_at
+        type TallyRow = (
+            String,
+            i64,
+            String,
+            Option<Vec<u8>>,
+            Vec<u8>,
+            Option<String>,
+        );
+        let row: Option<TallyRow> = sqlx::query_as(
+            "SELECT t.counts, t.invalid_count, t.merkle_root, t.signature, e.package,
                         t.published_at
                  FROM tallies t
                  JOIN evidence_packages e ON e.position_session_id = t.position_session_id
                  WHERE t.position_session_id = ?",
-            )
-            .bind(session_id)
-            .fetch_optional(&self.main_read)
-            .await?;
+        )
+        .bind(session_id)
+        .fetch_optional(&self.main_read)
+        .await?;
         Ok(row.map(
             |(counts_json, invalid, merkle_root, signature, package, published_at)| StoredTally {
                 counts_json,
