@@ -21,9 +21,12 @@ use sqlx::{
 
 pub use error::StoreError;
 use roll::{ReferenceData, Voter};
-pub use sessions::{CloseTrigger, SessionRecord, StartedSession, StartupReport};
+pub use sessions::{
+    CloseTrigger, EvidenceFacts, SealedBallot, SealedSession, SessionRecord, SpoolState,
+    StartedSession, StartupReport, StoredTally, TallyWrite,
+};
 pub use spool::{DiskSpool, SpoolBatch, SpoolFiles};
-use writer::WriterHandle;
+use writer::{WriteOnceKey, WriterHandle};
 
 /// File name of the main database inside the data directory.
 pub const MAIN_DB: &str = "main.db";
@@ -1205,6 +1208,69 @@ impl Store {
         self.writer
             .import_election_public_key(election_id, public_key)
             .await
+    }
+
+    /// Imports the Ed25519 signing public key (32 bytes) once per election,
+    /// while the election is in draft, registration or open. A repeat of the
+    /// same key is accepted; a different one is refused. Returns the SHA-256
+    /// fingerprint of the key, as `server keygen` prints it. The audit entry
+    /// holds the fingerprint only.
+    pub async fn import_signing_public_key(
+        &self,
+        election_id: i64,
+        public_key: &[u8],
+    ) -> Result<String, StoreError> {
+        if public_key.len() != 32 {
+            return Err(StoreError::InvalidReference(
+                "signing public key must be 32 bytes".into(),
+            ));
+        }
+        use std::fmt::Write as _;
+        let hex = public_key
+            .iter()
+            .fold(String::with_capacity(64), |mut out, byte| {
+                let _ = write!(out, "{byte:02x}");
+                out
+            });
+        self.writer
+            .import_write_once_key(election_id, WriteOnceKey::SigningPublicKey, &hex)
+            .await
+    }
+
+    /// Imports the `age` backup recipient (`age1...`) once per election, with
+    /// the same rules as [`Store::import_signing_public_key`]. Returns the
+    /// SHA-256 fingerprint of the recipient string.
+    pub async fn import_backup_recipient(
+        &self,
+        election_id: i64,
+        recipient: &str,
+    ) -> Result<String, StoreError> {
+        self.writer
+            .import_write_once_key(election_id, WriteOnceKey::BackupRecipient, recipient)
+            .await
+    }
+
+    /// The imported signing public key as 64 hex characters, if any.
+    pub async fn signing_public_key_hex(
+        &self,
+        election_id: i64,
+    ) -> Result<Option<String>, StoreError> {
+        self.write_once_setting(&format!("signing_public_key_{election_id}"))
+            .await
+    }
+
+    /// The imported backup recipient (`age1...`), if any.
+    pub async fn backup_recipient(&self, election_id: i64) -> Result<Option<String>, StoreError> {
+        self.write_once_setting(&format!("backup_recipient_{election_id}"))
+            .await
+    }
+
+    async fn write_once_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let row: Option<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = ?")
+            .bind(key)
+            .fetch_optional(&self.main_read)
+            .await?;
+        Ok(row.map(|r| r.0))
     }
 
     /// Finds a voter in `election_id` by normalized license number.

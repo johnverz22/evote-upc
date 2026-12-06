@@ -10,6 +10,7 @@ age.workspace = true
 anyhow.workspace = true
 argon2.workspace = true
 axum.workspace = true
+crypto_box.workspace = true
 ed25519-dalek.workspace = true
 election-core.workspace = true
 evidence-format.workspace = true
@@ -28,7 +29,7 @@ web-assets.workspace = true
 x25519-dalek.workspace = true
 
 [dev-dependencies]
-crypto_box.workspace = true
+serde_json.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
 tower.workspace = true

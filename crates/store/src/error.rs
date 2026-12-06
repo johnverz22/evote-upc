@@ -96,4 +96,6 @@ pub enum StoreError {
     /// The spool could not be read, rolled or cleared (M6.6).
     #[error("the ballot spool failed: {0}")]
     SpoolFailed(String),
+    #[error("a different key is already imported for this election")]
+    KeyAlreadyImported,
 }

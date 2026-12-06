@@ -27,6 +27,97 @@ pub struct StartedSession {
     pub seconds: u32,
 }
 
+/// One committed ballot as stored: the hash the voter holds a receipt code for
+/// and the sealed payload. It carries no voter, no time and no choice.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SealedBallot {
+    pub inclusion_hash: election_core::merkle::Hash,
+    pub sealed_payload: Vec<u8>,
+}
+
+/// What sealing a session recorded: the ballot count and the Merkle root that
+/// `ballots_sealed` holds in the audit log (M7 decision 5).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SealedSession {
+    pub count: u64,
+    pub root: election_core::merkle::Hash,
+}
+
+/// Everything the evidence package needs from the databases, read for one
+/// closed session (M7.3 and M7.1). Plain data: the signer in `server` turns it
+/// into a package without touching a database. It holds no voter and no
+/// per-ballot choice.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EvidenceFacts {
+    pub election_id: i64,
+    pub election_name: String,
+    /// The election public key as stored (32 bytes).
+    pub election_public_key: Vec<u8>,
+    /// The imported signing public key, 64 hex characters, if imported.
+    pub signing_public_key_hex: Option<String>,
+    pub position_id: i64,
+    pub position_title: String,
+    pub session_id: i64,
+    pub stage: Stage,
+    pub roll_hash: String,
+    /// `R`, fixed when the election opened.
+    pub registered_count: u64,
+    /// `(nominee id, display name)` of this stage, by id.
+    pub candidates: Vec<(i64, String)>,
+    pub participation: u64,
+    /// Sorted by inclusion hash.
+    pub ballots: Vec<SealedBallot>,
+    /// The root that `ballots_sealed` recorded, if the session was sealed.
+    pub recorded_root: Option<election_core::merkle::Hash>,
+    /// The whole audit chain up to now, in id order.
+    pub audit: Vec<AuditRecord>,
+}
+
+/// What a tally writes. Counts only: no ballot, no voter (M7 decision 7).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TallyWrite {
+    /// JSON object keyed by nominee id with `abstain` and `invalid` entries.
+    pub counts_json: String,
+    pub votes_total: u64,
+    pub abstain: u64,
+    pub invalid: u64,
+    /// The session's Merkle root, lowercase hex.
+    pub merkle_root: String,
+    /// Ed25519 signature over the evidence body, raw 64 bytes.
+    pub signature: Vec<u8>,
+    /// The signed evidence package as exported JSON.
+    pub package: Vec<u8>,
+}
+
+/// A stored tally and its evidence package.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredTally {
+    pub counts_json: String,
+    pub invalid: u64,
+    pub merkle_root: String,
+    pub signature: Vec<u8>,
+    pub package: Vec<u8>,
+    pub published: bool,
+}
+
+/// What the spool holds for a session at close. Until the batch writer and
+/// spool exist (M6.6) callers pass [`SpoolState::EMPTY`]; R2 then passes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpoolState {
+    /// Spool segment files still present for the session.
+    pub segments_remaining: u64,
+    /// Spooled records whose inclusion hash is not in `ballots.db`.
+    pub spooled_not_committed: u64,
+}
+
+impl SpoolState {
+    /// No segment and no uncommitted record.
+    pub const EMPTY: Self = Self {
+        segments_remaining: 0,
+        spooled_not_committed: 0,
+    };
+}
+
 /// The open or suspended session. All times are informational wall-clock text.
 #[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub struct SessionRecord {
@@ -167,6 +258,421 @@ impl Store {
                 .fetch_one(&self.ballots_read)
                 .await?;
         Ok(count)
+    }
+
+    /// Every ballot of a session ordered by inclusion hash, ascending and
+    /// byte-wise (plan 8). This is the only way ballot rows are read (M7
+    /// seam 3), so the order never depends on storage order.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database cannot be read or a stored hash is not 32 bytes.
+    pub async fn ballots_sorted(&self, session_id: i64) -> Result<Vec<SealedBallot>, StoreError> {
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT inclusion_hash, sealed_payload FROM ballots
+             WHERE position_session_id = ? ORDER BY inclusion_hash",
+        )
+        .bind(session_id)
+        .fetch_all(&self.ballots_read)
+        .await?;
+        rows.into_iter()
+            .map(|(hash, sealed_payload)| {
+                let inclusion_hash = election_core::merkle::Hash::try_from(hash.as_slice())
+                    .map_err(|_| {
+                        StoreError::InvalidReference(
+                            "a stored inclusion hash is not 32 bytes".into(),
+                        )
+                    })?;
+                Ok(SealedBallot {
+                    inclusion_hash,
+                    sealed_payload,
+                })
+            })
+            .collect()
+    }
+
+    /// Computes the Merkle root of a session's ballots and records it once in
+    /// the audit log as `ballots_sealed` (`session`, `count`, `root`). Called
+    /// by the close sequence after the final batch and the WAL checkpoint.
+    /// Idempotent: a second call changes nothing and returns the recorded
+    /// root, so a retry after a crash is safe.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the session does not exist or is not closed, a ballot cannot be
+    /// read, or the audit entry cannot be written. A recorded root that no longer matches
+    /// the ballots is returned as `StoreError::InvalidReference`, never
+    /// overwritten (R3 reports it).
+    pub async fn seal_session_ballots(&self, session_id: i64) -> Result<SealedSession, StoreError> {
+        let closed: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT closed_at FROM position_sessions WHERE id = ?")
+                .bind(session_id)
+                .fetch_optional(&self.main_read)
+                .await?;
+        match closed {
+            None => return Err(StoreError::InvalidReference("unknown session".into())),
+            Some((None,)) => {
+                return Err(StoreError::InvalidReference(
+                    "the session is not closed".into(),
+                ));
+            }
+            Some((Some(_),)) => {}
+        }
+        let ballots = self.ballots_sorted(session_id).await?;
+        let root = election_core::merkle::root_of_ballots(
+            ballots
+                .iter()
+                .map(|b| (&b.inclusion_hash, b.sealed_payload.as_slice())),
+        );
+        let count = u64::try_from(ballots.len()).unwrap_or(u64::MAX);
+        let prefix = format!("session={session_id}; ");
+        let existing: Option<(String,)> = sqlx::query_as(
+            "SELECT detail FROM audit_log
+             WHERE action = 'ballots_sealed' AND substr(detail, 1, ?) = ?
+             ORDER BY id LIMIT 1",
+        )
+        .bind(i64::try_from(prefix.len()).unwrap_or(i64::MAX))
+        .bind(&prefix)
+        .fetch_optional(&self.main_read)
+        .await?;
+        let detail = format!(
+            "{prefix}count={count}; root={}",
+            election_core::merkle::to_hex(&root)
+        );
+        match existing {
+            Some((recorded,)) if recorded == detail => {}
+            Some(_) => {
+                return Err(StoreError::InvalidReference(
+                    "the ballots no longer match the sealed root".into(),
+                ));
+            }
+            None => {
+                self.writer
+                    .append_audit("system", "ballots_sealed", &detail)
+                    .await?;
+            }
+        }
+        Ok(SealedSession { count, root })
+    }
+
+    /// One [`Participant`] per participation row of a session, ordered by voter
+    /// id, for reconciliation check R4. Reads `main.db` only; ballots are never
+    /// involved, so nothing here can link a voter to a ballot.
+    ///
+    /// Scope is evaluated on the voter's roll values as stored now. M7
+    /// decision 9 asks for the values at opening, rebuilt from
+    /// `voter_corrections`; that needs `old_value` to be an id-resolvable
+    /// district or section, which the enrollment form does not guarantee, so
+    /// the rebuild is still open and a test must pin it when it lands.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the session or its position cannot be read, or a stored
+    /// voter row is malformed.
+    pub async fn participation_for_reconcile(
+        &self,
+        session_id: i64,
+    ) -> Result<Vec<election_core::reconcile::Participant>, StoreError> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            voter_id: i64,
+            voter_election_id: i64,
+            birth_date: String,
+            sex: String,
+            district_id: i64,
+            section_id: i64,
+            position_election_id: i64,
+            scope_kind: String,
+            scope_district_id: Option<i64>,
+            scope_section_id: Option<i64>,
+            had_active_device: bool,
+        }
+        let known: Option<(i64,)> = sqlx::query_as("SELECT id FROM position_sessions WHERE id = ?")
+            .bind(session_id)
+            .fetch_optional(&self.main_read)
+            .await?;
+        if known.is_none() {
+            return Err(StoreError::InvalidReference("unknown session".into()));
+        }
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT pa.voter_id AS voter_id,
+                    v.election_id AS voter_election_id,
+                    v.birth_date AS birth_date,
+                    v.sex AS sex,
+                    v.district_id AS district_id,
+                    v.section_id AS section_id,
+                    p.election_id AS position_election_id,
+                    p.scope_kind AS scope_kind,
+                    p.scope_district_id AS scope_district_id,
+                    p.scope_section_id AS scope_section_id,
+                    EXISTS (SELECT 1 FROM devices d
+                            WHERE d.voter_id = pa.voter_id
+                              AND d.status IN ('active', 'revoked')) AS had_active_device
+             FROM participation pa
+             JOIN voters v ON v.id = pa.voter_id
+             JOIN position_sessions s ON s.id = pa.position_session_id
+             JOIN positions p ON p.id = s.position_id
+             WHERE pa.position_session_id = ?
+             ORDER BY pa.voter_id",
+        )
+        .bind(session_id)
+        .fetch_all(&self.main_read)
+        .await?;
+        let mut conn = self.main_read.acquire().await?;
+        let geography = crate::writer::load_geography(&mut conn).await?;
+        let mut participants = Vec::with_capacity(rows.len());
+        for row in rows {
+            let scope = crate::writer::to_core_scope(
+                &row.scope_kind,
+                row.scope_district_id,
+                row.scope_section_id,
+            )?;
+            let attrs = crate::build_voter_attrs(
+                row.voter_id,
+                &row.birth_date,
+                &row.sex,
+                row.district_id,
+                row.section_id,
+                None,
+            )?;
+            participants.push(election_core::reconcile::Participant {
+                voter: attrs.id,
+                on_roll: row.voter_election_id == row.position_election_id,
+                in_scope: election_core::rules::eligible_to_vote(scope, &attrs, &geography),
+                had_active_device: row.had_active_device,
+            });
+        }
+        Ok(participants)
+    }
+
+    /// The Merkle root that the session's `ballots_sealed` audit entry
+    /// recorded, if the session was sealed.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database cannot be read or the entry holds no valid root.
+    pub async fn recorded_sealed_root(
+        &self,
+        session_id: i64,
+    ) -> Result<Option<election_core::merkle::Hash>, StoreError> {
+        let prefix = format!("session={session_id}; ");
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT detail FROM audit_log
+             WHERE action = 'ballots_sealed' AND substr(detail, 1, ?) = ?
+             ORDER BY id LIMIT 1",
+        )
+        .bind(i64::try_from(prefix.len()).unwrap_or(i64::MAX))
+        .bind(&prefix)
+        .fetch_optional(&self.main_read)
+        .await?;
+        let Some((detail,)) = row else {
+            return Ok(None);
+        };
+        detail
+            .rsplit_once("root=")
+            .and_then(|(_, hex)| election_core::merkle::from_hex(hex))
+            .map(Some)
+            .ok_or_else(|| StoreError::InvalidReference("a sealed root entry is malformed".into()))
+    }
+
+    /// Runs reconciliation R1 to R4 for a session and records one
+    /// `reconciliation` audit entry with a pass or fail per check and the
+    /// counts, never a voter or a ballot. Safe to repeat: each run adds one
+    /// entry. R2 takes the spool state from the caller (M7 decision 8).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the session does not exist or a read or the audit write fails.
+    /// A failed check is a result, not an error.
+    pub async fn reconcile_session(
+        &self,
+        session_id: i64,
+        spool: SpoolState,
+    ) -> Result<election_core::reconcile::Reconciliation, StoreError> {
+        use election_core::reconcile::{
+            R1, R2, R3, R4, Reconciliation, check_r1, check_r2, check_r3, check_r4,
+        };
+        let participants = self.participation_for_reconcile(session_id).await?;
+        let participation = u64::try_from(self.participation_count(session_id).await?)
+            .map_err(|_| StoreError::InvalidReference("negative participation count".into()))?;
+        let ballots = self.ballots_sorted(session_id).await?;
+        let ballot_count = u64::try_from(ballots.len()).unwrap_or(u64::MAX);
+        let recomputed = election_core::merkle::root_of_ballots(
+            ballots
+                .iter()
+                .map(|b| (&b.inclusion_hash, b.sealed_payload.as_slice())),
+        );
+        let recorded = self.recorded_sealed_root(session_id).await?;
+        let chain = election_core::audit::verify_chain(self.audit_entries().await?.iter());
+        let result = Reconciliation {
+            r1: check_r1(participation, ballot_count),
+            r2: check_r2(spool.segments_remaining, spool.spooled_not_committed),
+            r3: check_r3(recorded, recomputed, chain),
+            r4: check_r4(participants),
+        };
+        let word = |pass: bool| if pass { "pass" } else { "fail" };
+        let flags = result.audit_counts().1;
+        let detail = format!(
+            "session={session_id}; r1={}; r2={}; r3={}; r4={}; participation={participation}; \
+             ballots={ballot_count}; r4_flags={flags}",
+            word(result.r1 == R1::Pass),
+            word(result.r2 == R2::Pass),
+            word(result.r3 == R3::Pass),
+            word(result.r4 == R4::Pass),
+        );
+        self.writer
+            .append_audit("system", "reconciliation", &detail)
+            .await?;
+        Ok(result)
+    }
+
+    /// Reads what the evidence package of a closed session is built from.
+    ///
+    /// Stage 2 candidates come from the signed top-3 approval, which arrives
+    /// with M7.4; until then a stage 2 session is refused.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the session is unknown, open or voided, the election has no
+    /// key or no frozen roll, the position has no `R`, the session is stage 2,
+    /// or a read fails.
+    pub async fn evidence_facts(&self, session_id: i64) -> Result<EvidenceFacts, StoreError> {
+        let bad = |what: &str| StoreError::InvalidReference(what.to_owned());
+        // election id, election name, public key, position id, title, stage,
+        // roll hash, registered count, closed_at, voided_at
+        type FactsRow = (
+            i64,
+            String,
+            Option<Vec<u8>>,
+            i64,
+            String,
+            i64,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+        );
+        let row: Option<FactsRow> = sqlx::query_as(
+            "SELECT e.id, e.name, e.public_key, p.id, p.title, s.stage, e.roll_hash,
+                    p.registered_count, s.closed_at, s.voided_at
+             FROM position_sessions s
+             JOIN positions p ON p.id = s.position_id
+             JOIN elections e ON e.id = p.election_id
+             WHERE s.id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        let Some((
+            election_id,
+            election_name,
+            public_key,
+            position_id,
+            position_title,
+            stage,
+            roll_hash,
+            registered,
+            closed_at,
+            voided_at,
+        )) = row
+        else {
+            return Err(bad("unknown session"));
+        };
+        if closed_at.is_none() {
+            return Err(bad("the session is not closed"));
+        }
+        if voided_at.is_some() {
+            return Err(bad("the session was voided"));
+        }
+        if stage != 1 {
+            return Err(bad("stage 2 evidence needs the top-3 approval (M7.4)"));
+        }
+        let election_public_key =
+            public_key.ok_or_else(|| bad("the election has no public key"))?;
+        let roll_hash = roll_hash.ok_or_else(|| bad("the election roll is not frozen"))?;
+        let registered_count = registered
+            .and_then(|r| u64::try_from(r).ok())
+            .ok_or_else(|| bad("the position has no registered count"))?;
+        let candidates = self
+            .nominees(position_id)
+            .await?
+            .into_iter()
+            .map(|n| (n.id, n.display_name))
+            .collect();
+        let participation = u64::try_from(self.participation_count(session_id).await?)
+            .map_err(|_| bad("negative participation count"))?;
+        Ok(EvidenceFacts {
+            election_id,
+            election_name,
+            election_public_key,
+            signing_public_key_hex: self.signing_public_key_hex(election_id).await?,
+            position_id,
+            position_title,
+            session_id,
+            stage: Stage::One,
+            roll_hash,
+            registered_count,
+            candidates,
+            participation,
+            ballots: self.ballots_sorted(session_id).await?,
+            recorded_root: self.recorded_sealed_root(session_id).await?,
+            audit: self.audit_entries().await?,
+        })
+    }
+
+    /// Writes the tally, the signed evidence package and one `tally_computed`
+    /// audit entry in one transaction. Write-once per session.
+    ///
+    /// # Errors
+    ///
+    /// Fails, writing nothing, if the session is unknown, open, voided or
+    /// already tallied.
+    pub async fn record_tally(&self, session_id: i64, tally: TallyWrite) -> Result<(), StoreError> {
+        self.writer
+            .session_command(|reply| SessionCommand::RecordTally {
+                session_id,
+                tally,
+                reply,
+            })
+            .await
+    }
+
+    /// The stored tally of a session, if it was tallied. A repeat tally
+    /// request returns this and asks for no passphrase.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database cannot be read.
+    pub async fn stored_tally(&self, session_id: i64) -> Result<Option<StoredTally>, StoreError> {
+        // counts_json, invalid_count, merkle_root, signature, package, published_at
+        type TallyRow = (
+            String,
+            i64,
+            String,
+            Option<Vec<u8>>,
+            Vec<u8>,
+            Option<String>,
+        );
+        let row: Option<TallyRow> = sqlx::query_as(
+            "SELECT t.counts, t.invalid_count, t.merkle_root, t.signature, e.package,
+                        t.published_at
+                 FROM tallies t
+                 JOIN evidence_packages e ON e.position_session_id = t.position_session_id
+                 WHERE t.position_session_id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        Ok(row.map(
+            |(counts_json, invalid, merkle_root, signature, package, published_at)| StoredTally {
+                counts_json,
+                invalid: u64::try_from(invalid).unwrap_or(0),
+                merkle_root,
+                signature: signature.unwrap_or_default(),
+                package,
+                published: published_at.is_some(),
+            },
+        ))
     }
 
     /// Records participation for a group of submits in one transaction and
