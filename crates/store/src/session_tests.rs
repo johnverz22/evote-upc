@@ -583,3 +583,269 @@ async fn participation_rows_still_carry_no_time_or_order_and_stay_append_only() 
     .unwrap();
     assert_eq!(index.len(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// M6.4: submit, spool and group commit
+// ---------------------------------------------------------------------------
+
+mod submit {
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use election_core::ballot::SEALED_LEN;
+    use election_core::spool::{RECORD_LEN, decode};
+
+    use super::*;
+
+    /// A spool that keeps nothing on disk, counts durable appends and can be
+    /// told to fail them.
+    #[derive(Clone, Default)]
+    struct FakeSpool {
+        appends: Arc<Mutex<Vec<(i64, usize)>>>,
+        fail: Arc<AtomicBool>,
+    }
+
+    impl SpoolFiles for FakeSpool {
+        fn append_durable(&mut self, session: i64, records: &[Vec<u8>]) -> io::Result<()> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(io::Error::other("injected fdatasync failure"));
+            }
+            self.appends.lock().unwrap().push((session, records.len()));
+            Ok(())
+        }
+    }
+
+    /// An open election with `voters` voters and one two-nominee position.
+    async fn election_with_voters(store: &Store, voters: usize) -> (i64, Vec<i64>) {
+        store.create_district("North").await.unwrap();
+        store.create_section("North", "Alpha").await.unwrap();
+        let department = store.create_department("Board").await.unwrap();
+        let election = store
+            .create_election("Test", "2026-12-06", ElectionScope::National)
+            .await
+            .unwrap();
+        store.start_registration(election).await.unwrap();
+        let position = store
+            .create_position(
+                election,
+                PositionInput {
+                    department_id: department,
+                    title: "President".into(),
+                    scope: ElectionScope::National,
+                    min_license_rank: None,
+                    min_age: None,
+                    max_age: None,
+                    sex_rule: "any".into(),
+                    s1_seconds: 60,
+                    s2_seconds: 60,
+                },
+            )
+            .await
+            .unwrap();
+        for n in 0..2 {
+            store
+                .add_outside_nominee(position, &format!("Nominee {n}"), None, "invited")
+                .await
+                .unwrap();
+        }
+        store.mark_position_ready(position).await.unwrap();
+        for n in 0..voters {
+            store
+                .add_roll_voter(
+                    election,
+                    roll::Voter {
+                        first_name: format!("Voter{n}"),
+                        middle_name: None,
+                        last_name: "Example".into(),
+                        license_number: format!("L-{n}"),
+                        birth_date: "1990-01-01".into(),
+                        sex: "F".into(),
+                        district: "North".into(),
+                        section: "Alpha".into(),
+                        license_level: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .import_election_public_key(election, &[7; 32])
+            .await
+            .unwrap();
+        store.open_election(election, "start").await.unwrap();
+        let ids: Vec<(i64,)> = sqlx::query_as("SELECT id FROM voters ORDER BY id")
+            .fetch_all(&store.main_read)
+            .await
+            .unwrap();
+        (position, ids.into_iter().map(|(id,)| id).collect())
+    }
+
+    fn item(voter: i64, session: i64, seed: u8, may_commit: bool) -> SubmitItem {
+        SubmitItem {
+            voter_id: voter,
+            position_session_id: session,
+            inclusion_hash: [seed; 32],
+            sealed_payload: [seed ^ 0xa5; SEALED_LEN],
+            may_commit: Box::new(move || may_commit),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_submit_is_spooled_then_recorded_and_gets_the_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let (position, voters) = election_with_voters(&store, 1).await;
+        let session = store
+            .start_session(position, Stage::One, 60)
+            .await
+            .unwrap()
+            .session_id;
+
+        let outcome = store
+            .submit_ballot(item(voters[0], session, 1, true))
+            .await
+            .unwrap();
+        let SubmitOutcome::Receipt { receipt_stamp } = outcome else {
+            panic!("expected a receipt, got {outcome:?}");
+        };
+        assert_eq!(receipt_stamp.len(), 64);
+        assert_eq!(store.participation_count(session).await.unwrap(), 1);
+        // Nothing reaches ballots.db until the batch writer (M6.6).
+        assert_eq!(store.ballot_count(session).await.unwrap(), 0);
+
+        // The spool holds exactly one whole record, with no voter data in it.
+        let segment = dir.path().join(format!("spool/session-{session}/0.seg"));
+        let bytes = std::fs::read(&segment).unwrap();
+        assert_eq!(bytes.len(), RECORD_LEN);
+        let decoded = decode(&bytes);
+        assert_eq!(decoded.records.len(), 1);
+        assert_eq!(decoded.records[0].position_session_id, session);
+        assert_eq!(decoded.records[0].inclusion_hash, [1; 32]);
+        assert_eq!(decoded.records[0].sealed_payload, [1 ^ 0xa5; SEALED_LEN]);
+    }
+
+    #[tokio::test]
+    async fn a_second_submit_from_the_same_voter_spools_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let (position, voters) = election_with_voters(&store, 1).await;
+        let session = store
+            .start_session(position, Stage::One, 60)
+            .await
+            .unwrap()
+            .session_id;
+        store
+            .submit_ballot(item(voters[0], session, 1, true))
+            .await
+            .unwrap();
+        let again = store
+            .submit_ballot(item(voters[0], session, 2, true))
+            .await
+            .unwrap();
+        assert_eq!(again, SubmitOutcome::AlreadyVoted);
+        let segment = dir.path().join(format!("spool/session-{session}/0.seg"));
+        assert_eq!(std::fs::metadata(segment).unwrap().len(), RECORD_LEN as u64);
+        assert_eq!(store.participation_count(session).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_permit_spools_and_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let (position, voters) = election_with_voters(&store, 1).await;
+        let session = store
+            .start_session(position, Stage::One, 60)
+            .await
+            .unwrap()
+            .session_id;
+        let outcome = store
+            .submit_ballot(item(voters[0], session, 1, false))
+            .await
+            .unwrap();
+        assert_eq!(outcome, SubmitOutcome::Closed);
+        assert_eq!(store.participation_count(session).await.unwrap(), 0);
+        assert!(!dir.path().join("spool").exists());
+    }
+
+    #[tokio::test]
+    async fn a_failed_fdatasync_issues_no_receipt_and_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = FakeSpool::default();
+        spool.fail.store(true, Ordering::SeqCst);
+        let store = Store::open_with_spool(dir.path(), Box::new(spool.clone()))
+            .await
+            .unwrap();
+        let (position, voters) = election_with_voters(&store, 1).await;
+        let session = store
+            .start_session(position, Stage::One, 60)
+            .await
+            .unwrap()
+            .session_id;
+        let failed = store.submit_ballot(item(voters[0], session, 1, true)).await;
+        assert!(matches!(failed, Err(StoreError::SubmitFailed(_))));
+        assert_eq!(store.participation_count(session).await.unwrap(), 0);
+
+        // Once the disk works again the same voter can submit.
+        spool.fail.store(false, Ordering::SeqCst);
+        let retry = store
+            .submit_ballot(item(voters[0], session, 1, true))
+            .await
+            .unwrap();
+        assert!(matches!(retry, SubmitOutcome::Receipt { .. }));
+        assert_eq!(store.participation_count(session).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn submits_waiting_together_share_one_durable_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = FakeSpool::default();
+        let store = Store::open_with_spool(dir.path(), Box::new(spool.clone()))
+            .await
+            .unwrap();
+        let (position, voters) = election_with_voters(&store, 10).await;
+        let session = store
+            .start_session(position, Stage::One, 60)
+            .await
+            .unwrap()
+            .session_id;
+        let submits = voters.iter().enumerate().map(|(n, voter)| {
+            store.submit_ballot(item(*voter, session, u8::try_from(n).unwrap(), true))
+        });
+        let outcomes = futures_join_all(submits).await;
+        assert!(
+            outcomes
+                .into_iter()
+                .all(|o| matches!(o, Ok(SubmitOutcome::Receipt { .. })))
+        );
+        assert_eq!(store.participation_count(session).await.unwrap(), 10);
+        // One fdatasync for the whole group, carrying all ten records.
+        assert_eq!(*spool.appends.lock().unwrap(), vec![(session, 10)]);
+    }
+
+    /// `join_all` without a new dependency: poll every future on this task.
+    async fn futures_join_all<F: std::future::Future>(
+        futures: impl IntoIterator<Item = F>,
+    ) -> Vec<F::Output> {
+        let mut pinned: Vec<std::pin::Pin<Box<F>>> = futures.into_iter().map(Box::pin).collect();
+        let mut outputs: Vec<Option<F::Output>> = pinned.iter().map(|_| None).collect();
+        std::future::poll_fn(|cx| {
+            let mut pending = false;
+            for (slot, future) in outputs.iter_mut().zip(pinned.iter_mut()) {
+                if slot.is_none() {
+                    match future.as_mut().poll(cx) {
+                        std::task::Poll::Ready(value) => *slot = Some(value),
+                        std::task::Poll::Pending => pending = true,
+                    }
+                }
+            }
+            if pending {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        })
+        .await;
+        outputs.into_iter().flatten().collect()
+    }
+}

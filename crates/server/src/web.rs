@@ -22,6 +22,9 @@ const CSRF_COOKIE: &str = "evote_csrf";
 const CSRF_HEADER: &str = "x-csrf-token";
 const TOKEN_BYTES: usize = 32;
 const MAX_FORM_BYTES: usize = 4 * 1024 * 1024;
+/// The submit endpoint takes the CSRF token, a 32-character code and a sealed
+/// payload of 608 hex characters, about 750 bytes (M6 decision 4).
+const MAX_SUBMIT_BYTES: usize = 1024;
 const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
 /// Set to true when HTTPS is on (M8.6).
 const COOKIES_SECURE: bool = false;
@@ -203,7 +206,12 @@ pub(crate) async fn csrf(mut request: Request, next: Next) -> Response {
             Some(submitted) => Some(submitted),
             None => {
                 let (parts, body) = request.into_parts();
-                let Ok(bytes) = to_bytes(body, MAX_FORM_BYTES).await else {
+                let limit = if parts.uri.path() == "/vote/submit" {
+                    MAX_SUBMIT_BYTES
+                } else {
+                    MAX_FORM_BYTES
+                };
+                let Ok(bytes) = to_bytes(body, limit).await else {
                     return (StatusCode::PAYLOAD_TOO_LARGE, "Request body too large")
                         .into_response();
                 };

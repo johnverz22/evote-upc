@@ -185,6 +185,23 @@ impl Store {
         self.writer.record_participation(entries).await
     }
 
+    /// Submits one ballot (M6.4): the writer checks the permit, appends the
+    /// record to the spool with one `fdatasync` shared by the whole group, then
+    /// inserts the participation rows of the group in one transaction. The
+    /// outcome is returned only after both are durable.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Busy`] when the writer queue is full (answer 503), and
+    /// [`StoreError::SubmitFailed`] when the spool or the transaction failed
+    /// (also 503: nothing was recorded, no receipt was issued).
+    pub async fn submit_ballot(
+        &self,
+        item: crate::SubmitItem,
+    ) -> Result<crate::SubmitOutcome, StoreError> {
+        self.writer.submit_ballot(item).await
+    }
+
     /// The time of the newest audit entry.
     pub async fn last_audit_time(&self) -> Result<Option<String>, StoreError> {
         let row: Option<(String,)> =

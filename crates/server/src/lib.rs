@@ -25,6 +25,8 @@ pub mod live;
 pub mod operator;
 mod session;
 pub mod startup;
+#[cfg(test)]
+mod submit_tests;
 mod voter_web;
 mod web;
 
@@ -256,6 +258,7 @@ fn router(state: AppState) -> Router {
     let protected_voter = Router::new()
         .route("/vote", get(voter_web::vote_page))
         .route("/vote/ballot", get(voter_web::vote_ballot_page))
+        .route("/vote/submit", post(voter_web::vote_submit))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             voter_web::require_voter_session,

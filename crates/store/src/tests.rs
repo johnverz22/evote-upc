@@ -865,6 +865,22 @@ async fn nominees_rules_exceptions_outside_duplicates_and_section_in_national() 
     assert_eq!(eligible.len(), 4);
     assert!(!eligible.iter().any(|v| v.license_number == "LIC-5"));
 
+    // The single-voter check (M6.3) agrees with the roll query for everyone on
+    // the roll, and refuses an out-of-scope voter and an unknown id.
+    for voter in &eligible {
+        assert!(
+            store.voter_in_position_scope(pid, voter.id).await.unwrap(),
+            "{}",
+            voter.license_number
+        );
+    }
+    let (eve_id,): (i64,) = sqlx::query_as("SELECT id FROM voters WHERE license_number = 'LIC-5'")
+        .fetch_one(&store.main_read)
+        .await
+        .unwrap();
+    assert!(!store.voter_in_position_scope(pid, eve_id).await.unwrap());
+    assert!(!store.voter_in_position_scope(pid, i64::MAX).await.unwrap());
+
     let alice = eligible
         .iter()
         .find(|v| v.license_number == "LIC-1")

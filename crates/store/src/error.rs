@@ -89,4 +89,8 @@ pub enum StoreError {
     SessionSuspended,
     #[error("the session is not suspended")]
     SessionNotSuspended,
+    /// A submit could not be made durable. Nothing was recorded and no receipt
+    /// was issued; the caller answers 503 and the browser retries (M6.4).
+    #[error("the submit could not be made durable: {0}")]
+    SubmitFailed(String),
 }

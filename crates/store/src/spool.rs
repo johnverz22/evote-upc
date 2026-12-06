@@ -1,0 +1,133 @@
+//! The durable ballot spool on disk (plan 9.2, M6 decisions 6 and 7).
+//!
+//! The spool is a set of append-only segment files, one directory per running
+//! session: `spool/session-<id>/<n>.seg`. Only the writer task appends to it.
+//! A record never names a voter (see [`election_core::spool`]). Durable means
+//! `write` then `fdatasync` on the file, and an `fsync` of the directory once
+//! when a file or directory is created.
+//!
+//! The writer reaches the files only through [`SpoolFiles`], so tests can make
+//! the disk fail at any point without touching a real disk.
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+/// Where the writer appends spooled ballots.
+pub trait SpoolFiles: Send + 'static {
+    /// Appends whole records to the session's current segment and makes them
+    /// durable before returning. On any error the segment is left as it was
+    /// before the call (a torn tail is cut off), so a failed call writes
+    /// nothing a later call could build on.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error, including a full disk or a failed sync.
+    fn append_durable(&mut self, position_session_id: i64, records: &[Vec<u8>]) -> io::Result<()>;
+}
+
+/// The real spool under `EVOTE_DATA_DIR/spool`.
+pub struct DiskSpool {
+    root: PathBuf,
+    open: HashMap<i64, OpenSegment>,
+}
+
+struct OpenSegment {
+    file: File,
+    len: u64,
+}
+
+impl DiskSpool {
+    /// A spool rooted at `root`. Nothing is created until the first append.
+    #[must_use]
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            open: HashMap::new(),
+        }
+    }
+
+    fn session_dir(&self, position_session_id: i64) -> PathBuf {
+        self.root.join(format!("session-{position_session_id}"))
+    }
+
+    /// The segment the writer appends to: the highest numbered one, or the
+    /// first one if the session has none yet. Rolling to a new segment belongs
+    /// to the batch writer (M6.6).
+    fn current_segment_path(dir: &Path) -> io::Result<PathBuf> {
+        let mut highest: Option<u64> = None;
+        for entry in fs::read_dir(dir)? {
+            let name = entry?.file_name();
+            if let Some(number) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".seg"))
+                .and_then(|stem| stem.parse::<u64>().ok())
+            {
+                highest = Some(highest.map_or(number, |h| h.max(number)));
+            }
+        }
+        Ok(dir.join(format!("{}.seg", highest.unwrap_or(0))))
+    }
+
+    fn open_segment(&self, position_session_id: i64) -> io::Result<OpenSegment> {
+        let dir = self.session_dir(position_session_id);
+        let mut created = false;
+        if !dir.exists() {
+            fs::create_dir_all(&dir)?;
+            created = true;
+        }
+        let path = Self::current_segment_path(&dir)?;
+        let existed = path.exists();
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        if created || !existed {
+            // Make the new directory entries durable once, on creation.
+            file.sync_all()?;
+            sync_dir(&dir)?;
+            if let Some(parent) = dir.parent() {
+                sync_dir(parent)?;
+            }
+        }
+        let len = file.metadata()?.len();
+        Ok(OpenSegment { file, len })
+    }
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+impl SpoolFiles for DiskSpool {
+    fn append_durable(&mut self, position_session_id: i64, records: &[Vec<u8>]) -> io::Result<()> {
+        if !self.open.contains_key(&position_session_id) {
+            let segment = self.open_segment(position_session_id)?;
+            self.open.insert(position_session_id, segment);
+        }
+        let Some(segment) = self.open.get_mut(&position_session_id) else {
+            return Err(io::Error::other("segment missing after open"));
+        };
+        let before = segment.len;
+        let result = (|| {
+            for record in records {
+                segment.file.write_all(record)?;
+            }
+            segment.file.sync_data()
+        })();
+        match result {
+            Ok(()) => {
+                segment.len = before + records.iter().map(|r| r.len() as u64).sum::<u64>();
+                Ok(())
+            }
+            Err(error) => {
+                // Cut off whatever part of the group reached the file, so the
+                // next group never lands behind a torn record. If even that
+                // fails, drop the handle: the next call reopens the file and
+                // measures it again.
+                if segment.file.set_len(before).is_err() {
+                    self.open.remove(&position_session_id);
+                }
+                Err(error)
+            }
+        }
+    }
+}

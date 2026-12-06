@@ -138,6 +138,7 @@ mod tests {
             "sealBallot",
             "403",
             "409",
+            "410",
             "503",
             "Retry-After",
         ] {

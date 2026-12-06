@@ -8,6 +8,7 @@
 
 mod error;
 mod sessions;
+mod spool;
 mod writer;
 
 use std::path::Path;
@@ -21,6 +22,7 @@ use sqlx::{
 pub use error::StoreError;
 use roll::{ReferenceData, Voter};
 pub use sessions::{CloseTrigger, SessionRecord, StartedSession, StartupReport};
+pub use spool::{DiskSpool, SpoolFiles};
 use writer::WriterHandle;
 
 /// File name of the main database inside the data directory.
@@ -53,6 +55,40 @@ pub struct OperatorRecord {
     pub id: i64,
     pub username: String,
     pub password_hash: String,
+}
+
+/// One ballot submitted by an eligible voter, as the writer receives it
+/// (M6.4). The inclusion hash and the sealed payload go to the spool; only the
+/// voter and session go to `participation`. The two are never stored together.
+pub struct SubmitItem {
+    pub voter_id: i64,
+    pub position_session_id: i64,
+    pub inclusion_hash: [u8; 32],
+    pub sealed_payload: [u8; election_core::ballot::SEALED_LEN],
+    /// Asked once, when the group starts: false means the grace has ended or
+    /// the session was voided, so nothing is spooled and no receipt is issued
+    /// (M6 decision 7). The server moves its `SubmitPermit` in here, so the
+    /// permit is held until the writer is done with the item.
+    pub may_commit: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+/// What became of a [`SubmitItem`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SubmitOutcome {
+    /// Spooled and recorded, both durable. The stamp is the receipt's.
+    Receipt { receipt_stamp: String },
+    /// The voter already has a participation row for this session; nothing was
+    /// spooled. (M6.5 refines this into the idempotent retry rules.)
+    AlreadyVoted,
+    /// The permit no longer allowed a commit; nothing was spooled.
+    Closed,
+}
+
+impl std::fmt::Debug for SubmitItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print the ballot or the voter.
+        f.debug_struct("SubmitItem").finish_non_exhaustive()
+    }
 }
 
 /// One voter taking part in one position session, as the submit path hands it
@@ -271,6 +307,19 @@ impl Store {
     /// Fails if the directory cannot be created or a database cannot be opened
     /// or migrated.
     pub async fn open(data_dir: &Path) -> Result<Self, StoreError> {
+        Self::open_with_spool(data_dir, Box::new(DiskSpool::new(data_dir.join("spool")))).await
+    }
+
+    /// Like [`Store::open`] with the spool supplied by the caller. Tests use it
+    /// to make the disk fail; production uses [`DiskSpool`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::open`].
+    pub async fn open_with_spool(
+        data_dir: &Path,
+        spool: Box<dyn SpoolFiles>,
+    ) -> Result<Self, StoreError> {
         std::fs::create_dir_all(data_dir)?;
 
         let main_options = options(&data_dir.join(MAIN_DB), true);
@@ -301,7 +350,7 @@ impl Store {
         Ok(Self {
             main_read,
             ballots_read,
-            writer: WriterHandle::spawn(main_conn),
+            writer: WriterHandle::spawn(main_conn, spool),
         })
     }
 
@@ -919,6 +968,71 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    /// Whether one voter is on the roll of the position's election and inside
+    /// the position's scope (plan 6.1). This is the same containment rule as
+    /// `eligible_roll_voters_for_position`, but it reads one voter row instead
+    /// of the whole roll, so the ballot page and the submit path (M6.4) stay
+    /// cheap under load.
+    pub async fn voter_in_position_scope(
+        &self,
+        position_id: i64,
+        voter_id: i64,
+    ) -> Result<bool, StoreError> {
+        #[derive(sqlx::FromRow)]
+        struct ScopeRow {
+            election_id: i64,
+            scope_kind: String,
+            scope_district_id: Option<i64>,
+            scope_section_id: Option<i64>,
+        }
+        let pos: Option<ScopeRow> = sqlx::query_as(
+            "SELECT election_id, scope_kind, scope_district_id, scope_section_id
+             FROM positions WHERE id = ?",
+        )
+        .bind(position_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        let Some(pos) = pos else {
+            return Err(StoreError::InvalidPositionRule("position not found".into()));
+        };
+
+        #[derive(sqlx::FromRow)]
+        struct VoterRow {
+            birth_date: String,
+            sex: String,
+            district_id: i64,
+            section_id: i64,
+            license_rank: Option<i64>,
+        }
+        let voter: Option<VoterRow> = sqlx::query_as(
+            "SELECT v.birth_date, v.sex, v.district_id, v.section_id, ll.rank AS license_rank
+             FROM voters v
+             LEFT JOIN license_levels ll ON ll.id = v.license_level_id
+             WHERE v.id = ? AND v.election_id = ?",
+        )
+        .bind(voter_id)
+        .bind(pos.election_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        let Some(voter) = voter else {
+            return Ok(false);
+        };
+
+        let mut conn = self.main_read.acquire().await?;
+        let geography = writer::load_geography(&mut conn).await?;
+        let scope =
+            writer::to_core_scope(&pos.scope_kind, pos.scope_district_id, pos.scope_section_id)?;
+        let attrs = build_voter_attrs(
+            voter_id,
+            &voter.birth_date,
+            &voter.sex,
+            voter.district_id,
+            voter.section_id,
+            voter.license_rank,
+        )?;
+        Ok(scope.contains_voter(&attrs, &geography))
     }
 
     pub async fn add_roll_nominee(

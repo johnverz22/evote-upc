@@ -65,6 +65,8 @@
           error.textContent = "A ballot has already been recorded for you in this session.";
         } else if (response.status === 403) {
           error.textContent = "You are not eligible to vote in this position.";
+        } else if (response.status === 410) {
+          error.textContent = "Voting for this position has closed. Your ballot was not recorded.";
         } else if (response.status === 503) {
           var wait = response.headers.get("Retry-After") || "2";
           error.textContent = "The server is busy. Retrying in " + wait + " seconds.";

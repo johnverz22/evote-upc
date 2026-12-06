@@ -18,13 +18,21 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     AdminSettings, ElectionScope, ParticipationEntry, ParticipationOutcome, PinAttemptResult,
-    PositionInput, StagedCorrection, StoreError, StoredVoter,
+    PositionInput, SpoolFiles, StagedCorrection, StoreError, StoredVoter, SubmitItem,
+    SubmitOutcome,
 };
 
 const QUEUE_CAPACITY: usize = 256;
+/// The most submits one group commit takes: one `fdatasync` and one SQLite
+/// transaction for up to this many voters (M6 decision 7).
+const MAX_SUBMIT_GROUP: usize = 64;
 
 enum Command {
     Session(SessionCommand),
+    Submit {
+        item: SubmitItem,
+        reply: oneshot::Sender<Result<SubmitOutcome, StoreError>>,
+    },
     CreateElection {
         name: String,
         date: String,
@@ -212,10 +220,21 @@ pub(crate) struct WriterHandle {
 
 impl WriterHandle {
     /// Starts the writer task, which owns `conn` until every handle is dropped.
-    pub(crate) fn spawn(conn: SqliteConnection) -> Self {
+    pub(crate) fn spawn(conn: SqliteConnection, spool: Box<dyn SpoolFiles>) -> Self {
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
-        tokio::spawn(run(conn, rx));
+        tokio::spawn(run(conn, spool, rx));
         Self { tx }
+    }
+
+    pub(crate) async fn submit_ballot(
+        &self,
+        item: SubmitItem,
+    ) -> Result<SubmitOutcome, StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::Submit { item, reply })
+            .map_err(map_send_error)?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
     }
 
     pub(crate) async fn append_audit(
@@ -664,10 +683,40 @@ fn map_send_error(error: mpsc::error::TrySendError<Command>) -> StoreError {
     }
 }
 
-async fn run(mut conn: SqliteConnection, mut rx: mpsc::Receiver<Command>) {
-    while let Some(command) = rx.recv().await {
+async fn run(
+    mut conn: SqliteConnection,
+    mut spool: Box<dyn SpoolFiles>,
+    mut rx: mpsc::Receiver<Command>,
+) {
+    // A command taken off the queue while a submit group was being gathered,
+    // handled right after that group.
+    let mut carried: Option<Command> = None;
+    loop {
+        let command = match carried.take() {
+            Some(command) => command,
+            None => match rx.recv().await {
+                Some(command) => command,
+                None => break,
+            },
+        };
         match command {
             Command::Session(command) => sessions::handle(&mut conn, command).await,
+            Command::Submit { item, reply } => {
+                // Group commit: take every submit already waiting, up to the
+                // cap, so they share one fdatasync and one transaction.
+                let mut group = vec![(item, reply)];
+                while group.len() < MAX_SUBMIT_GROUP {
+                    match rx.try_recv() {
+                        Ok(Command::Submit { item, reply }) => group.push((item, reply)),
+                        Ok(other) => {
+                            carried = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                submit_group(&mut conn, spool.as_mut(), group).await;
+            }
             Command::CreateElection {
                 name,
                 date,
@@ -2521,6 +2570,152 @@ fn key_from_hex(text: &str) -> Option<[u8; 32]> {
         *slot = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
     }
     Some(key)
+}
+
+type SubmitReply = oneshot::Sender<Result<SubmitOutcome, StoreError>>;
+
+/// Commits one group of submits (M6 decision 7), in this order:
+///
+/// 1. a submit whose permit no longer allows a commit is answered `Closed`;
+/// 2. a voter who already has a participation row (or appears twice in the
+///    group) is answered `AlreadyVoted`, and nothing is spooled for them;
+/// 3. the spool records of the rest are appended and made durable together;
+/// 4. only then are their participation rows inserted, in one transaction;
+/// 5. only then is any receipt returned.
+///
+/// If step 3 fails nothing is recorded. If step 4 fails the spooled ballots stay
+/// in the spool unreceipted, which is the same state a crash between the two
+/// steps leaves, and recovery counts them (decision 8). Either way no receipt
+/// is issued and each submit gets an error the caller answers with 503.
+async fn submit_group(
+    conn: &mut SqliteConnection,
+    spool: &mut dyn SpoolFiles,
+    group: Vec<(SubmitItem, SubmitReply)>,
+) {
+    let mut results: Vec<Option<Result<SubmitOutcome, StoreError>>> =
+        group.iter().map(|_| None).collect();
+    let mut admitted: Vec<usize> = Vec::new();
+    let mut seen: std::collections::HashSet<(i64, i64)> = std::collections::HashSet::new();
+
+    for (index, (item, _)) in group.iter().enumerate() {
+        if !(item.may_commit)() {
+            results[index] = Some(Ok(SubmitOutcome::Closed));
+            continue;
+        }
+        let key = (item.voter_id, item.position_session_id);
+        let already = if seen.insert(key) {
+            match has_participation(conn, item.voter_id, item.position_session_id).await {
+                Ok(found) => found,
+                Err(error) => {
+                    fail_group(&mut results, &admitted, &error.to_string());
+                    results[index] = Some(Err(StoreError::SubmitFailed(error.to_string())));
+                    break;
+                }
+            }
+        } else {
+            true
+        };
+        if already {
+            results[index] = Some(Ok(SubmitOutcome::AlreadyVoted));
+        } else {
+            admitted.push(index);
+        }
+    }
+
+    if !admitted.is_empty() {
+        commit_admitted(conn, spool, &group, &admitted, &mut results).await;
+    }
+
+    for ((_, reply), result) in group.into_iter().zip(results) {
+        let result = result.unwrap_or_else(|| {
+            Err(StoreError::SubmitFailed(
+                "the submit was not processed".into(),
+            ))
+        });
+        let _ = reply.send(result);
+    }
+}
+
+fn fail_group(
+    results: &mut [Option<Result<SubmitOutcome, StoreError>>],
+    admitted: &[usize],
+    reason: &str,
+) {
+    for &index in admitted {
+        results[index] = Some(Err(StoreError::SubmitFailed(reason.to_owned())));
+    }
+}
+
+async fn commit_admitted(
+    conn: &mut SqliteConnection,
+    spool: &mut dyn SpoolFiles,
+    group: &[(SubmitItem, SubmitReply)],
+    admitted: &[usize],
+    results: &mut [Option<Result<SubmitOutcome, StoreError>>],
+) {
+    // A database failure above already answered the admitted submits.
+    let admitted: Vec<usize> = admitted
+        .iter()
+        .copied()
+        .filter(|&index| results[index].is_none())
+        .collect();
+    if admitted.is_empty() {
+        return;
+    }
+    // Spool first, grouped by session, one durable append per session.
+    let mut by_session: std::collections::BTreeMap<i64, Vec<Vec<u8>>> =
+        std::collections::BTreeMap::new();
+    for &index in &admitted {
+        let item = &group[index].0;
+        by_session
+            .entry(item.position_session_id)
+            .or_default()
+            .push(election_core::spool::encode(
+                item.position_session_id,
+                &item.inclusion_hash,
+                &item.sealed_payload,
+            ));
+    }
+    for (session_id, records) in &by_session {
+        if let Err(error) = spool.append_durable(*session_id, records) {
+            // Sessions already appended stay in the spool unreceipted (the
+            // crash-equivalent state); nobody gets a receipt.
+            fail_group(results, &admitted, &format!("spool: {}", error.kind()));
+            return;
+        }
+    }
+    let entries: Vec<ParticipationEntry> = admitted
+        .iter()
+        .map(|&index| ParticipationEntry {
+            voter_id: group[index].0.voter_id,
+            position_session_id: group[index].0.position_session_id,
+        })
+        .collect();
+    match record_participation(conn, entries).await {
+        Ok(outcomes) => {
+            for (&index, outcome) in admitted.iter().zip(outcomes) {
+                results[index] = Some(Ok(SubmitOutcome::Receipt {
+                    receipt_stamp: outcome.receipt_stamp,
+                }));
+            }
+        }
+        Err(error) => fail_group(results, &admitted, &error.to_string()),
+    }
+}
+
+async fn has_participation(
+    conn: &mut SqliteConnection,
+    voter_id: i64,
+    position_session_id: i64,
+) -> Result<bool, StoreError> {
+    let row: Option<(i64,)> = sqlx::query_as(
+        "SELECT 1 FROM participation WHERE voter_id = ? AND position_session_id = ?",
+    )
+    .bind(voter_id)
+    .bind(position_session_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.is_some())
 }
 
 /// Inserts participation rows for a group of submits in one transaction (M6.4).

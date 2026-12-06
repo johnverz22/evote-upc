@@ -9,4 +9,5 @@ pub mod domain;
 pub mod pin;
 pub mod rules;
 pub mod session;
+pub mod spool;
 pub mod utc;

@@ -1003,12 +1003,10 @@ pub(crate) async fn vote_ballot_page(
         };
     let eligible = match state
         .store
-        .eligible_roll_voters_for_position(current.position_id)
+        .voter_in_position_scope(current.position_id, voter_session.voter_id)
         .await
     {
-        Ok(voters) => voters
-            .into_iter()
-            .any(|voter| voter.id == voter_session.voter_id),
+        Ok(eligible) => eligible,
         Err(error) => return store_error_response(error, "/vote"),
     };
     if !eligible {
@@ -1046,6 +1044,158 @@ pub(crate) async fn vote_ballot_page(
         live::live_block(&state.controller.live_snapshot(), false)
     );
     web::page("Ballot", &body).into_response()
+}
+
+/// The form `ballot.js` posts to `/vote/submit` (M6 decision 4). The CSRF
+/// field is checked by the middleware and ignored here.
+#[derive(Deserialize)]
+pub(crate) struct SubmitForm {
+    inclusion_code: String,
+    sealed_payload: String,
+}
+
+/// `Retry-After` for a 503 on the submit path: 1 to 3 seconds, jittered so a
+/// crowd of retrying phones does not return in step (M6 decision 14).
+fn submit_retry_after() -> HeaderValue {
+    let mut byte = [0_u8; 1];
+    let seconds = if getrandom::fill(&mut byte).is_ok() {
+        1 + (byte[0] % 3)
+    } else {
+        2
+    };
+    HeaderValue::from(u16::from(seconds))
+}
+
+fn submit_busy() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, submit_retry_after())],
+        "The server is busy. Please try again.",
+    )
+        .into_response()
+}
+
+/// `POST /vote/submit`: one sealed ballot from an unlocked, eligible voter.
+///
+/// Order of checks (M6 decision 5): the permit first (a cheap refusal once the
+/// session is closing), then the form, then the voter's scope, then the
+/// writer, which checks idempotency, spools, and records participation. The
+/// receipt stamp is returned only after the spool entry and the participation
+/// row are durable, and the voter session ends in the same request (decision
+/// 13). Nothing here logs the body, the code or the voter.
+pub(crate) async fn vote_submit(
+    State(state): State<AppState>,
+    Extension(voter_session): Extension<crate::enrollment::VoterSession>,
+    headers: HeaderMap,
+    Form(form): Form<SubmitForm>,
+) -> Response {
+    let Some(permit) = state.controller.admit_submit() else {
+        return closed_response();
+    };
+    if permit.session_id() != voter_session.position_session_id {
+        return closed_response();
+    }
+    let Some(code) =
+        decode_hex::<{ election_core::ballot::INCLUSION_CODE_LEN }>(&form.inclusion_code)
+    else {
+        return (StatusCode::BAD_REQUEST, "Malformed ballot.").into_response();
+    };
+    let Some(sealed) = decode_hex::<{ election_core::ballot::SEALED_LEN }>(&form.sealed_payload)
+    else {
+        return (StatusCode::BAD_REQUEST, "Malformed ballot.").into_response();
+    };
+
+    let session = match state.store.unfinished_session().await {
+        Ok(Some(session)) if session.id == permit.session_id() => session,
+        Ok(_) => return closed_response(),
+        Err(error) => return submit_store_error(&error),
+    };
+    if session.stage != 1 {
+        return (StatusCode::BAD_REQUEST, "This ballot is not available yet.").into_response();
+    }
+    match state
+        .store
+        .voter_in_position_scope(session.position_id, voter_session.voter_id)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return (
+                StatusCode::FORBIDDEN,
+                "You are not eligible to vote in this position.",
+            )
+                .into_response();
+        }
+        Err(error) => return submit_store_error(&error),
+    }
+
+    let item = store::SubmitItem {
+        voter_id: voter_session.voter_id,
+        position_session_id: permit.session_id(),
+        inclusion_hash: election_core::ballot::inclusion_hash(&code),
+        sealed_payload: sealed,
+        // The permit lives in the item, so it is held until the writer has
+        // finished with the submit (M5 decision 4).
+        may_commit: Box::new(move || permit.may_commit()),
+    };
+    match state.store.submit_ballot(item).await {
+        Ok(store::SubmitOutcome::Receipt { receipt_stamp }) => {
+            // The voter session ends in the same request that returns the
+            // receipt; the device credential stays (decision 13).
+            if let Some(token) = web::cookie_value(&headers, VOTER_COOKIE) {
+                state.voter_sessions.remove(&token);
+            }
+            let mut response_headers = HeaderMap::new();
+            set_cookie(
+                &mut response_headers,
+                web::clear_cookie_header(VOTER_COOKIE),
+            );
+            response_headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            (
+                StatusCode::OK,
+                response_headers,
+                format!("{{\"receipt_stamp\":\"{receipt_stamp}\"}}"),
+            )
+                .into_response()
+        }
+        Ok(store::SubmitOutcome::AlreadyVoted) => (
+            StatusCode::CONFLICT,
+            "A ballot has already been recorded for you in this session.",
+        )
+            .into_response(),
+        Ok(store::SubmitOutcome::Closed) => closed_response(),
+        Err(error) => submit_store_error(&error),
+    }
+}
+
+fn closed_response() -> Response {
+    (
+        StatusCode::GONE,
+        "Voting for this position has closed. Your ballot was not recorded.",
+    )
+        .into_response()
+}
+
+/// A store failure on the submit path. Nothing was recorded and no receipt was
+/// issued, so the browser may retry with the same code.
+fn submit_store_error(error: &StoreError) -> Response {
+    match error {
+        StoreError::Busy | StoreError::SubmitFailed(_) => submit_busy(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.").into_response(),
+    }
+}
+
+/// Reads exactly `N` bytes from a lowercase or uppercase hex string.
+fn decode_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    if text.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0_u8; N];
+    hex::decode_to_slice(text, &mut out).ok()?;
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1161,7 +1311,7 @@ pub(crate) async fn clear_enrollment_lockout(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use axum::{
         body::Body,
         http::{Request, StatusCode, header},
@@ -1175,7 +1325,20 @@ mod tests {
     use crate::{app_with_controller, app_with_store, operator};
 
     /// Opens the election with one contested position (the roll is frozen from here).
-    async fn open_with_position(store: &Store, eid: i64) -> i64 {
+    const ALPHA_POSITION_TITLE: &str = "Alpha section rep";
+
+    pub(crate) async fn alpha_position(store: &Store, eid: i64) -> i64 {
+        store
+            .positions(eid)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.title == ALPHA_POSITION_TITLE)
+            .unwrap()
+            .id
+    }
+
+    pub(crate) async fn open_with_position(store: &Store, eid: i64) -> i64 {
         let department = store
             .create_department("Unlock rehearsal board")
             .await
@@ -1204,6 +1367,35 @@ mod tests {
                 .unwrap();
         }
         store.mark_position_ready(position).await.unwrap();
+        // A second, section-scoped position for out-of-scope cases (M6.3). It is
+        // ready but never started unless a test asks for it.
+        let alpha = store
+            .create_position(
+                eid,
+                store::PositionInput {
+                    department_id: department,
+                    title: ALPHA_POSITION_TITLE.into(),
+                    scope: ElectionScope::Section {
+                        district: "North".into(),
+                        section: "Alpha".into(),
+                    },
+                    min_license_rank: None,
+                    min_age: None,
+                    max_age: None,
+                    sex_rule: "any".into(),
+                    s1_seconds: 60,
+                    s2_seconds: 60,
+                },
+            )
+            .await
+            .unwrap();
+        for name in ["Alpha pick", "Alpha other"] {
+            store
+                .add_outside_nominee(alpha, name, None, "invited")
+                .await
+                .unwrap();
+        }
+        store.mark_position_ready(alpha).await.unwrap();
         store
             .import_election_public_key(eid, &[7; 32])
             .await
@@ -1212,7 +1404,7 @@ mod tests {
         position
     }
 
-    async fn start_running(controller: &SessionController, position: i64) -> i64 {
+    pub(crate) async fn start_running(controller: &SessionController, position: i64) -> i64 {
         controller.confirm_clock("admin").await.unwrap();
         controller
             .override_backup("admin", "rehearsal")
@@ -1225,7 +1417,7 @@ mod tests {
             .session_id
     }
 
-    fn cookie_pair(res: &axum::response::Response, name: &str) -> Option<String> {
+    pub(crate) fn cookie_pair(res: &axum::response::Response, name: &str) -> Option<String> {
         res.headers()
             .get_all(header::SET_COOKIE)
             .iter()
@@ -1246,16 +1438,27 @@ mod tests {
             .map(str::to_owned)
     }
 
-    async fn body_string(res: axum::response::Response) -> String {
+    pub(crate) async fn body_string(res: axum::response::Response) -> String {
         let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
             .await
             .unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
     }
 
-    async fn seed_store_with_voter() -> (tempfile::TempDir, Store, i64) {
+    pub(crate) async fn seed_store_with_voter() -> (tempfile::TempDir, Store, i64) {
+        seed_store_with_spool(None).await
+    }
+
+    /// The same seed, with the ballot spool supplied by the test so it can make
+    /// the disk fail.
+    pub(crate) async fn seed_store_with_spool(
+        spool: Option<Box<dyn store::SpoolFiles>>,
+    ) -> (tempfile::TempDir, Store, i64) {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).await.unwrap();
+        let store = match spool {
+            Some(spool) => Store::open_with_spool(dir.path(), spool).await.unwrap(),
+            None => Store::open(dir.path()).await.unwrap(),
+        };
         let op = operator::NewOperator::generate("admin", "correct-horse-battery-staple").unwrap();
         store
             .create_operator(&op.username, &op.password_hash)
@@ -1305,7 +1508,7 @@ mod tests {
         (dir, store, eid)
     }
 
-    async fn get_csrf(app: &axum::Router) -> (String, String) {
+    pub(crate) async fn get_csrf(app: &axum::Router) -> (String, String) {
         let res = app
             .clone()
             .oneshot(Request::get("/enroll").body(Body::empty()).unwrap())
@@ -1830,6 +2033,72 @@ mod tests {
         // Unlocking again at the next session works and is bound to the new one.
         let next = start_running(&controller, position).await;
         assert_ne!(next, session_id);
+        let again = app
+            .clone()
+            .oneshot(
+                Request::post("/vote/unlock")
+                    .header(header::COOKIE, format!("{csrf_cookie}; {device_cookie}"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("csrf={csrf_token}&pin=4829")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(again.status(), StatusCode::SEE_OTHER);
+        let _bound_to_voided_session = cookie_pair(&again, "evote_voter").unwrap();
+
+        // M6.3: Ana now sits in section Beta (approved correction), so the
+        // section Alpha position is outside her scope. She still unlocks, but
+        // the ballot page shows no form and nothing to submit.
+        controller.void(position, "rehearsal").await.unwrap();
+        let alpha = alpha_position(&store, eid).await;
+        let alpha_session = start_running(&controller, alpha).await;
+        assert_ne!(alpha_session, next);
+        let alpha_unlock = app
+            .clone()
+            .oneshot(
+                Request::post("/vote/unlock")
+                    .header(header::COOKIE, format!("{csrf_cookie}; {device_cookie}"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("csrf={csrf_token}&pin=4829")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alpha_unlock.status(), StatusCode::SEE_OTHER);
+        let alpha_voter = cookie_pair(&alpha_unlock, "evote_voter").unwrap();
+        let out_of_scope = app
+            .clone()
+            .oneshot(
+                Request::get("/vote/ballot")
+                    .header(
+                        header::COOKIE,
+                        format!("{csrf_cookie}; {device_cookie}; {alpha_voter}"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out_of_scope.status(), StatusCode::OK);
+        assert_eq!(
+            out_of_scope.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let out_of_scope_body = body_string(out_of_scope).await;
+        assert!(out_of_scope_body.contains("Not eligible for this position"));
+        for forbidden in [
+            "<form",
+            "Abstain",
+            "Alpha pick",
+            "/assets/ballot.js",
+            "data-session",
+        ] {
+            assert!(!out_of_scope_body.contains(forbidden), "{forbidden}");
+        }
+        controller.void(alpha, "rehearsal").await.unwrap();
+        let restarted = start_running(&controller, position).await;
+        assert_ne!(restarted, alpha_session);
         let again = app
             .clone()
             .oneshot(
