@@ -327,6 +327,30 @@ async fn refused_submits_write_nothing() {
 }
 
 #[tokio::test]
+async fn a_locked_device_cannot_submit_an_existing_voter_session() {
+    let (h, eid) = Harness::new(seed_store_with_voter().await).await;
+    let device = h.enroll_ana().await;
+    let position = open_with_position(&h.store, eid).await;
+    let session = start_running(&h.controller, position).await;
+    let voter = h.unlock(&device, "4829").await;
+
+    for _ in 0..5 {
+        let _ = h
+            .post_form(
+                "/vote/unlock",
+                &format!("{}; {device}", h.csrf_cookie),
+                format!("csrf={}&pin=0000", h.csrf_token),
+            )
+            .await;
+    }
+    let res = h.submit(&device, &voter, CODE, &sealed_hex("cd")).await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers().get(header::LOCATION).unwrap(), "/vote/unlock");
+    assert_eq!(h.store.participation_count(session).await.unwrap(), 0);
+    assert!(!h._dir.path().join("spool").exists());
+}
+
+#[tokio::test]
 async fn a_voided_session_ends_the_unlock_and_nothing_is_written() {
     let (h, eid) = Harness::new(seed_store_with_voter().await).await;
     let device = h.enroll_ana().await;
@@ -337,6 +361,40 @@ async fn a_voided_session_ends_the_unlock_and_nothing_is_written() {
     h.controller.void(position, "rehearsal").await.unwrap();
     let res = h.submit(&device, &voter, CODE, &sealed_hex("cd")).await;
     // The device is still good; only the unlock is gone.
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers().get(header::LOCATION).unwrap(), "/vote/unlock");
+    assert_eq!(h.store.participation_count(session).await.unwrap(), 0);
+    assert!(!h._dir.path().join("spool").exists());
+}
+
+#[tokio::test]
+async fn a_closed_session_refuses_submit_without_writing() {
+    let (h, eid) = Harness::new(seed_store_with_voter().await).await;
+    let device = h.enroll_ana().await;
+    let position = open_with_position(&h.store, eid).await;
+    let session = start_running(&h.controller, position).await;
+    let voter = h.unlock(&device, "4829").await;
+
+    h.controller.close_now(session).await.unwrap();
+    let res = h.submit(&device, &voter, CODE, &sealed_hex("cd")).await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers().get(header::LOCATION).unwrap(), "/vote/unlock");
+    assert_eq!(h.store.participation_count(session).await.unwrap(), 0);
+    assert!(!h._dir.path().join("spool").exists());
+}
+
+#[tokio::test]
+async fn a_suspended_session_refuses_submit_without_writing() {
+    let (h, eid) = Harness::new(seed_store_with_voter().await).await;
+    let device = h.enroll_ana().await;
+    let position = open_with_position(&h.store, eid).await;
+    let session = start_running(&h.controller, position).await;
+    let voter = h.unlock(&device, "4829").await;
+
+    // Recovery suspends the running session and rebuilds the public state as
+    // paused, as it does before the listener starts after a process restart.
+    h.controller.recover().await.unwrap();
+    let res = h.submit(&device, &voter, CODE, &sealed_hex("cd")).await;
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
     assert_eq!(res.headers().get(header::LOCATION).unwrap(), "/vote/unlock");
     assert_eq!(h.store.participation_count(session).await.unwrap(), 0);

@@ -299,12 +299,12 @@ Decisions (settled here so none of them blocks work; the two that were put to th
   - [x] `GET /vote/ballot`: behind the unlock guard and the ballot delay; shows the page of decision 11 for the voter's bound session; "not eligible" for an out-of-scope voter; "No position is open" and the paused state as M5.3 does
   - [x] Script `ballot.js`: choose, review, generate and keep the inclusion code (decision 3), seal (M6.2), `POST /vote/submit`, handle 200, 409, 403, 503 (retry with `Retry-After` and the same code); the countdown shown from the public state; works with no inline script and a strict CSP
   - [x] The M5.3 placeholder link on `/vote` points here
-  - [ ] Tests: needs the unlock; the nominee list matches the position; an out-of-scope voter gets no form; the page contains no voter data and no count; `Cache-Control: no-store`
-- [ ] M6.4 Eligibility check, spool with fsync, participation and signed receipt stamp, group commit
-  - [ ] `POST /vote/submit` per decisions 4 and 5; `SubmitPermit` held until the group commit finishes; the response for a refused permit is the closed-session message
-  - [ ] Spool writer and the group commit of decision 7, inside the one `store` writer task; participation insert and stamp (decision 9); the receipt is returned only after both are durable
-  - [ ] Voter session ends and locks after the receipt (decision 13)
-  - [ ] Tests: in-scope voter gets a receipt and a participation row; out-of-scope, revoked or locked device, closed, voided and suspended sessions are refused and write nothing; a submit admitted before zero finishes inside the 10 s grace and one after is refused; the spool holds no voter data (decision 16); a failed `fdatasync` returns 503 and issues no receipt
+  - [x] Tests: needs the unlock; the nominee list matches the position; an out-of-scope voter gets no form; the page contains no voter data and no count; `Cache-Control: no-store`
+- [x] M6.4 Eligibility check, spool with fsync, participation and MAC receipt stamp, group commit
+  - [x] `POST /vote/submit` per decisions 4 and 5; `SubmitPermit` held until the group commit finishes; the response for a refused permit is the closed-session message
+  - [x] Spool writer and the group commit of decision 7, inside the one `store` writer task; participation insert and stamp (decision 9); the receipt is returned only after both are durable
+  - [x] Voter session ends and locks after the receipt (decision 13)
+  - [x] Tests: in-scope voter gets a receipt and a participation row; out-of-scope, revoked or locked device, closed, voided and suspended sessions are refused and write nothing; a submit admitted before zero finishes inside the 10 s grace and one after is refused; the spool holds no voter data (decision 16); a failed `fdatasync` returns 503 and issues no receipt
 - [ ] M6.5 Idempotent submit; "already voted"; 503 with Retry-After
   - [ ] Same code twice returns the same receipt and creates one ballot and one participation row; a different code from a voter with participation gets "already voted" and nothing is spooled; the retry rule of decision 8(c)
   - [ ] Bounded channel and the 503 of decision 14; the browser retry reuses the code
