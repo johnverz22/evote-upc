@@ -1674,6 +1674,117 @@ mod submit {
         assert_eq!(spooled(dir.path(), session), 0);
     }
 
+    /// A full disk under the spool (M6.8). `/dev/full` fails every write with
+    /// `ENOSPC`, so the first segment of the session is a link to it: the
+    /// submit must fail cleanly, with no receipt, no participation row and no
+    /// half record, and work again once the space is back.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_full_disk_under_the_spool_fails_cleanly_and_recovers() {
+        if !Path::new("/dev/full").exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let (session, voters) = open_session_with_voters(&store, 2).await;
+        let session_dir = dir.path().join(format!("spool/session-{session}"));
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let segment = session_dir.join("0.seg");
+        std::os::unix::fs::symlink("/dev/full", &segment).unwrap();
+
+        for _ in 0..2 {
+            let failed = store
+                .submit_ballot(item(voters[0], session, 1, true))
+                .await;
+            assert!(matches!(failed, Err(StoreError::SubmitFailed(_))));
+            assert_eq!(store.participation_count(session).await.unwrap(), 0);
+            assert_eq!(store.ballot_count(session).await.unwrap(), 0);
+        }
+
+        // Space is freed: the full device is replaced by a real file.
+        std::fs::remove_file(&segment).unwrap();
+        let receipt = store
+            .submit_ballot(item(voters[0], session, 1, true))
+            .await
+            .unwrap();
+        assert!(matches!(receipt, SubmitOutcome::Receipt { .. }));
+        let second = store
+            .submit_ballot(item(voters[1], session, 2, true))
+            .await
+            .unwrap();
+        assert!(matches!(second, SubmitOutcome::Receipt { .. }));
+
+        // Exactly two whole records and nothing after them.
+        let bytes = std::fs::read(&segment).unwrap();
+        assert_eq!(bytes.len(), 2 * RECORD_LEN);
+        let decoded = decode(&bytes);
+        assert_eq!(decoded.records.len(), 2);
+        assert!(!decoded.has_torn_tail(bytes.len()));
+        assert_eq!(store.participation_count(session).await.unwrap(), 2);
+    }
+
+    /// A full disk under `ballots.db` (M6.8): the batch cannot commit, so the
+    /// ballots stay in the spool. Voters still get their receipts, because the
+    /// spool and the participation row are durable. Once the space is back the
+    /// next batch moves everything and the counts reconcile. The failure is
+    /// made with a trigger that raises the error SQLite gives for a full disk.
+    #[tokio::test]
+    async fn a_full_disk_under_ballots_db_keeps_ballots_in_the_spool_until_space_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let (session, voters) = open_session_with_voters(&store, 20).await;
+
+        let mut conn = SqliteConnectOptions::new()
+            .filename(dir.path().join(crate::BALLOTS_DB))
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER disk_full BEFORE INSERT ON ballots
+             BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+        // The twentieth submit starts a batch that fails. Every voter still has
+        // a receipt and no ballot is lost.
+        for (n, voter) in voters.iter().enumerate() {
+            let outcome = store
+                .submit_ballot(item(*voter, session, u8::try_from(n).unwrap(), true))
+                .await
+                .unwrap();
+            assert!(matches!(outcome, SubmitOutcome::Receipt { .. }));
+        }
+        barrier(&store).await;
+        assert_eq!(store.participation_count(session).await.unwrap(), 20);
+        assert_eq!(store.ballot_count(session).await.unwrap(), 0);
+        assert_eq!(spooled(dir.path(), session), 20);
+
+        // The close cannot finish while the disk is full, and changes nothing.
+        assert!(store.finish_session_ballots(session).await.is_err());
+        assert_eq!(spooled(dir.path(), session), 20);
+        assert_eq!(store.ballot_count(session).await.unwrap(), 0);
+
+        // Space is back: the next close moves every ballot once.
+        sqlx::query("DROP TRIGGER disk_full")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        let totals = store.finish_session_ballots(session).await.unwrap();
+        assert_eq!(
+            totals,
+            BallotTotals {
+                participation: 20,
+                ballots: 20
+            }
+        );
+        assert_eq!(totals.unreceipted(), 0);
+        assert_eq!(spooled(dir.path(), session), 0);
+        assert_eq!(stored_seeds(&store).await, (0..20).collect::<Vec<u8>>());
+    }
+
     /// `join_all` without a new dependency: poll every future on this task.
     async fn futures_join_all<F: std::future::Future>(
         futures: impl IntoIterator<Item = F>,
