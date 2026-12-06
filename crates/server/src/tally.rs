@@ -48,7 +48,9 @@ pub fn count_ballots(
         };
         let decoded = match ballot::decode(&plaintext) {
             Ok(decoded) => decoded,
-            Err(BallotError::WrongLength | BallotError::UnknownVersion(_) | BallotError::NoSession) => {
+            Err(
+                BallotError::WrongLength | BallotError::UnknownVersion(_) | BallotError::NoSession,
+            ) => {
                 reject(REASON_BAD_PLAINTEXT);
                 continue;
             }
