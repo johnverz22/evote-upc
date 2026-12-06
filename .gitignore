@@ -16,6 +16,8 @@
 *.key
 *.pem
 *.age
+# Invented keys used only by tests (passphrase is in the test source)
+!crates/server/tests/fixtures/*.age
 
 # Voter rolls contain personal data
 *.xlsx
