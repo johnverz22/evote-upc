@@ -29,6 +29,44 @@
     var item = form.querySelector('input[name="choice"][value="' + value + '"]');
     return item ? item.getAttribute("data-name") : "";
   }
+  function showReceipt(receipt) {
+    if (!receipt || receipt.inclusion_code !== code || !/^[0-9a-f]{64}$/.test(receipt.receipt_stamp)) {
+      error.textContent = "Your ballot was submitted, but the receipt could not be displayed. Ask a helper at the desk.";
+      return;
+    }
+    var receiptCode = code;
+    var stamp = receipt.receipt_stamp;
+    document.getElementById("receipt-code").textContent = receiptCode;
+    document.getElementById("receipt-stamp").textContent = stamp;
+    var canvas = document.getElementById("receipt-qr");
+    try {
+      var payload = "EVOTE1:" + receiptCode + ":" + stamp;
+      var qr = window.qrcodegen.QrCode.encodeText(payload, window.qrcodegen.QrCode.Ecc.MEDIUM);
+      var scale = 5;
+      var border = 4;
+      canvas.width = canvas.height = (qr.size + border * 2) * scale;
+      var context = canvas.getContext("2d");
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.fillStyle = "#000";
+      for (var y = 0; y < qr.size; y++) {
+        for (var x = 0; x < qr.size; x++) {
+          if (qr.getModule(x, y)) context.fillRect((x + border) * scale, (y + border) * scale, scale, scale);
+        }
+      }
+    } catch (ignored) {
+      canvas.hidden = true;
+    }
+    document.getElementById("ballot-content").hidden = true;
+    form.replaceChildren();
+    choiceText.textContent = "";
+    document.getElementById("receipt").hidden = false;
+    error.textContent = "";
+    window.sessionStorage.removeItem(codeKey);
+    window.sessionStorage.removeItem("evote-sealed-" + sessionId);
+    code = null;
+    window.setTimeout(function () { window.location.assign("/vote/unlock"); }, 5000);
+  }
   form.addEventListener("submit", function (event) {
     event.preventDefault();
     var value = selected();
@@ -58,9 +96,9 @@
     fetch("/vote/submit", { method: "POST", credentials: "same-origin", body: body })
       .then(function (response) {
         if (response.status === 200) {
-          window.sessionStorage.removeItem(codeKey);
-          document.getElementById("ballot-content").hidden = true;
-          error.textContent = "Your ballot was submitted. Preparing your receipt…";
+          sealed = null;
+          body = null;
+          return response.json().then(showReceipt);
         } else if (response.status === 409) {
           error.textContent = "A ballot has already been recorded for you in this session.";
         } else if (response.status === 403) {

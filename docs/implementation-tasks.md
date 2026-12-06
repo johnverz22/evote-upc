@@ -295,7 +295,7 @@ Decisions (settled here so none of them blocks work; the two that were put to th
   - [x] Interop test `crates/server/tests/seal_interop.rs`: opens a committed fixture sealed by the vendored JS (invented keys, made by `crates/web-assets/vendor/make-seal-fixture.js`) with `crypto_box`, and decodes it with `election-core::ballot`; also a Rust-seal and Rust-open round trip; every payload is 304 bytes
   - [x] `crypto_box` (feature `seal`) added to `[workspace.dependencies]`, as a dev-dependency of `server` only until the tally arrives in M7.1; `hmac` 0.12 added for the receipt stamp (no hand-written crypto)
   - [x] Refresh `Cargo.lock` once (`cargo build -p server --tests` without `--locked`; `crypto_box` and `hmac` are new direct dependencies, and CI uses `--locked`), then run `./scripts/in-rust-container.sh ./scripts/check.sh` including `cargo deny`
-- [ ] M6.3 Ballot page: choose or abstain, review, submit
+- [x] M6.3 Ballot page: choose or abstain, review, submit
   - [x] `GET /vote/ballot`: behind the unlock guard and the ballot delay; shows the page of decision 11 for the voter's bound session; "not eligible" for an out-of-scope voter; "No position is open" and the paused state as M5.3 does
   - [x] Script `ballot.js`: choose, review, generate and keep the inclusion code (decision 3), seal (M6.2), `POST /vote/submit`, handle 200, 409, 403, 503 (retry with `Retry-After` and the same code); the countdown shown from the public state; works with no inline script and a strict CSP
   - [x] The M5.3 placeholder link on `/vote` points here
@@ -314,10 +314,10 @@ Decisions (settled here so none of them blocks work; the two that were put to th
   - [x] The batch writer of decision 10 and the spool replay (decision 15) in the slot M5.4 reserved, replacing the empty `replay_spool`
   - [x] Close sequence: after the permits drain, the final batch runs, both WALs are checkpointed with `TRUNCATE`, one audit entry with the ballot and participation counts (no per-voter detail)
   - [x] Tests: no insert below 20 until close; at 20 or more the batch is shuffled (a fixed seed in the test hook shows order differs from submit order); the spool is truncated only after the ballot commit; a kill between spool and participation leaves `D > 0` and the audit entry says so; a kill mid-batch loses nothing and creates no duplicate (`inclusion_hash` is unique)
-- [ ] M6.7 Receipt as text and QR; auto-lock
-  - [ ] Receipt page of decision 12 with the vendored QR encoder (local, no network); Save and Print hints; the page clears the code and payload from memory and `sessionStorage`
-  - [ ] Lock timer: a few seconds after display the page redirects to `/vote/unlock`; reload after submit cannot show `/vote` (decision 13)
-  - [ ] Tests: the receipt text and QR carry the code and stamp and nothing about the choice; the unlock is required again after submit; the QR decodes to the same text
+- [x] M6.7 Receipt as text and QR; auto-lock
+  - [x] Receipt of decision 12 with vendored Nayuki QR encoder (local, no network); Save/Print hint; code and sealed payload are cleared from page state and `sessionStorage`
+  - [x] Five-second lock timer redirects to `/vote/unlock`; reload after submit requires unlocking again (decision 13)
+  - [x] Tests: receipt text and QR carry the code and stamp and no choice; unlock is required again after submit; QR decoded to the same text
 - [ ] M6.8 Secrecy and fault tests: files, WALs, spool, logs; kill mid-submit; full disk
   - [ ] `assert_no_voter_ballot_link` over a full session of invented voters: spool bytes, `main.db`, `ballots.db` and their `-wal` and `-shm`, the audit log and the captured logs hold no voter id, license number, inclusion code or plaintext choice next to a ballot; participation and ballot rows carry no time or sequence; ballot row order is not submit order
   - [ ] Kill mid-submit at every crash point of the M6.1 table and restart: receipted ballots all present, no duplicates, `D` correct

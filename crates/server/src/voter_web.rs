@@ -1035,9 +1035,14 @@ pub(crate) async fn vote_ballot_page(
          <form id=\"ballot-choice\">{choices}<button type=\"submit\">Review choice</button></form>\
          <section id=\"ballot-review\" hidden><h2>Review your choice</h2><p>Your choice: <strong id=\"choice-text\"></strong></p>\
          <button id=\"edit-choice\" type=\"button\">Change choice</button> <button id=\"submit-ballot\" type=\"button\">Submit ballot</button></section></div>\
+         <section id=\"receipt\" hidden><h2>Receipt</h2><p>This receipt proves inclusion, not your choice.</p>\
+         <p>Inclusion code: <strong id=\"receipt-code\"></strong></p><p>Participation stamp: <strong id=\"receipt-stamp\"></strong></p>\
+         <canvas id=\"receipt-qr\" role=\"img\" aria-label=\"Receipt QR code\"></canvas>\
+         <p>Save or print this receipt. This page will lock in a few seconds.</p></section>\
          <p id=\"ballot-error\" role=\"status\"></p></div>{}\
          <script src=\"/assets/nacl-fast.min.js\" defer></script><script src=\"/assets/blake2b.js\" defer></script>\
-         <script src=\"/assets/seal.js\" defer></script><script src=\"/assets/ballot.js\" defer></script>",
+         <script src=\"/assets/seal.js\" defer></script><script src=\"/assets/qrcodegen.js\" defer></script>\
+         <script src=\"/assets/ballot.js\" defer></script>",
         current.id,
         escape_html(&info.position.title),
         escape_html(&info.position.department_name),
@@ -1154,10 +1159,13 @@ pub(crate) async fn vote_submit(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/json"),
             );
+            let inclusion_code = hex::encode(code);
             (
                 StatusCode::OK,
                 response_headers,
-                format!("{{\"receipt_stamp\":\"{receipt_stamp}\"}}"),
+                format!(
+                    "{{\"inclusion_code\":\"{inclusion_code}\",\"receipt_stamp\":\"{receipt_stamp}\"}}"
+                ),
             )
                 .into_response()
         }
@@ -1994,6 +2002,12 @@ pub(crate) mod tests {
         assert!(ballot_body.contains("Second"));
         assert!(ballot_body.contains("Abstain"));
         assert!(ballot_body.contains("/assets/ballot.js"));
+        assert!(ballot_body.contains("/assets/qrcodegen.js"));
+        assert!(ballot_body.contains("id=\"receipt-code\""));
+        assert!(ballot_body.contains("id=\"receipt-stamp\""));
+        assert!(ballot_body.contains("id=\"receipt-qr\""));
+        assert!(ballot_body.contains("proves inclusion, not your choice"));
+        assert!(ballot_body.contains("Save or print this receipt"));
         assert!(ballot_body.contains("data-session=\""));
         for forbidden in ["Ana", "LIC-100", "turnout", "Voters who have taken part"] {
             assert!(!ballot_body.contains(forbidden), "{forbidden}");

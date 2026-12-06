@@ -349,5 +349,3 @@ impl SpoolFiles for DiskSpool {
         sync_dir(&dir)
     }
 }
-
-

@@ -19,3 +19,12 @@ Package tarballs the sources came from (npm, SHA-256): `tweetnacl-1.0.3.tgz`
 To upgrade, replace the files in `vendor/src/`, run
 `vendor/build-blake2b.sh`, update this table, and remake the interop fixture
 with `node crates/web-assets/vendor/make-seal-fixture.js`.
+
+## Receipt QR encoder (M6.7)
+
+`qrcodegen.js` is the compiled browser build of Nayuki's QR Code generator
+1.8.0 (MIT), fetched from `nayuki-qr-code-generator@1.8.0` and adapted only
+to expose `window.qrcodegen` instead of an ES module export. Its license is in
+`vendor/licenses/nayuki-qrcodegen-LICENSE`; SHA-256:
+`837d2944ff9051ca729c25f62cdee7d24baed20f626b1b73ca33a2b0143aa9c0`.
+The receipt page loads it locally; nothing is fetched at run time.

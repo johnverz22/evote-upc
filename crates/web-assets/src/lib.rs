@@ -42,6 +42,10 @@ pub fn asset(path: &str) -> Option<Asset> {
             content_type: "text/javascript; charset=utf-8",
             body: include_bytes!("../assets/seal.js"),
         }),
+        "qrcodegen.js" => Some(Asset {
+            content_type: "text/javascript; charset=utf-8",
+            body: include_bytes!("../assets/qrcodegen.js"),
+        }),
         "ballot.js" => Some(Asset {
             content_type: "text/javascript; charset=utf-8",
             body: include_bytes!("../assets/ballot.js"),
@@ -152,6 +156,21 @@ mod tests {
             "https://",
         ] {
             assert!(!text.contains(forbidden), "{forbidden}");
+        }
+    }
+
+    #[test]
+    fn receipt_scripts_are_embedded_and_local() {
+        let qr = asset("qrcodegen.js").unwrap();
+        let qr_text = std::str::from_utf8(qr.body).unwrap();
+        assert!(qr_text.contains("Project Nayuki"));
+        assert!(qr_text.contains("window.qrcodegen"));
+        let ballot = std::str::from_utf8(asset("ballot.js").unwrap().body).unwrap();
+        for needed in ["receipt-code", "receipt-stamp", "qrcodegen", "sessionStorage", "unlock"] {
+            assert!(ballot.contains(needed), "{needed}");
+        }
+        for forbidden in ["innerHTML", "document.write", "http://", "https://"] {
+            assert!(!ballot.contains(forbidden), "{forbidden}");
         }
     }
 

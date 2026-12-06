@@ -232,6 +232,14 @@ async fn an_eligible_voter_gets_a_receipt_and_is_locked_out_of_the_page() {
         .unwrap();
     assert_eq!(stamp.len(), 64);
     assert!(stamp.bytes().all(|b| b.is_ascii_hexdigit()));
+    let code = hex::encode([
+        0x01_u8, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+        0xcd, 0xef,
+    ]);
+    assert_eq!(
+        body,
+        format!("{{\"inclusion_code\":\"{code}\",\"receipt_stamp\":\"{stamp}\"}}")
+    );
 
     // Participation and the spool are both durable; ballots.db waits for M6.6.
     assert_eq!(h.store.participation_count(session).await.unwrap(), 1);
@@ -280,7 +288,7 @@ async fn an_eligible_voter_gets_a_receipt_and_is_locked_out_of_the_page() {
     assert_eq!(retry.status(), StatusCode::OK);
     assert_eq!(
         body_string(retry).await,
-        format!("{{\"receipt_stamp\":\"{stamp}\"}}")
+        format!("{{\"inclusion_code\":\"{code}\",\"receipt_stamp\":\"{stamp}\"}}")
     );
     assert_eq!(
         std::fs::metadata(h.spool_segment(session)).unwrap().len(),
