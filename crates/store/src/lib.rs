@@ -22,7 +22,7 @@ use sqlx::{
 pub use error::StoreError;
 use roll::{ReferenceData, Voter};
 pub use sessions::{
-    CloseTrigger, EvidenceFacts, PublishCheck, R5_NOTE_MAX_CHARS, SealedBallot, SealedSession,
+    CloseTrigger, EvidenceFacts, PublishCheck, R5_NOTE_MAX_CHARS, ReconciliationReport, SealedBallot, SealedSession,
     SessionRecord, SpoolState, StartedSession, StartupReport, StoredTally, TallyWrite,
 };
 pub use spool::{DiskSpool, SpoolBatch, SpoolFiles};

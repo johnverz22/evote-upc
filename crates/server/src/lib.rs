@@ -33,6 +33,7 @@ pub mod startup;
 #[cfg(test)]
 mod submit_tests;
 pub mod tally;
+mod reconcile_route;
 mod tally_route;
 mod voter_web;
 mod web;
@@ -152,6 +153,22 @@ fn router(state: AppState) -> Router {
         .route(
             "/operator/elections/{id}/sessions/{session_id}/tally",
             get(tally_route::tally_page).post(tally_route::tally_submit),
+        )
+        .route(
+            "/operator/elections/{id}/sessions/{session_id}/reconciliation",
+            get(reconcile_route::page),
+        )
+        .route(
+            "/operator/elections/{id}/sessions/{session_id}/reconciliation/run",
+            post(reconcile_route::run),
+        )
+        .route(
+            "/operator/elections/{id}/sessions/{session_id}/reconciliation/acknowledge",
+            post(reconcile_route::acknowledge),
+        )
+        .route(
+            "/operator/elections/{id}/sessions/{session_id}/reconciliation/note",
+            post(reconcile_route::note),
         )
         .route("/operator/elections/{id}/console", get(console::page))
         .route("/operator/elections/{id}/console/live", get(console::live))

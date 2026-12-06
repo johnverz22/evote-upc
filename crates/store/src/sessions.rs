@@ -118,6 +118,16 @@ impl SpoolState {
     };
 }
 
+/// One reconciliation run with the two counts R1 compares.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReconciliationReport {
+    pub result: election_core::reconcile::Reconciliation,
+    /// Participation rows of the session (`P`).
+    pub participation: u64,
+    /// Ballots of the session (`B`).
+    pub ballots: u64,
+}
+
 /// The longest R5 note, in characters.
 pub const R5_NOTE_MAX_CHARS: usize = 500;
 
@@ -489,6 +499,44 @@ impl Store {
             .ok_or_else(|| StoreError::InvalidReference("a sealed root entry is malformed".into()))
     }
 
+    /// Runs R1 to R4 for a session without writing anything: the state the
+    /// console shows. A run that must be on the record is
+    /// [`Store::reconcile_session`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the session does not exist or a read fails. A failed check is
+    /// a result, not an error.
+    pub async fn reconciliation_report(
+        &self,
+        session_id: i64,
+        spool: SpoolState,
+    ) -> Result<ReconciliationReport, StoreError> {
+        use election_core::reconcile::{Reconciliation, check_r1, check_r2, check_r3, check_r4};
+        let participants = self.participation_for_reconcile(session_id).await?;
+        let participation = u64::try_from(self.participation_count(session_id).await?)
+            .map_err(|_| StoreError::InvalidReference("negative participation count".into()))?;
+        let ballots = self.ballots_sorted(session_id).await?;
+        let ballot_count = u64::try_from(ballots.len()).unwrap_or(u64::MAX);
+        let recomputed = election_core::merkle::root_of_ballots(
+            ballots
+                .iter()
+                .map(|b| (&b.inclusion_hash, b.sealed_payload.as_slice())),
+        );
+        let recorded = self.recorded_sealed_root(session_id).await?;
+        let chain = election_core::audit::verify_chain(self.audit_entries().await?.iter());
+        Ok(ReconciliationReport {
+            result: Reconciliation {
+                r1: check_r1(participation, ballot_count),
+                r2: check_r2(spool.segments_remaining, spool.spooled_not_committed),
+                r3: check_r3(recorded, recomputed, chain),
+                r4: check_r4(participants),
+            },
+            participation,
+            ballots: ballot_count,
+        })
+    }
+
     /// Runs reconciliation R1 to R4 for a session and records one
     /// `reconciliation` audit entry with a pass or fail per check and the
     /// counts, never a voter or a ballot. Safe to repeat: each run adds one
@@ -503,27 +551,12 @@ impl Store {
         session_id: i64,
         spool: SpoolState,
     ) -> Result<election_core::reconcile::Reconciliation, StoreError> {
-        use election_core::reconcile::{
-            R1, R2, R3, R4, Reconciliation, check_r1, check_r2, check_r3, check_r4,
-        };
-        let participants = self.participation_for_reconcile(session_id).await?;
-        let participation = u64::try_from(self.participation_count(session_id).await?)
-            .map_err(|_| StoreError::InvalidReference("negative participation count".into()))?;
-        let ballots = self.ballots_sorted(session_id).await?;
-        let ballot_count = u64::try_from(ballots.len()).unwrap_or(u64::MAX);
-        let recomputed = election_core::merkle::root_of_ballots(
-            ballots
-                .iter()
-                .map(|b| (&b.inclusion_hash, b.sealed_payload.as_slice())),
-        );
-        let recorded = self.recorded_sealed_root(session_id).await?;
-        let chain = election_core::audit::verify_chain(self.audit_entries().await?.iter());
-        let result = Reconciliation {
-            r1: check_r1(participation, ballot_count),
-            r2: check_r2(spool.segments_remaining, spool.spooled_not_committed),
-            r3: check_r3(recorded, recomputed, chain),
-            r4: check_r4(participants),
-        };
+        use election_core::reconcile::{R1, R2, R3, R4};
+        let ReconciliationReport {
+            result,
+            participation,
+            ballots: ballot_count,
+        } = self.reconciliation_report(session_id, spool).await?;
         let word = |pass: bool| if pass { "pass" } else { "fail" };
         let flags = result.audit_counts().1;
         let detail = format!(
@@ -538,6 +571,39 @@ impl Store {
             .append_audit("system", "reconciliation", &detail)
             .await?;
         Ok(result)
+    }
+
+    /// The election a session belongs to, if the session exists.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn session_election_id(&self, session_id: i64) -> Result<Option<i64>, StoreError> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT p.election_id FROM position_sessions s
+             JOIN positions p ON p.id = s.position_id WHERE s.id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        Ok(row.map(|(id,)| id))
+    }
+
+    /// The newest closed, unvoided session of a position, if any.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn latest_closed_session(&self, position_id: i64) -> Result<Option<i64>, StoreError> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM position_sessions
+             WHERE position_id = ? AND closed_at IS NOT NULL AND voided_at IS NULL
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind(position_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        Ok(row.map(|(id,)| id))
     }
 
     /// Records the operator's typed acknowledgement of an R4 flag (M7 decision

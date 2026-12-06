@@ -2829,3 +2829,48 @@ async fn an_r5_note_is_recorded_listed_and_bounded() {
         .unwrap();
     assert_eq!(audit_len(&store).await, before + 1);
 }
+
+// ---- M7.2 group 3: read-only report and session lookups ---------------------
+
+#[tokio::test]
+async fn the_report_matches_a_run_and_writes_nothing() {
+    use election_core::ballot::Choice;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = closed_sealed(dir.path(), &[Choice::Abstain, Choice::Abstain], &[]).await;
+    let before = audit_len(&store).await;
+    let report = store
+        .reconciliation_report(session, SpoolState::EMPTY)
+        .await
+        .unwrap();
+    assert_eq!(audit_len(&store).await, before, "a report writes nothing");
+    assert_eq!(report.ballots, 2);
+    assert_eq!(report.participation, 0);
+    assert!(matches!(
+        report.result.r1,
+        election_core::reconcile::R1::UnreceiptedBallots { .. }
+    ));
+    let run = store
+        .reconcile_session(session, SpoolState::EMPTY)
+        .await
+        .unwrap();
+    assert_eq!(run, report.result);
+    assert_eq!(audit_len(&store).await, before + 1);
+}
+
+#[tokio::test]
+async fn session_lookups_find_the_election_and_the_latest_closed_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, position) = started_first_session(dir.path()).await;
+    assert!(store.session_election_id(session).await.unwrap().is_some());
+    assert!(store.session_election_id(session + 9).await.unwrap().is_none());
+    assert_eq!(store.latest_closed_session(position).await.unwrap(), None);
+    store
+        .close_session(session, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.latest_closed_session(position).await.unwrap(),
+        Some(session)
+    );
+    assert_eq!(store.latest_closed_session(position + 900).await.unwrap(), None);
+}

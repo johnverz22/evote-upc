@@ -235,6 +235,14 @@ async fn live_html(
         if parsed.is_some_and(election_core::session::is_unfinished) {
             start.push_str(&format!(" <a href=\"{base}/void\">Void</a>"));
         }
+        if matches!(position.state.as_str(), "s1_closed" | "s2_closed")
+            && let Some(session_id) = store.latest_closed_session(position.id).await?
+        {
+            start.push_str(&format!(
+                " <a href=\"/operator/elections/{election_id}/sessions/{session_id}/reconciliation\">\
+                 Reconciliation</a>"
+            ));
+        }
         out.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{r}</td><td>{}</td><td>{start}</td></tr>",
             escape_html(&position.title),
