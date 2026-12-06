@@ -53,7 +53,6 @@ pub struct OperatorRecord {
     pub id: i64,
     pub username: String,
     pub password_hash: String,
-    pub totp_secret: Vec<u8>,
 }
 
 /// Operator-configurable defaults stored in `settings`.
@@ -344,8 +343,8 @@ impl Store {
     }
 
     /// Creates the one operator account. The password hash is an Argon2id PHC
-    /// string and the TOTP secret is stored as raw bytes. The account and its
-    /// audit entry commit together.
+    /// string. The account and its audit entry commit together. `totp_secret`
+    /// is left empty while TOTP is deferred (migration 0005).
     ///
     /// # Errors
     ///
@@ -354,45 +353,21 @@ impl Store {
         &self,
         username: &str,
         password_hash: &str,
-        totp_secret: &[u8],
     ) -> Result<i64, StoreError> {
-        self.writer
-            .create_operator(username, password_hash, totp_secret)
-            .await
+        self.writer.create_operator(username, password_hash).await
     }
 
     /// Reads the single operator account, if one has been initialized.
     pub async fn operator(&self) -> Result<Option<OperatorRecord>, StoreError> {
-        let row: Option<(i64, String, String, Vec<u8>)> =
-            sqlx::query_as("SELECT id, username, password_hash, totp_secret FROM operator LIMIT 1")
+        let row: Option<(i64, String, String)> =
+            sqlx::query_as("SELECT id, username, password_hash FROM operator LIMIT 1")
                 .fetch_optional(&self.main_read)
                 .await?;
-        Ok(row.map(
-            |(id, username, password_hash, totp_secret)| OperatorRecord {
-                id,
-                username,
-                password_hash,
-                totp_secret,
-            },
-        ))
-    }
-
-    /// Rejects any TOTP time step at or below the stored `last_totp_step`,
-    /// records the new step, and appends an audit entry in one transaction.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::TotpStepReused`] when `step` was already used.
-    pub async fn record_totp_step(
-        &self,
-        step: u64,
-        actor: &str,
-        action: &str,
-        detail: &str,
-    ) -> Result<(), StoreError> {
-        self.writer
-            .record_totp_step(step, actor, action, detail)
-            .await
+        Ok(row.map(|(id, username, password_hash)| OperatorRecord {
+            id,
+            username,
+            password_hash,
+        }))
     }
 
     /// Move a draft event into registration. Opening remains the roll-freeze operation.

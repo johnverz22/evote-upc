@@ -520,11 +520,11 @@ async fn settings_have_defaults() {
 async fn first_operator_is_created_once_with_an_audit_entry() {
     let (_dir, store) = open_temp().await;
     let id = store
-        .create_operator(" admin ", "$argon2id$stub", &[1, 2, 3])
+        .create_operator(" admin ", "$argon2id$stub")
         .await
         .unwrap();
     assert_eq!(id, 1);
-    let second = store.create_operator("other", "$argon2id$stub", &[4]).await;
+    let second = store.create_operator("other", "$argon2id$stub").await;
     assert!(matches!(second, Err(crate::StoreError::OperatorExists)));
     let entries = store.audit_entries().await.unwrap();
     let created: Vec<_> = entries

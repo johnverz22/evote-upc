@@ -276,11 +276,7 @@ mod tests {
         let store = Store::open(dir.path()).await.unwrap();
         let account = operator::NewOperator::generate("admin", "correct horse battery").unwrap();
         store
-            .create_operator(
-                &account.username,
-                &account.password_hash,
-                &account.totp_secret,
-            )
+            .create_operator(&account.username, &account.password_hash)
             .await
             .unwrap();
         let (clocks, _) = Clocks::manual();
@@ -301,15 +297,12 @@ mod tests {
             .unwrap();
         let csrf = cookie_pair(&login, "evote_csrf");
         let token = csrf.split_once('=').unwrap().1.to_owned();
-        let code = operator::generate_totp(&account.totp_secret, "admin", crate::unix_now());
         let signed_in = app
             .clone()
             .oneshot(post(
                 "/operator/login",
                 &csrf,
-                format!(
-                    "csrf={token}&username=admin&password=correct%20horse%20battery&totp={code}"
-                ),
+                format!("csrf={token}&username=admin&password=correct%20horse%20battery"),
             ))
             .await
             .unwrap();

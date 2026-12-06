@@ -136,11 +136,7 @@ async fn operator_init(store: &Store) -> anyhow::Result<()> {
 
     let operator = server::operator::NewOperator::generate(&username, &password)?;
     match store
-        .create_operator(
-            &operator.username,
-            &operator.password_hash,
-            &operator.totp_secret,
-        )
+        .create_operator(&operator.username, &operator.password_hash)
         .await
     {
         Ok(_) => {}
@@ -151,9 +147,6 @@ async fn operator_init(store: &Store) -> anyhow::Result<()> {
     }
 
     println!("Operator \"{}\" created.", operator.username);
-    println!("Add this to your authenticator app now. It is shown only once.");
-    println!("  Secret: {}", operator.totp_base32);
-    println!("  URI:    {}", operator.totp_url);
     Ok(())
 }
 

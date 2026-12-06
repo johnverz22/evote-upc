@@ -2,8 +2,8 @@
 //! and elect unopposed (`docs/implementation-tasks.md` M5.2, decisions 5 to 8).
 //!
 //! Rules live in `election-core` and the store; these handlers only check the
-//! operator's step-up and reason, call the controller and show one clear reason
-//! when it refuses.
+//! operator's typed reason, call the controller and show one clear reason when it
+//! refuses. There is no step-up while TOTP is deferred (M5 decision 19).
 
 use axum::{
     Extension, Form,
@@ -18,7 +18,7 @@ use store::PositionRecord;
 
 use crate::controller::ControllerError;
 use crate::session::AuthenticatedOperator;
-use crate::{AppState, escape_html, require_step_up_and_reason, store_error_response, web};
+use crate::{AppState, escape_html, require_reason, store_error_response, web};
 
 fn console_href(election_id: i64) -> String {
     format!("/operator/elections/{election_id}/console")
@@ -170,8 +170,7 @@ pub(crate) async fn extend_page(Path((election_id, session_id)): Path<(i64, i64)
         "Extend the session",
         &format!(
             "<h1>Extend the session</h1>\
-             <p>Adds time to the deadline. This needs a fresh TOTP code and a reason, and is recorded.</p>\
-             <p><a href=\"/operator/step-up?next={here}\">Verify TOTP first</a></p>\
+             <p>Adds time to the deadline. This needs a reason and is recorded.</p>\
              <form method=post action=\"{here}\">\
              <label>Seconds to add ({} to {}) <input name=seconds type=number min={} max={} value=30 required></label>\
              <label>Reason <input name=reason required></label>\
@@ -188,12 +187,10 @@ pub(crate) async fn extend_page(Path((election_id, session_id)): Path<(i64, i64)
 
 pub(crate) async fn extend_submit(
     State(state): State<AppState>,
-    Extension(operator): Extension<AuthenticatedOperator>,
     Path((election_id, session_id)): Path<(i64, i64)>,
     Form(form): Form<ExtendForm>,
 ) -> Response {
-    let here = format!("/operator/elections/{election_id}/sessions/{session_id}/extend");
-    let reason = match require_step_up_and_reason(&state, &operator, &form.reason, &here) {
+    let reason = match require_reason(&form.reason) {
         Ok(reason) => reason,
         Err(response) => return response,
     };
@@ -232,8 +229,7 @@ pub(crate) async fn void_page(
         "Void a position",
         &format!(
             "<h1>Void {}</h1><p>{effect}</p>\
-             <p>This needs a fresh TOTP code and a reason, and is recorded.</p>\
-             <p><a href=\"/operator/step-up?next={here}\">Verify TOTP first</a></p>\
+             <p>This needs a reason and is recorded.</p>\
              <form method=post action=\"{here}\">\
              <label>Reason <input name=reason required></label>\
              <button>Void</button></form><p><a href=\"{}\">Cancel</a></p>",
@@ -246,12 +242,10 @@ pub(crate) async fn void_page(
 
 pub(crate) async fn void_submit(
     State(state): State<AppState>,
-    Extension(operator): Extension<AuthenticatedOperator>,
     Path((election_id, position_id)): Path<(i64, i64)>,
     Form(form): Form<ReasonOnly>,
 ) -> Response {
-    let here = format!("/operator/elections/{election_id}/positions/{position_id}/void");
-    let reason = match require_step_up_and_reason(&state, &operator, &form.reason, &here) {
+    let reason = match require_reason(&form.reason) {
         Ok(reason) => reason,
         Err(response) => return response,
     };
@@ -291,6 +285,18 @@ mod tests {
             .find(|p| p.id == position)
             .unwrap()
             .state
+    }
+
+    /// The detail text of every audit entry with this action, newest first.
+    async fn audit_details(f: &Fixture, action: &str) -> Vec<String> {
+        f.store
+            .recent_audit(50)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.action == action)
+            .map(|e| e.detail)
+            .collect()
     }
 
     async fn audit_actions(f: &Fixture) -> Vec<String> {
@@ -341,7 +347,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_closes_at_zero_and_a_closed_position_blocks_until_voided() {
-        let mut f = fixture(true).await;
+        let f = fixture(true).await;
         let [first, second, _] = f.positions;
         f.pass_gate().await;
         f.post(&format!("{}/start", base(&f, first)), "seconds=60")
@@ -364,7 +370,6 @@ mod tests {
             f.post(&start_second, "seconds=60").await.0,
             StatusCode::CONFLICT
         );
-        f.step_up().await;
         let (status, ..) = f
             .post(&format!("{}/void", base(&f, first)), "reason=rerun")
             .await;
@@ -377,7 +382,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn close_now_needs_no_step_up_and_stops_submits_at_once() {
+    async fn close_now_needs_no_reason_and_stops_submits_at_once() {
         let f = fixture(true).await;
         f.pass_gate().await;
         let started = f
@@ -400,8 +405,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn extend_needs_step_up_and_a_reason_and_moves_the_deadline() {
-        let mut f = fixture(true).await;
+    async fn extend_needs_a_reason_but_no_step_up_and_moves_the_deadline() {
+        let f = fixture(true).await;
         f.pass_gate().await;
         let started = f
             .controller
@@ -414,34 +419,43 @@ mod tests {
         );
         assert_eq!(f.controller.public_state().remaining_ms, 60_000);
 
-        let (status, ..) = f.post(&uri, "seconds=30&reason=slow+wifi").await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "no step-up");
-        f.step_up().await;
+        // The page asks for a reason and says nothing of TOTP.
+        let (status, page) = fetch(&f, &uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("name=reason"));
+        assert!(!page.contains("TOTP") && !page.contains("step-up"));
+
+        // An empty reason is refused and changes nothing.
         let (status, ..) = f.post(&uri, "seconds=30&reason=+").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "no reason");
+        assert_eq!(f.controller.public_state().remaining_ms, 60_000);
+        assert!(audit_details(&f, "session_extended").await.is_empty());
+
+        // A reason alone is enough, and the audit entry carries it.
         let (status, ..) = f.post(&uri, "seconds=30&reason=slow+wifi").await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(f.controller.public_state().remaining_ms, 90_000);
-        assert!(audit_actions(&f).await.contains(&"session_extended".into()));
+        let entries = audit_details(&f, "session_extended").await;
+        assert_eq!(entries.len(), 1, "one audit entry");
+        assert!(entries[0].contains("reason=slow wifi"), "{}", entries[0]);
         let extended = f.store.unfinished_session().await.unwrap().unwrap();
         assert_eq!(extended.extended_seconds, 30);
 
         // Out-of-range lengths are refused, and so is an extension at zero.
-        f.step_up().await;
         assert_ne!(
             f.post(&uri, "seconds=5&reason=x").await.0,
             StatusCode::SEE_OTHER
         );
-        f.step_up().await;
         f.clock.advance_ms(90_000);
         let (status, ..) = f.post(&uri, "seconds=30&reason=late").await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(f.controller.public_state().remaining_ms, 0);
+        assert_eq!(audit_details(&f, "session_extended").await.len(), 1);
     }
 
     #[tokio::test]
-    async fn void_needs_step_up_and_a_reason() {
-        let mut f = fixture(true).await;
+    async fn void_needs_a_reason_but_no_step_up() {
+        let f = fixture(true).await;
         f.pass_gate().await;
         f.controller
             .start(f.positions[0], Stage::One, 60)
@@ -451,32 +465,34 @@ mod tests {
         let (status, page) = fetch(&f, &uri).await;
         assert_eq!(status, StatusCode::OK);
         assert!(page.contains("stage 1"));
+        assert!(page.contains("name=reason"));
+        assert!(!page.contains("TOTP") && !page.contains("step-up"));
 
-        assert_eq!(
-            f.post(&uri, "reason=oops").await.0,
-            StatusCode::FORBIDDEN,
-            "no step-up"
-        );
-        f.step_up().await;
-        assert_eq!(
-            f.post(&uri, "reason=").await.0,
-            StatusCode::BAD_REQUEST,
-            "no reason"
-        );
+        // An empty or blank reason is refused and nothing changes.
+        for form in ["reason=", "reason=+++"] {
+            assert_eq!(
+                f.post(&uri, form).await.0,
+                StatusCode::BAD_REQUEST,
+                "no reason"
+            );
+        }
         assert_eq!(state_of(&f, f.positions[0]).await, "s1_open");
-        // The refused attempt without a reason did not use up the step-up.
+        assert!(audit_details(&f, "session_voided").await.is_empty());
+
+        // A reason alone is enough, and the audit entry carries it.
         let (status, ..) = f.post(&uri, "reason=oops").await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(state_of(&f, f.positions[0]).await, "ready");
         assert!(f.controller.admit_submit().is_none());
         assert!(f.store.unfinished_session().await.unwrap().is_none());
-        // Each step-up pays for one action only.
-        assert_eq!(f.post(&uri, "reason=again").await.0, StatusCode::FORBIDDEN);
+        let entries = audit_details(&f, "session_voided").await;
+        assert_eq!(entries.len(), 1, "one audit entry");
+        assert!(entries[0].contains("reason=oops"), "{}", entries[0]);
     }
 
     #[tokio::test]
     async fn an_unopposed_position_cannot_start_and_can_be_elected() {
-        let mut f = fixture(true).await;
+        let f = fixture(true).await;
         let unopposed = f.positions[2];
         f.pass_gate().await;
         let (status, ..) = f
@@ -499,7 +515,6 @@ mod tests {
             StatusCode::CONFLICT
         );
         // An elected position cannot be voided.
-        f.step_up().await;
         let (status, ..) = f
             .post(&format!("{}/void", base(&f, unopposed)), "reason=undo")
             .await;

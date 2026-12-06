@@ -305,7 +305,6 @@ pub(crate) mod tests {
         pub(crate) controller: SessionController,
         pub(crate) clock: std::sync::Arc<crate::clock::ManualClock>,
         pub(crate) app: Router,
-        pub(crate) sessions: crate::session::SessionStore,
         pub(crate) cookies: String,
         pub(crate) csrf: String,
         pub(crate) election: i64,
@@ -331,11 +330,7 @@ pub(crate) mod tests {
         let store = Store::open(dir.path()).await.unwrap();
         let account = operator::NewOperator::generate("admin", "correct horse battery").unwrap();
         store
-            .create_operator(
-                &account.username,
-                &account.password_hash,
-                &account.totp_secret,
-            )
+            .create_operator(&account.username, &account.password_hash)
             .await
             .unwrap();
         store.create_district("North").await.unwrap();
@@ -401,7 +396,6 @@ pub(crate) mod tests {
         let (clocks, clock) = Clocks::manual();
         let controller = SessionController::new(store.clone(), clocks);
         let state = crate::AppState::new(controller.clone());
-        let sessions = state.sessions.clone();
         let app = crate::router(state);
         let login = app
             .clone()
@@ -410,7 +404,6 @@ pub(crate) mod tests {
             .unwrap();
         let csrf = cookie_pair(&login, "evote_csrf");
         let token = csrf.split_once('=').unwrap().1.to_owned();
-        let code = operator::generate_totp(&account.totp_secret, "admin", crate::unix_now());
         let signed_in = app
             .clone()
             .oneshot(
@@ -418,7 +411,7 @@ pub(crate) mod tests {
                     .header(header::COOKIE, &csrf)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(format!(
-                        "csrf={token}&username=admin&password=correct%20horse%20battery&totp={code}"
+                        "csrf={token}&username=admin&password=correct%20horse%20battery"
                     )))
                     .unwrap(),
             )
@@ -431,7 +424,6 @@ pub(crate) mod tests {
             controller,
             clock,
             app,
-            sessions,
             cookies,
             csrf: token,
             election,
@@ -468,20 +460,6 @@ pub(crate) mod tests {
                 location,
                 String::from_utf8_lossy(&body).into_owned(),
             )
-        }
-
-        /// Grants a fresh step-up on the operator session, which rotates its cookie.
-        /// The TOTP exchange itself is covered in `lib.rs`; real codes can be used only
-        /// once per 30-second step, so repeated step-ups here go to the session store.
-        pub(crate) async fn step_up(&mut self) {
-            let token = self
-                .cookies
-                .split("; ")
-                .find_map(|pair| pair.strip_prefix("evote_session="))
-                .unwrap()
-                .to_owned();
-            let rotated = self.sessions.grant_step_up(&token).expect("live session");
-            self.cookies = format!("evote_csrf={}; evote_session={rotated}", self.csrf);
         }
 
         /// Passes the start-up gate for a rehearsal.

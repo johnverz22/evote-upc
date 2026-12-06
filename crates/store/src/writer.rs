@@ -38,15 +38,7 @@ enum Command {
     CreateOperator {
         username: String,
         password_hash: String,
-        totp_secret: Vec<u8>,
         reply: oneshot::Sender<Result<i64, StoreError>>,
-    },
-    RecordTotpStep {
-        step: u64,
-        actor: String,
-        action: String,
-        detail: String,
-        reply: oneshot::Sender<Result<(), StoreError>>,
     },
     AppendAudit {
         actor: String,
@@ -273,34 +265,12 @@ impl WriterHandle {
         &self,
         username: &str,
         password_hash: &str,
-        totp_secret: &[u8],
     ) -> Result<i64, StoreError> {
         let (reply, response) = oneshot::channel();
         self.tx
             .try_send(Command::CreateOperator {
                 username: username.to_owned(),
                 password_hash: password_hash.to_owned(),
-                totp_secret: totp_secret.to_vec(),
-                reply,
-            })
-            .map_err(map_send_error)?;
-        response.await.map_err(|_| StoreError::WriterStopped)?
-    }
-
-    pub(crate) async fn record_totp_step(
-        &self,
-        step: u64,
-        actor: &str,
-        action: &str,
-        detail: &str,
-    ) -> Result<(), StoreError> {
-        let (reply, response) = oneshot::channel();
-        self.tx
-            .try_send(Command::RecordTotpStep {
-                step,
-                actor: actor.to_owned(),
-                action: action.to_owned(),
-                detail: detail.to_owned(),
                 reply,
             })
             .map_err(map_send_error)?;
@@ -700,21 +670,9 @@ async fn run(mut conn: SqliteConnection, mut rx: mpsc::Receiver<Command>) {
             Command::CreateOperator {
                 username,
                 password_hash,
-                totp_secret,
                 reply,
             } => {
-                let result =
-                    create_operator(&mut conn, &username, &password_hash, &totp_secret).await;
-                let _ = reply.send(result);
-            }
-            Command::RecordTotpStep {
-                step,
-                actor,
-                action,
-                detail,
-                reply,
-            } => {
-                let result = record_totp_step(&mut conn, step, &actor, &action, &detail).await;
+                let result = create_operator(&mut conn, &username, &password_hash).await;
                 let _ = reply.send(result);
             }
             Command::AppendAudit {
@@ -1346,7 +1304,6 @@ async fn create_operator(
     conn: &mut SqliteConnection,
     username: &str,
     password_hash: &str,
-    totp_secret: &[u8],
 ) -> Result<i64, StoreError> {
     let mut tx = conn.begin().await?;
     let (existing,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM operator")
@@ -1355,14 +1312,12 @@ async fn create_operator(
     if existing != 0 {
         return Err(StoreError::OperatorExists);
     }
-    let (id,): (i64,) = sqlx::query_as(
-        "INSERT INTO operator (username, password_hash, totp_secret) VALUES (?, ?, ?) RETURNING id",
-    )
-    .bind(username.trim())
-    .bind(password_hash)
-    .bind(totp_secret)
-    .fetch_one(&mut *tx)
-    .await?;
+    let (id,): (i64,) =
+        sqlx::query_as("INSERT INTO operator (username, password_hash) VALUES (?, ?) RETURNING id")
+            .bind(username.trim())
+            .bind(password_hash)
+            .fetch_one(&mut *tx)
+            .await?;
     append_audit(
         &mut tx,
         "system",
@@ -1372,41 +1327,6 @@ async fn create_operator(
     .await?;
     tx.commit().await?;
     Ok(id)
-}
-
-async fn accept_totp_step(tx: &mut SqliteConnection, step: u64) -> Result<(), StoreError> {
-    let existing: Option<(String,)> =
-        sqlx::query_as("SELECT value FROM settings WHERE key = 'last_totp_step'")
-            .fetch_optional(&mut *tx)
-            .await?;
-    if let Some((raw,)) = existing
-        && let Ok(last_step) = raw.parse::<u64>()
-        && step <= last_step
-    {
-        return Err(StoreError::TotpStepReused);
-    }
-    sqlx::query(
-        "INSERT INTO settings (key, value) VALUES ('last_totp_step', ?) \
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-    )
-    .bind(step.to_string())
-    .execute(&mut *tx)
-    .await?;
-    Ok(())
-}
-
-async fn record_totp_step(
-    conn: &mut SqliteConnection,
-    step: u64,
-    actor: &str,
-    action: &str,
-    detail: &str,
-) -> Result<(), StoreError> {
-    let mut tx = conn.begin().await?;
-    accept_totp_step(&mut tx, step).await?;
-    append_audit(&mut tx, actor, action, detail).await?;
-    tx.commit().await?;
-    Ok(())
 }
 
 async fn remove_license_level(conn: &mut SqliteConnection, name: &str) -> Result<(), StoreError> {

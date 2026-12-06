@@ -1,36 +1,28 @@
-//! Operator credentials: Argon2id password hashing and TOTP.
+//! Operator credentials: Argon2id password hashing.
 //!
-//! See `docs/software-plan.md` section 2.1. Both primitives come from
-//! established crates; nothing here implements cryptography.
+//! See `docs/software-plan.md` section 2.1. The hash comes from an established
+//! crate; nothing here implements cryptography. TOTP is deferred (plan section 2);
+//! the account has no second factor for now.
 
-use anyhow::{Context, anyhow, ensure};
+use anyhow::{anyhow, ensure};
 use argon2::{
     Argon2,
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
-use totp_rs::{Builder, Secret, Totp};
 
 /// Shortest accepted operator password, in characters.
 pub const MIN_PASSWORD_CHARS: usize = 12;
-const TOTP_SECRET_BYTES: usize = 20;
-const TOTP_ISSUER: &str = "eVote UPC";
 
-/// A new operator account, ready to store and to show once to the operator.
+/// A new operator account, ready to store.
 #[derive(Debug)]
 pub struct NewOperator {
     pub username: String,
     /// Argon2id PHC string.
     pub password_hash: String,
-    /// Raw TOTP secret as stored in `operator.totp_secret`.
-    pub totp_secret: Vec<u8>,
-    /// The secret in base32, for typing into an authenticator.
-    pub totp_base32: String,
-    /// The `otpauth://` URI for an authenticator that scans or imports it.
-    pub totp_url: String,
 }
 
 impl NewOperator {
-    /// Validates the username and password and generates the account's TOTP secret.
+    /// Validates the username and password and hashes the password.
     ///
     /// # Errors
     ///
@@ -44,17 +36,9 @@ impl NewOperator {
             password.chars().count() >= MIN_PASSWORD_CHARS,
             "the password needs at least {MIN_PASSWORD_CHARS} characters"
         );
-        let mut secret = vec![0u8; TOTP_SECRET_BYTES];
-        getrandom::fill(&mut secret).map_err(|error| anyhow!("no random source: {error}"))?;
-        let totp = build_totp(&secret, username)?;
         Ok(Self {
             username: username.to_owned(),
             password_hash: hash_password(password)?,
-            totp_base32: Secret::from(secret.clone()).to_base32(),
-            totp_url: totp
-                .to_url()
-                .map_err(|error| anyhow!("cannot build the otpauth URI: {error}"))?,
-            totp_secret: secret,
         })
     }
 }
@@ -82,35 +66,9 @@ pub fn verify_password(password: &str, stored_hash: &str) -> bool {
         .is_ok()
 }
 
-fn build_totp(secret: &[u8], username: &str) -> anyhow::Result<Totp> {
-    Builder::new()
-        .with_secret(secret.to_vec())
-        .with_account_name(username)
-        .with_issuer(Some(TOTP_ISSUER))
-        .build()
-        .map_err(|error| anyhow!("invalid TOTP settings: {error}"))
-        .context("cannot build the TOTP")
-}
-
-/// Checks a six-digit code at `unix_time` (seconds) and returns the matched
-/// 30-second time step. The caller must remember the step and refuse it a
-/// second time, because a code is valid once.
-#[must_use]
-pub fn check_totp(secret: &[u8], username: &str, code: &str, unix_time: u64) -> Option<u64> {
-    build_totp(secret, username).ok()?.check(code, unix_time)
-}
-
-#[cfg(test)]
-pub(crate) fn generate_totp(secret: &[u8], username: &str, unix_time: u64) -> String {
-    build_totp(secret, username)
-        .expect("valid test TOTP")
-        .generate(unix_time)
-        .to_string()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{NewOperator, build_totp, check_totp, hash_password, verify_password};
+    use super::{NewOperator, hash_password, verify_password};
 
     #[test]
     fn password_round_trip_and_wrong_password() {
@@ -136,28 +94,13 @@ mod tests {
     }
 
     #[test]
-    fn new_operator_has_matching_secret_and_uri() {
+    fn new_operator_trims_the_username_and_hashes_the_password() {
         let operator = NewOperator::generate(" admin ", "long enough password").unwrap();
         assert_eq!(operator.username, "admin");
-        assert_eq!(operator.totp_secret.len(), 20);
-        assert!(operator.totp_url.starts_with("otpauth://totp/"));
-        assert!(operator.totp_url.contains(&operator.totp_base32));
+        assert!(operator.password_hash.starts_with("$argon2id$"));
         assert!(verify_password(
             "long enough password",
             &operator.password_hash
         ));
-    }
-
-    #[test]
-    fn totp_accepts_the_current_code_once_per_step_and_returns_the_step() {
-        let secret = [7u8; 20];
-        let totp = build_totp(&secret, "admin").unwrap();
-        let now = 1_700_000_000;
-        let code = totp.generate(now).to_string();
-        let step = check_totp(&secret, "admin", &code, now).unwrap();
-        assert_eq!(step, now / 30);
-        assert_eq!(check_totp(&secret, "admin", &code, now + 300), None);
-        assert_eq!(check_totp(&secret, "admin", "000000", now), None);
-        assert_eq!(check_totp(&secret, "admin", "abc", now), None);
     }
 }

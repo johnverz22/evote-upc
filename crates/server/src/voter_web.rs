@@ -1149,12 +1149,12 @@ mod tests {
         String::from_utf8(bytes.to_vec()).unwrap()
     }
 
-    async fn seed_store_with_voter() -> (tempfile::TempDir, Store, i64, Vec<u8>) {
+    async fn seed_store_with_voter() -> (tempfile::TempDir, Store, i64) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).await.unwrap();
         let op = operator::NewOperator::generate("admin", "correct-horse-battery-staple").unwrap();
         store
-            .create_operator(&op.username, &op.password_hash, &op.totp_secret)
+            .create_operator(&op.username, &op.password_hash)
             .await
             .unwrap();
         store.create_district("North").await.unwrap();
@@ -1198,7 +1198,7 @@ mod tests {
             )
             .await
             .unwrap();
-        (dir, store, eid, op.totp_secret)
+        (dir, store, eid)
     }
 
     async fn get_csrf(app: &axum::Router) -> (String, String) {
@@ -1220,7 +1220,7 @@ mod tests {
 
     #[tokio::test]
     async fn match_has_no_oracle_refuses_draft_closed_and_rate_limits() {
-        let (_dir, store, eid, _) = seed_store_with_voter().await;
+        let (_dir, store, eid) = seed_store_with_voter().await;
         let app = app_with_store(store.clone(), crate::clock::Clocks::system());
 
         // Draft election refuses enrollment.
@@ -1313,7 +1313,7 @@ mod tests {
 
     #[tokio::test]
     async fn confirm_stages_edits_without_db_write_and_pin_lockout_survives_reopen() {
-        let (dir, store, eid, _) = seed_store_with_voter().await;
+        let (dir, store, eid) = seed_store_with_voter().await;
         store.start_registration(eid).await.unwrap();
         let controller = SessionController::new(store.clone(), crate::clock::Clocks::system());
         let app = app_with_controller(controller.clone());
@@ -1481,15 +1481,13 @@ mod tests {
 
     #[tokio::test]
     async fn enrollment_checkpoint() {
-        let (_dir, store, eid, totp_secret) = seed_store_with_voter().await;
+        let (_dir, store, eid) = seed_store_with_voter().await;
         store.start_registration(eid).await.unwrap();
         let controller = SessionController::new(store.clone(), crate::clock::Clocks::system());
         let app = app_with_controller(controller.clone());
 
         // Sign in as operator.
         let (csrf_cookie, csrf_token) = get_csrf(&app).await;
-        let now = u64::try_from(crate::enrollment::now_unix_secs()).unwrap_or(0);
-        let totp = crate::operator::generate_totp(&totp_secret, "admin", now);
         let login_res = app
             .clone()
             .oneshot(
@@ -1497,7 +1495,7 @@ mod tests {
                     .header(header::COOKIE, &csrf_cookie)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(format!(
-                        "csrf={csrf_token}&username=admin&password=correct-horse-battery-staple&totp={totp}"
+                        "csrf={csrf_token}&username=admin&password=correct-horse-battery-staple"
                     )))
                     .unwrap(),
             )
@@ -1579,7 +1577,7 @@ mod tests {
         assert_eq!(ana_before.last_name, "Reyes");
         assert_eq!(ana_before.section, "Alpha");
 
-        // Operator approves both corrections (via store step-up or direct store call for TOTP step uniqueness).
+        // Operator approves both corrections with a direct store call.
         let corrections = store.corrections(eid).await.unwrap();
         assert_eq!(corrections.len(), 2);
         for c in corrections {

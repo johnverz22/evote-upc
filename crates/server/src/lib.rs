@@ -4,7 +4,7 @@
 
 use axum::{
     Extension, Form, Router,
-    extract::{FromRef, Multipart, Path, Query, State},
+    extract::{FromRef, Multipart, Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
@@ -129,7 +129,6 @@ fn router(state: AppState) -> Router {
             "/operator/startup/backup-override",
             post(startup::backup_override),
         )
-        .route("/operator/step-up", get(step_up_page).post(step_up_submit))
         .route(
             "/operator/elections",
             get(election_page).post(create_election),
@@ -354,30 +353,6 @@ struct ElectionInput {
 struct LoginInput {
     username: String,
     password: String,
-    totp: String,
-}
-
-#[derive(Deserialize)]
-struct StepUpQuery {
-    next: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct StepUpInput {
-    totp: String,
-    next: Option<String>,
-}
-
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-fn safe_operator_next(next: Option<&str>) -> &str {
-    next.filter(|path| path.starts_with("/operator/") && !path.starts_with("//"))
-        .unwrap_or("/operator/elections")
 }
 
 async fn require_operator(
@@ -416,7 +391,6 @@ fn render_login(error: Option<&str>) -> Html<String> {
              <form method=post action=\"/operator/login\">\
              <label>Username <input name=username autocomplete=username required></label>\
              <label>Password <input name=password type=password autocomplete=current-password required></label>\
-             <label>TOTP code <input name=totp inputmode=numeric autocomplete=one-time-code required></label>\
              <button>Sign in</button></form>"
         ),
     )
@@ -457,34 +431,16 @@ async fn login_submit(
         return invalid();
     }
 
-    let Some(step) = operator::check_totp(
-        &operator.totp_secret,
-        &operator.username,
-        input.totp.trim(),
-        unix_now(),
-    ) else {
-        return invalid();
-    };
-
-    match state
+    if let Err(error) = state
         .store
-        .record_totp_step(
-            step,
-            &operator.username,
-            "operator_login",
-            "operator signed in",
-        )
+        .append_audit(&operator.username, "operator_login", "operator signed in")
         .await
     {
-        Ok(()) => {}
-        Err(StoreError::TotpStepReused) => return invalid(),
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                escape_html(&error.to_string()),
-            )
-                .into_response();
-        }
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            escape_html(&error.to_string()),
+        )
+            .into_response();
     }
 
     let previous = web::cookie_value(&headers, SESSION_COOKIE);
@@ -516,93 +472,6 @@ async fn logout_submit(
     }
     let mut response = Redirect::to("/operator/login").into_response();
     if let Some(cookie) = web::clear_cookie_header(SESSION_COOKIE) {
-        response.headers_mut().append(header::SET_COOKIE, cookie);
-    }
-    response
-}
-
-fn render_step_up(next: &str, error: Option<&str>) -> Html<String> {
-    let notice = error
-        .map(|msg| format!("<p role=alert>{}</p>", escape_html(msg)))
-        .unwrap_or_default();
-    web::page(
-        "Confirm TOTP",
-        &format!(
-            "<h1>Confirm TOTP</h1><p>Enter a fresh TOTP code to authorize one sensitive action within 60 seconds.</p>{notice}\
-             <form method=post action=\"/operator/step-up\">\
-             <input type=hidden name=next value=\"{}\">\
-             <label>TOTP code <input name=totp inputmode=numeric autocomplete=one-time-code required></label>\
-             <button>Confirm</button></form>",
-            escape_html(next)
-        ),
-    )
-}
-
-async fn step_up_page(Query(query): Query<StepUpQuery>) -> Response {
-    render_step_up(safe_operator_next(query.next.as_deref()), None).into_response()
-}
-
-async fn step_up_submit(
-    State(state): State<AppState>,
-    Extension(operator): Extension<AuthenticatedOperator>,
-    Form(input): Form<StepUpInput>,
-) -> Response {
-    let next_path = safe_operator_next(input.next.as_deref());
-    let invalid = || {
-        (
-            StatusCode::UNAUTHORIZED,
-            render_step_up(next_path, Some("Invalid or already used TOTP code.")),
-        )
-            .into_response()
-    };
-
-    let stored = match state.store.operator().await {
-        Ok(Some(op)) => op,
-        Ok(None) => return invalid(),
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                escape_html(&error.to_string()),
-            )
-                .into_response();
-        }
-    };
-
-    let Some(step) = operator::check_totp(
-        &stored.totp_secret,
-        &stored.username,
-        input.totp.trim(),
-        unix_now(),
-    ) else {
-        return invalid();
-    };
-
-    match state
-        .store
-        .record_totp_step(
-            step,
-            &operator.username,
-            "operator_step_up",
-            "fresh TOTP verified",
-        )
-        .await
-    {
-        Ok(()) => {}
-        Err(StoreError::TotpStepReused) => return invalid(),
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                escape_html(&error.to_string()),
-            )
-                .into_response();
-        }
-    }
-
-    let Some(new_token) = state.sessions.grant_step_up(&operator.token) else {
-        return Redirect::to("/operator/login").into_response();
-    };
-    let mut response = Redirect::to(next_path).into_response();
-    if let Some(cookie) = web::set_cookie_header(SESSION_COOKIE, &new_token) {
         response.headers_mut().append(header::SET_COOKIE, cookie);
     }
     response
@@ -653,7 +522,7 @@ async fn election_page(State(store): State<Store>) -> Response {
             escape_html(&e.name), escape_html(&e.date), escape_html(&e.scope), escape_html(&e.status), e.id, e.id
         )
     }).collect::<String>();
-    web::page("Election setup", &format!("<h1>Election setup</h1><p><a href=\"/operator/departments\">Departments</a> | <a href=\"/operator/settings\">Settings</a> | <a href=\"/operator/startup\">Start-up checks</a> | <a href=\"/operator/step-up?next=/operator/elections\">Step up (TOTP)</a></p><ul>{rows}</ul><h2>Create event</h2><form method=post>
+    web::page("Election setup", &format!("<h1>Election setup</h1><p><a href=\"/operator/departments\">Departments</a> | <a href=\"/operator/settings\">Settings</a> | <a href=\"/operator/startup\">Start-up checks</a></p><ul>{rows}</ul><h2>Create event</h2><form method=post>
         <label>Name <input name=name required></label><label>Date <input name=date type=date required></label>
         <label>Scope <select name=scope><option value=national>National</option><option value=district>District</option><option value=section>Section</option></select></label>
         <label>District <input name=district></label><label>Section <input name=section></label><button>Create draft event</button></form>")).into_response()
@@ -735,31 +604,24 @@ struct ReasonForm {
     reason: String,
 }
 
-fn require_step_up_and_reason<'a>(
-    state: &AppState,
-    operator: &AuthenticatedOperator,
-    reason: &'a str,
-    next_path: &str,
-) -> Result<&'a str, Response> {
+/// The one gate every sensitive operator action passes: a typed reason.
+///
+/// Trims the reason and returns it, or a 400 response when it is empty. TOTP and
+/// the step-up step are deferred (plan section 2, M5 decision 19), so there is no
+/// step-up check here. This is the single place to add one back: it would take the
+/// state and the operator again and refuse before the reason is accepted.
+///
+/// The caller writes the audit entry with the returned reason in the same writer
+/// command as the change.
+fn require_reason(reason: &str) -> Result<&str, Response> {
     let trimmed = reason.trim();
     if trimmed.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
-            Html(format!(
-                "<p>A typed reason is required.</p><a href=\"{}\">Back</a>",
-                escape_html(next_path)
-            )),
-        )
-            .into_response());
-    }
-    if !state.sessions.consume_step_up(&operator.token) {
-        let step_up_href = format!("/operator/step-up?next={}", next_path);
-        return Err((
-            StatusCode::FORBIDDEN,
-            Html(format!(
-                "<p>Fresh TOTP step-up required.</p><a href=\"{}\">Verify TOTP</a>",
-                escape_html(&step_up_href)
-            )),
+            web::page(
+                "Reason required",
+                "<h1>Reason required</h1><p>A typed reason is required. Go back and enter one.</p>",
+            ),
         )
             .into_response());
     }
@@ -768,15 +630,13 @@ fn require_step_up_and_reason<'a>(
 
 async fn open_election(
     State(state): State<AppState>,
-    Extension(operator): Extension<AuthenticatedOperator>,
     Path(id): Path<i64>,
     Form(form): Form<ReasonForm>,
 ) -> Response {
-    let reason =
-        match require_step_up_and_reason(&state, &operator, &form.reason, "/operator/elections") {
-            Ok(r) => r,
-            Err(resp) => return resp,
-        };
+    let reason = match require_reason(&form.reason) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
     match state.store.open_election(id, reason).await {
         Ok(_) => Redirect::to("/operator/elections").into_response(),
         Err(error) => store_error_response(error, "/operator/elections"),
@@ -785,15 +645,13 @@ async fn open_election(
 
 async fn close_election(
     State(state): State<AppState>,
-    Extension(operator): Extension<AuthenticatedOperator>,
     Path(id): Path<i64>,
     Form(form): Form<ReasonForm>,
 ) -> Response {
-    let reason =
-        match require_step_up_and_reason(&state, &operator, &form.reason, "/operator/elections") {
-            Ok(r) => r,
-            Err(resp) => return resp,
-        };
+    let reason = match require_reason(&form.reason) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
     match state.store.close_election(id, reason).await {
         Ok(()) => Redirect::to("/operator/elections").into_response(),
         Err(error) => store_error_response(error, "/operator/elections"),
@@ -845,11 +703,9 @@ async fn corrections_page(State(store): State<Store>, Path(election_id): Path<i6
             )
         })
         .collect::<String>();
-    let step_up_href =
-        format!("/operator/step-up?next=/operator/elections/{election_id}/corrections");
     let body = format!(
         "<h1>Corrections queue</h1>\
-         <p><a href=\"/operator/elections\">Elections</a> | <a href=\"{step_up_href}\">Step up (TOTP)</a></p>\
+         <p><a href=\"/operator/elections\">Elections</a></p>\
          <ul>{rows}</ul>"
     );
     web::page("Corrections queue", &body).into_response()
@@ -857,12 +713,11 @@ async fn corrections_page(State(store): State<Store>, Path(election_id): Path<i6
 
 async fn approve_correction(
     State(state): State<AppState>,
-    Extension(operator): Extension<AuthenticatedOperator>,
     Path((election_id, correction_id)): Path<(i64, i64)>,
     Form(form): Form<ReasonForm>,
 ) -> Response {
     let next = format!("/operator/elections/{election_id}/corrections");
-    let reason = match require_step_up_and_reason(&state, &operator, &form.reason, &next) {
+    let reason = match require_reason(&form.reason) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -878,12 +733,11 @@ async fn approve_correction(
 
 async fn reject_correction(
     State(state): State<AppState>,
-    Extension(operator): Extension<AuthenticatedOperator>,
     Path((election_id, correction_id)): Path<(i64, i64)>,
     Form(form): Form<ReasonForm>,
 ) -> Response {
     let next = format!("/operator/elections/{election_id}/corrections");
-    let reason = match require_step_up_and_reason(&state, &operator, &form.reason, &next) {
+    let reason = match require_reason(&form.reason) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -2083,20 +1937,51 @@ mod tests {
             })
     }
 
-    async fn setup_store_with_operator() -> (tempfile::TempDir, store::Store, Vec<u8>) {
+    async fn setup_store_with_operator() -> (tempfile::TempDir, store::Store) {
         let dir = tempfile::tempdir().unwrap();
         let store = store::Store::open(dir.path()).await.unwrap();
         let op = super::operator::NewOperator::generate("admin", "correct horse battery").unwrap();
         store
-            .create_operator(&op.username, &op.password_hash, &op.totp_secret)
+            .create_operator(&op.username, &op.password_hash)
             .await
             .unwrap();
-        (dir, store, op.totp_secret)
+        (dir, store)
+    }
+
+    /// Fetches the sign-in page; returns the CSRF cookie pair and its token.
+    async fn csrf_for_login(app: &axum::Router) -> (String, String) {
+        let login_get = app
+            .clone()
+            .oneshot(Request::get("/operator/login").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(login_get.status(), StatusCode::OK);
+        let csrf_cookie = cookie_pair(&login_get, "evote_csrf").unwrap();
+        let csrf_token = csrf_cookie.split_once('=').unwrap().1.to_owned();
+        (csrf_cookie, csrf_token)
+    }
+
+    /// POSTs the sign-in form with the given cookies and urlencoded body.
+    async fn post_login(
+        app: &axum::Router,
+        cookies: &str,
+        body: String,
+    ) -> axum::response::Response {
+        app.clone()
+            .oneshot(
+                Request::post("/operator/login")
+                    .header(header::COOKIE, cookies)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
     async fn operator_routes_require_session_and_redirect_to_login() {
-        let (_dir, store, _) = setup_store_with_operator().await;
+        let (_dir, store) = setup_store_with_operator().await;
         let app = super::app_with_store(store, crate::clock::Clocks::system());
 
         let response = app
@@ -2126,75 +2011,45 @@ mod tests {
 
     #[tokio::test]
     async fn login_generic_failure_success_logout_and_restart_clears_sessions() {
-        let (dir, store, secret) = setup_store_with_operator().await;
+        let (dir, store) = setup_store_with_operator().await;
         let app = super::app_with_store(store.clone(), crate::clock::Clocks::system());
+        let (csrf_cookie, csrf_token) = csrf_for_login(&app).await;
 
-        // Fetch login page to obtain CSRF cookie.
-        let login_get = app
-            .clone()
-            .oneshot(Request::get("/operator/login").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(login_get.status(), StatusCode::OK);
-        let csrf_cookie = cookie_pair(&login_get, "evote_csrf").unwrap();
-        let csrf_token = csrf_cookie.split_once('=').unwrap().1.to_owned();
-
-        let now = super::unix_now();
-        let valid_code = super::operator::generate_totp(&secret, "admin", now);
-
-        // Wrong password and wrong TOTP return the exact same generic failure.
-        let bad_pw = app
-            .clone()
-            .oneshot(
-                Request::post("/operator/login")
-                    .header(header::COOKIE, &csrf_cookie)
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(format!(
-                        "csrf={csrf_token}&username=admin&password=wrongpassword123&totp={valid_code}"
-                    )))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        // A wrong password and an unknown username return the exact same generic
+        // failure, and neither starts a session.
+        let bad_pw = post_login(
+            &app,
+            &csrf_cookie,
+            format!("csrf={csrf_token}&username=admin&password=wrongpassword123"),
+        )
+        .await;
         assert_eq!(bad_pw.status(), StatusCode::UNAUTHORIZED);
+        assert!(cookie_pair(&bad_pw, "evote_session").is_none());
         let bad_pw_body = axum::body::to_bytes(bad_pw.into_body(), 1024 * 64)
             .await
             .unwrap();
 
-        let bad_totp = app
-            .clone()
-            .oneshot(
-                Request::post("/operator/login")
-                    .header(header::COOKIE, &csrf_cookie)
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(format!(
-                        "csrf={csrf_token}&username=admin&password=correct%20horse%20battery&totp=000000"
-                    )))
-                    .unwrap(),
-            )
+        let bad_user = post_login(
+            &app,
+            &csrf_cookie,
+            format!("csrf={csrf_token}&username=nobody&password=correct%20horse%20battery"),
+        )
+        .await;
+        assert_eq!(bad_user.status(), StatusCode::UNAUTHORIZED);
+        assert!(cookie_pair(&bad_user, "evote_session").is_none());
+        let bad_user_body = axum::body::to_bytes(bad_user.into_body(), 1024 * 64)
             .await
             .unwrap();
-        assert_eq!(bad_totp.status(), StatusCode::UNAUTHORIZED);
-        let bad_totp_body = axum::body::to_bytes(bad_totp.into_body(), 1024 * 64)
-            .await
-            .unwrap();
-        assert_eq!(bad_pw_body, bad_totp_body);
+        assert_eq!(bad_pw_body, bad_user_body);
         assert!(String::from_utf8_lossy(&bad_pw_body).contains("Invalid credentials."));
 
-        // Valid login sets HttpOnly, SameSite=Strict session cookie.
-        let ok_login = app
-            .clone()
-            .oneshot(
-                Request::post("/operator/login")
-                    .header(header::COOKIE, &csrf_cookie)
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(format!(
-                        "csrf={csrf_token}&username=admin&password=correct%20horse%20battery&totp={valid_code}"
-                    )))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        // The password alone signs in, with an HttpOnly, SameSite=Strict session cookie.
+        let ok_login = post_login(
+            &app,
+            &csrf_cookie,
+            format!("csrf={csrf_token}&username=admin&password=correct%20horse%20battery"),
+        )
+        .await;
         assert_eq!(ok_login.status(), StatusCode::SEE_OTHER);
         assert_eq!(ok_login.headers()[header::LOCATION], "/operator/elections");
         let set_cookies: Vec<&str> = ok_login
@@ -2225,24 +2080,7 @@ mod tests {
             .unwrap();
         assert_eq!(elections.status(), StatusCode::OK);
 
-        // Reusing the same TOTP code on a new login is rejected.
-        let replay = app
-            .clone()
-            .oneshot(
-                Request::post("/operator/login")
-                    .header(header::COOKIE, &csrf_cookie)
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(format!(
-                        "csrf={csrf_token}&username=admin&password=correct%20horse%20battery&totp={valid_code}"
-                    )))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
-
-        // A restarted server (new app_with_store on the same DB) clears all sessions,
-        // and last_totp_step persists across restart.
+        // A restarted server (new app_with_store on the same DB) clears all sessions.
         drop(app);
         drop(store);
         let restarted_store = store::Store::open(dir.path()).await.unwrap();
@@ -2261,30 +2099,22 @@ mod tests {
             .unwrap();
         assert_eq!(after_restart.status(), StatusCode::SEE_OTHER);
 
-        // Reusing the same TOTP step after restart is still rejected.
-        let replay_after_restart = restarted_app
-            .oneshot(
-                Request::post("/operator/login")
-                    .header(header::COOKIE, &csrf_cookie)
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(format!(
-                        "csrf={csrf_token}&username=admin&password=correct%20horse%20battery&totp={valid_code}"
-                    )))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(replay_after_restart.status(), StatusCode::UNAUTHORIZED);
+        // The same credentials sign in again: nothing is single-use.
+        let again = post_login(
+            &restarted_app,
+            &csrf_cookie,
+            format!("csrf={csrf_token}&username=admin&password=correct%20horse%20battery"),
+        )
+        .await;
+        assert_eq!(again.status(), StatusCode::SEE_OTHER);
     }
 
     #[tokio::test]
-    async fn step_up_rotates_session_id_and_logout_revokes_session() {
-        let (_dir, store, secret) = setup_store_with_operator().await;
-        // Seed an earlier last_totp_step so we can use the current step cleanly.
-        let now = super::unix_now();
-        let current_code = super::operator::generate_totp(&secret, "admin", now);
+    async fn login_takes_a_username_and_password_only_and_audits_the_sign_in() {
+        let (_dir, store) = setup_store_with_operator().await;
         let app = super::app_with_store(store.clone(), crate::clock::Clocks::system());
 
+        // The form has no TOTP field.
         let login_get = app
             .clone()
             .oneshot(Request::get("/operator/login").body(Body::empty()).unwrap())
@@ -2292,50 +2122,64 @@ mod tests {
             .unwrap();
         let csrf_cookie = cookie_pair(&login_get, "evote_csrf").unwrap();
         let csrf_token = csrf_cookie.split_once('=').unwrap().1.to_owned();
-
-        // Sign in using a code from 30 seconds ago so the current step is still unused.
-        let earlier_code = super::operator::generate_totp(&secret, "admin", now - 30);
-        let login = app
-            .clone()
-            .oneshot(
-                Request::post("/operator/login")
-                    .header(header::COOKIE, &csrf_cookie)
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(format!(
-                        "csrf={csrf_token}&username=admin&password=correct%20horse%20battery&totp={earlier_code}"
-                    )))
-                    .unwrap(),
-            )
+        let page_bytes = axum::body::to_bytes(login_get.into_body(), 1024 * 64)
             .await
             .unwrap();
-        assert_eq!(login.status(), StatusCode::SEE_OTHER);
-        let session_cookie = cookie_pair(&login, "evote_session").unwrap();
-        let combined = format!("{csrf_cookie}; {session_cookie}");
+        let page = String::from_utf8_lossy(&page_bytes).to_lowercase();
+        assert!(page.contains("name=username") && page.contains("name=password"));
+        assert!(!page.contains("totp") && !page.contains("one-time-code"));
 
-        // Step-up with the current TOTP code rotates the session ID.
-        let step_up = app
-            .clone()
-            .oneshot(
-                Request::post("/operator/step-up")
-                    .header(header::COOKIE, &combined)
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(format!(
-                        "csrf={csrf_token}&totp={current_code}&next=/operator/elections"
-                    )))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(step_up.status(), StatusCode::SEE_OTHER);
-        let rotated_cookie = cookie_pair(&step_up, "evote_session").unwrap();
-        assert_ne!(session_cookie, rotated_cookie);
+        // A form with a username and a password and nothing else signs in.
+        let ok = post_login(
+            &app,
+            &csrf_cookie,
+            format!("csrf={csrf_token}&username=admin&password=correct%20horse%20battery"),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+        assert!(cookie_pair(&ok, "evote_session").is_some());
 
-        // Old session cookie is no longer valid.
+        // One audit entry for the sign-in, and a failed attempt adds none.
+        let failed = post_login(
+            &app,
+            &csrf_cookie,
+            format!("csrf={csrf_token}&username=admin&password=wrongpassword123"),
+        )
+        .await;
+        assert_eq!(failed.status(), StatusCode::UNAUTHORIZED);
+        let entries = store.audit_entries().await.unwrap();
+        let logins: Vec<_> = entries
+            .iter()
+            .filter(|e| e.action == "operator_login")
+            .collect();
+        assert_eq!(logins.len(), 1);
+        assert_eq!(logins[0].actor, "admin");
+    }
+
+    #[tokio::test]
+    async fn login_rotates_the_session_id_and_logout_revokes_session() {
+        let (_dir, store) = setup_store_with_operator().await;
+        let app = super::app_with_store(store.clone(), crate::clock::Clocks::system());
+        let (csrf_cookie, csrf_token) = csrf_for_login(&app).await;
+        let form = format!("csrf={csrf_token}&username=admin&password=correct%20horse%20battery");
+
+        let first = post_login(&app, &csrf_cookie, form.clone()).await;
+        assert_eq!(first.status(), StatusCode::SEE_OTHER);
+        let first_session = cookie_pair(&first, "evote_session").unwrap();
+        let first_cookies = format!("{csrf_cookie}; {first_session}");
+
+        // Signing in again while holding a session replaces its ID.
+        let second = post_login(&app, &first_cookies, form).await;
+        assert_eq!(second.status(), StatusCode::SEE_OTHER);
+        let second_session = cookie_pair(&second, "evote_session").unwrap();
+        assert_ne!(first_session, second_session);
+
+        // The old session cookie is no longer valid.
         let old_check = app
             .clone()
             .oneshot(
                 Request::get("/operator/elections")
-                    .header(header::COOKIE, &combined)
+                    .header(header::COOKIE, &first_cookies)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2343,13 +2187,36 @@ mod tests {
             .unwrap();
         assert_eq!(old_check.status(), StatusCode::SEE_OTHER);
 
-        // New rotated session cookie works and can log out.
-        let rotated_combined = format!("{csrf_cookie}; {rotated_cookie}");
+        // The new one works; the step-up page is gone; logout revokes the session.
+        let second_cookies = format!("{csrf_cookie}; {second_session}");
+        let works = app
+            .clone()
+            .oneshot(
+                Request::get("/operator/elections")
+                    .header(header::COOKIE, &second_cookies)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(works.status(), StatusCode::OK);
+        let step_up = app
+            .clone()
+            .oneshot(
+                Request::get("/operator/step-up")
+                    .header(header::COOKIE, &second_cookies)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(step_up.status(), StatusCode::NOT_FOUND);
+
         let logout = app
             .clone()
             .oneshot(
                 Request::post("/operator/logout")
-                    .header(header::COOKIE, &rotated_combined)
+                    .header(header::COOKIE, &second_cookies)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(format!("csrf={csrf_token}")))
                     .unwrap(),
@@ -2362,7 +2229,7 @@ mod tests {
         let after_logout = app
             .oneshot(
                 Request::get("/operator/elections")
-                    .header(header::COOKIE, &rotated_combined)
+                    .header(header::COOKIE, &second_cookies)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2370,12 +2237,15 @@ mod tests {
             .unwrap();
         assert_eq!(after_logout.status(), StatusCode::SEE_OTHER);
 
-        // Audit log recorded login, step-up, and logout.
+        // Audit log recorded both sign-ins and the sign-out, and no step-up.
         let entries = store.audit_entries().await.unwrap();
         let actions: Vec<&str> = entries.iter().map(|e| e.action.as_str()).collect();
-        assert!(actions.contains(&"operator_login"));
-        assert!(actions.contains(&"operator_step_up"));
+        assert_eq!(
+            actions.iter().filter(|a| **a == "operator_login").count(),
+            2
+        );
         assert!(actions.contains(&"operator_logout"));
+        assert!(!actions.contains(&"operator_step_up"));
     }
 
     #[tokio::test]
@@ -2383,8 +2253,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = store::Store::open(dir.path()).await.unwrap();
         let hash = crate::operator::hash_password("correct-horse-battery-staple").unwrap();
-        let secret = b"12345678901234567890";
-        store.create_operator("admin", &hash, secret).await.unwrap();
+        store.create_operator("admin", &hash).await.unwrap();
         let app = super::app_with_store(store.clone(), crate::clock::Clocks::system());
 
         // Obtain CSRF cookie and sign in.
@@ -2395,11 +2264,6 @@ mod tests {
             .unwrap();
         let csrf_cookie = cookie_pair(&login_get, "evote_csrf").unwrap();
         let csrf_token = csrf_cookie.split_once('=').unwrap().1.to_owned();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let totp = crate::operator::generate_totp(secret, "admin", now);
         let login_res = app
             .clone()
             .oneshot(
@@ -2407,7 +2271,7 @@ mod tests {
                     .header(header::COOKIE, &csrf_cookie)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(format!(
-                        "csrf={csrf_token}&username=admin&password=correct-horse-battery-staple&totp={totp}"
+                        "csrf={csrf_token}&username=admin&password=correct-horse-battery-staple"
                     )))
                     .unwrap(),
             )

@@ -248,6 +248,108 @@ async fn migration_0004_applies_to_a_0003_database() {
 }
 
 #[tokio::test]
+async fn migration_0005_applies_to_a_0004_database_and_keeps_the_operator() {
+    let dir = tempfile::tempdir().unwrap();
+    let migrations = tempfile::tempdir().unwrap();
+    for (name, sql) in [
+        (
+            "0001_audit_log.sql",
+            include_str!("../migrations/main/0001_audit_log.sql"),
+        ),
+        (
+            "0002_schema.sql",
+            include_str!("../migrations/main/0002_schema.sql"),
+        ),
+        (
+            "0003_enrollment.sql",
+            include_str!("../migrations/main/0003_enrollment.sql"),
+        ),
+        (
+            "0004_sessions.sql",
+            include_str!("../migrations/main/0004_sessions.sql"),
+        ),
+    ] {
+        std::fs::write(migrations.path().join(name), sql).unwrap();
+    }
+    let mut conn = SqliteConnectOptions::new()
+        .filename(dir.path().join(MAIN_DB))
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::migrate::Migrator::new(migrations.path())
+        .await
+        .unwrap()
+        .run(&mut conn)
+        .await
+        .unwrap();
+    // A 0004 database as it stands today: an operator with a TOTP secret and the
+    // last accepted TOTP step in `settings`.
+    conn.execute(
+        sqlx::query(
+            "INSERT INTO operator (username, password_hash, totp_secret) VALUES ('admin', '$argon2id$stub', ?)",
+        )
+        .bind(vec![9u8; 20]),
+    )
+    .await
+    .unwrap();
+    conn.execute("INSERT INTO settings (key, value) VALUES ('last_totp_step', '57000000')")
+        .await
+        .unwrap();
+    sqlx::Connection::close(conn).await.unwrap();
+
+    let store = Store::open(dir.path()).await.unwrap();
+
+    // The account survives, and its old secret is kept so TOTP can return.
+    let operator = store.operator().await.unwrap().unwrap();
+    assert_eq!(operator.username, "admin");
+    assert_eq!(operator.password_hash, "$argon2id$stub");
+    let mut conn = raw(dir.path()).await;
+    let (secret,): (Option<Vec<u8>>,) = sqlx::query_as("SELECT totp_secret FROM operator")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(secret, Some(vec![9u8; 20]));
+    // The step record is gone; other settings stay.
+    let (steps,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM settings WHERE key = 'last_totp_step'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(steps, 0);
+    let (delay,): (String,) =
+        sqlx::query_as("SELECT value FROM settings WHERE key = 'ballot_delay_max_seconds'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(delay, "20");
+
+    // The username is still unique and still cannot be blank.
+    assert!(
+        conn.execute("INSERT INTO operator (username, password_hash) VALUES ('admin', 'x')")
+            .await
+            .is_err()
+    );
+    assert!(
+        conn.execute("INSERT INTO operator (username, password_hash) VALUES ('  ', 'x')")
+            .await
+            .is_err()
+    );
+
+    // A new account needs no secret.
+    conn.execute("DELETE FROM operator").await.unwrap();
+    store
+        .create_operator("second", "$argon2id$other")
+        .await
+        .unwrap();
+    let (secret,): (Option<Vec<u8>>,) = sqlx::query_as("SELECT totp_secret FROM operator")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(secret, None);
+}
+
+#[tokio::test]
 async fn damaged_database_files_fail_the_named_check() {
     for (file, expected) in [
         (MAIN_DB, "integrity_check of main.db"),

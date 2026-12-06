@@ -26,16 +26,16 @@ Sub-plan of the Portable Election System design specification. It covers only th
 
 One signed-in person holds all duties. The app compensates for the missing separation:
 
-- **Second factor for sensitive actions.** Voiding a session, vacating a position, extending a session, approving the top 3, breaking a tie, publishing results and approving roll corrections each ask for a fresh TOTP code.
+- **Second factor for sensitive actions: deferred.** TOTP and the fresh-code step-up are not built for now. The operator signs in with username and password only. Until TOTP returns, voiding a session, vacating a position, extending or resuming a session, approving the top 3, breaking a tie, publishing results and approving roll corrections each require a typed reason plus an audit entry, and nothing else. The server keeps one named function, `require_reason`, where a step-up check can be added back (section 2.1).
 - **Everything is audited.** Each of those actions needs a typed reason and is written to the hash-chained audit log.
 - **Keys stay off the server.** The tally private key and signing key live on the operator's USB stick and are loaded into memory only to sign or tally.
 - **No voter self-service.** Voters cannot revoke or re-enroll a phone. Only the operator can.
 
 ### 2.1 Operator account and session
 
-- **First account.** A one-time offline command, `server operator-init`, creates the only operator before the first start. It prompts for a username and password (stored as an Argon2id hash), generates the TOTP secret, shows it once as base32 text and an `otpauth://` URI (a terminal QR code can be added later), and writes an audit entry. It refuses to run if an `operator` row exists. There is no web route for creating or resetting the operator; a reset is a deliberate offline command run on the host.
-- **Session.** A random 256-bit session ID in an HttpOnly, SameSite=Strict cookie; only its hash is stored. Idle timeout 15 minutes, absolute cap 4 hours. The ID is replaced at sign-in and after every step-up. All operator sessions end when the server restarts.
-- **Fresh TOTP.** A code verified within the last 60 seconds, valid for one sensitive action only. A time step that was already used is rejected; the last accepted step is kept in `settings` as `last_totp_step`, so the rule also holds across a restart. There is no lockout or delay after failed sign-ins.
+- **First account.** A one-time offline command, `server operator-init`, creates the only operator before the first start. It prompts for a username and password (stored as an Argon2id hash) and writes an audit entry. It creates and shows no TOTP secret while TOTP is deferred. It refuses to run if an `operator` row exists. There is no web route for creating or resetting the operator; a reset is a deliberate offline command run on the host.
+- **Session.** A random 256-bit session ID in an HttpOnly, SameSite=Strict cookie; only its hash is stored. Idle timeout 15 minutes, absolute cap 4 hours. The ID is replaced at sign-in. All operator sessions end when the server restarts.
+- **Fresh TOTP (deferred).** Not built for now. Design to restore: a code verified within the last 60 seconds, valid for one sensitive action only, the session ID replaced after each step-up, and a time step that was already used rejected, with the last accepted step kept durably so the rule holds across a restart. Migration 0005 made `operator.totp_secret` nullable (an existing secret is left in place, new accounts get none) and removed the `last_totp_step` settings row; restoring TOTP needs a new migration for that row and for creating the secret in `operator-init`. There is no lockout or delay after failed sign-ins.
 
 ## 3. Domain model
 
@@ -112,7 +112,7 @@ A form with the same fields and the same validation adds or edits one voter. The
 ### 4.4 Voter-reported corrections
 
 - A voter who finds an error in their record can edit it while confirming it during enrollment.
-- The edit is saved as a **pending correction** beside the roll value and changes nothing until the operator approves it, with TOTP. The operator sees a queue with old value, new value and voter.
+- The edit is saved as a **pending correction** beside the roll value and changes nothing until the operator approves it, with a typed reason and an audit entry (TOTP deferred). The operator sees a queue with old value, new value and voter.
 - Until approved, qualification, scope and counts use the roll value.
 - Corrections to license number and birthdate are marked high risk, since they are the identity pair.
 - After the election opens, an approved correction to district or section does not change who may vote or any position's `R`. Those were fixed at opening. The queue warns the operator.
@@ -207,13 +207,13 @@ The operator orders the positions before the election opens, and may reorder or 
 
 ### 7.4 Position states
 
-`draft` → `ready` → `s1_open` → `s1_closed` → (`elected`, or `top3_review` → `s2_ready` → `s2_open` → `s2_closed` → `elected`). From any state the operator can void (reason, TOTP), which returns the position to `ready`. From `elected` the operator can vacate (section 3.5). The states are an enum in `election-core`, so illegal transitions do not compile. They are stored as `draft`, `ready`, `s1_open`, `s1_closed`, `top3_review`, `s2_ready`, `s2_open`, `s2_closed`, `elected` and `vacated`.
+`draft` → `ready` → `s1_open` → `s1_closed` → (`elected`, or `top3_review` → `s2_ready` → `s2_open` → `s2_closed` → `elected`). From any state the operator can void (reason), which returns the position to `ready`. From `elected` the operator can vacate (section 3.5). The states are an enum in `election-core`, so illegal transitions do not compile. They are stored as `draft`, `ready`, `s1_open`, `s1_closed`, `top3_review`, `s2_ready`, `s2_open`, `s2_closed`, `elected` and `vacated`.
 
 **Void** is offered from every unfinished state and from a suspended session, not from `elected` (a recorded result changes only by vacating). The session row is marked voided with its reason, the position returns to `ready`, and the spool, participation and ballot records of that session are kept and flagged. Voiding a stage 2 session returns the position to `ready`, so the rerun starts at stage 1.
 
 ### 7.5 Interruptions
 
-If the server restarts mid-session, then before it accepts connections it replays the spool (from M6) and marks every open session `suspended`, with one audit entry; a session already suspended is not logged again. A clean stop and a crash take the same path. A suspended session accepts nothing, shows as paused to voters, and still blocks other starts and closing the election. The operator can only **resume** it (TOTP, a reason and a new duration, which is logged) or void it; Close now and Extend are refused. Voters unlock again, because unlock sessions are in memory. A receipt is issued only after the data is durable, so no receipted ballot is lost.
+If the server restarts mid-session, then before it accepts connections it replays the spool (from M6) and marks every open session `suspended`, with one audit entry; a session already suspended is not logged again. A clean stop and a crash take the same path. A suspended session accepts nothing, shows as paused to voters, and still blocks other starts and closing the election. The operator can only **resume** it (a reason and a new duration, which is logged) or void it; Close now and Extend are refused. Voters unlock again, because unlock sessions are in memory. A receipt is issued only after the data is durable, so no receipted ballot is lost.
 
 ### 7.6 Start-up checks and the clock
 
@@ -260,7 +260,7 @@ SQLite, in `main.db` unless noted.
 | `approvals` | position_session_id, approved_list, tie_decisions, reasons, signature |
 | `tallies` | position_session_id, counts, invalid_count, merkle_root, signature, published_at |
 | `audit_log` | id, at, actor, action, detail, prev_hash, hash. `at` is covered by the hash. No per-voter voting events |
-| `operator` | id, username, password_hash, totp_secret |
+| `operator` | id, username, password_hash, totp_secret (nullable; unused while TOTP is deferred) |
 | `settings` | key, value. Includes default stage durations and "approve enrollments" |
 | `ballots` (in `ballots.db`) | id (random), position_session_id, sealed_payload, inclusion_hash. No timestamp, sequence or voter |
 
@@ -293,7 +293,7 @@ The spool is written before participation commits, so replay after a crash must 
 
 ### 10.2 Main routes
 
-- **Operator** (TOTP sign-in): election setup, districts and sections, license levels page, departments page, positions (scope and rules), nominees (roll voters and outside people), roll (import, reception form, export), corrections queue, enrollments list, console (start, close, extend, void, vacate), top-3 review, results and printing, audit log.
+- **Operator** (password sign-in): election setup, districts and sections, license levels page, departments page, positions (scope and rules), nominees (roll voters and outside people), roll (import, reception form, export), corrections queue, enrollments list, console (start, close, extend, void, vacate), top-3 review, results and printing, audit log.
 - **Voter**: match and confirm, PIN, session unlock, ballot, submit and receipt, published results and receipt check.
 - **System**: SSE stream, connectivity probes, health.
 
@@ -345,7 +345,7 @@ A closed binary is harder for others to audit. To keep the election checkable:
 | M0 Foundation | Workspace, migrations, CI, release profile, audit log and hash chain | A release build produces a stripped binary with embedded assets, and the audit chain verifies |
 | M1 Rules | `election-core`: stage machine, decision rule with `R`, scope filtering, qualification, top-3, ties, vacancy | Property tests pass for the 2/3 boundary with abstainers in `R`, section and district scope, ties and vacancy chains |
 | M2 Roll | Districts, sections, license-level page, Excel template, import preview and commit, reception form, export, freeze at open | A 1,000-row file imports atomically, bad rows show clear reasons, and a frozen roll rejects edits |
-| M3 Setup | Event scope, departments page, positions with scope and rules, nominees including outside people, corrections queue, TOTP sign-in | National, district and section events, and a section position inside a national event, each compute the right `R` and nominee list |
+| M3 Setup | Event scope, departments page, positions with scope and rules, nominees including outside people, corrections queue, operator sign-in | National, district and section events, and a section position inside a national event, each compute the right `R` and nominee list |
 | M4 Enrollment | Match, confirm, edit-as-correction, PIN, device record, credential, lockouts, revoke and re-enroll | A voter with a stale record enrolls, the correction waits for approval, and a credential from another election is refused |
 | M5 Sessions | Console, timer, push, sequential rule, void, extend, suspend and resume, start-up checks, venue display | Two positions cannot be open at once, a session closes by itself at zero, and a killed server resumes cleanly |
 | M6 Voting | Browser sealing, spool, participation, receipts, idempotent submit, scope check | Out-of-scope voters are refused, repeated submits yield one ballot, and no voter-to-ballot link is found in files or logs |
@@ -360,7 +360,7 @@ A closed binary is harder for others to audit. To keep the election checkable:
 | 2/3 of all registered voters is hard to reach | Stated in 6.1. Positions with low turnout go to stage 2 |
 | Voter corrections could change scope or qualification | Corrections apply only when approved, and scope and `R` are fixed at opening |
 | Open nominations (outside people, rule exceptions) | Typed reason, audit log |
-| Single operator can act alone | TOTP, typed reasons, audit log, keys on USB |
+| Single operator can act alone | Typed reasons, audit log, keys on USB (TOTP deferred) |
 | Closed binary reduces auditability | Binary hash recorded, open evidence format, verifier |
 | Storage cannot be shared between hosts | Credential trait now, same-hostname plan later |
 

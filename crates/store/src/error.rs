@@ -57,8 +57,6 @@ pub enum StoreError {
     AnotherElectionLive,
     #[error("an operator account already exists")]
     OperatorExists,
-    #[error("TOTP code has already been used")]
-    TotpStepReused,
     #[error("this voter already has an active or pending device")]
     DeviceAlreadyLive,
     #[error("device not found")]

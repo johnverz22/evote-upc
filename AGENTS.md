@@ -39,7 +39,7 @@ Read the relevant sections before changing behavior. If the documents are unclea
 - Issue a receipt only after the spool entry and participation row are durable.
 - Stage 1 win: `3 * N >= 2 * R` in integer arithmetic, with `R` fixed at election opening.
 - Only one position session is open at a time. Deadlines use the server's monotonic clock.
-- Sensitive operator actions need fresh TOTP, a typed reason and an audit entry.
+- Sensitive operator actions need a typed reason and an audit entry. Fresh TOTP is deferred (plan section 2): operators sign in with username and password only, and `require_reason` is the one place a step-up check would be added back.
 - The tally private key and signing key never live on the server or in this repository.
 - Use established crates for all cryptography. Write none by hand.
 - The system must work fully offline.
