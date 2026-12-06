@@ -713,6 +713,10 @@ dependencies = [
 [[package]]
 name = "evidence-format"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "fast-float2"
