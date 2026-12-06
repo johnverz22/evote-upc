@@ -170,9 +170,11 @@ async fn session_triggers_reject_violations() {
             .is_err()
     );
     assert!(
-        conn.execute("UPDATE positions SET elected_reason = 'other' WHERE elected_reason IS NOT NULL")
-            .await
-            .is_err()
+        conn.execute(
+            "UPDATE positions SET elected_reason = 'other' WHERE elected_reason IS NOT NULL"
+        )
+        .await
+        .is_err()
     );
     for immutable in [
         "UPDATE position_sessions SET id = 99",

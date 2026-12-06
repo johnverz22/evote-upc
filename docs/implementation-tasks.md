@@ -207,7 +207,7 @@ Decisions (settled here so none of them blocks work):
 17. **Migration `0004_sessions.sql`.** `position_sessions.suspended_at`; `positions.elected_nominee_id` and `elected_reason`; settings row `ballot_delay_max_seconds`; trigger `positions_state_valid`; trigger making `position_sessions` rows final once closed or voided and keeping `id`, `position_id`, `stage`, `opened_at` and `duration_seconds` immutable; trigger refusing `closed_at` on a suspended session.
 18. **Between M5 and M7.** Close lands in `s1_closed` or `s2_closed`. Recording a winner, top-3 review and stage 2 arrive in M7.4, and until then a closed position blocks every other start (decision 5). In M5 rehearsals the operator moves on by voiding. This is expected and is stated on the console next to the blocked Start buttons.
 
-- [ ] M5.0 Foundations (new; no operator-visible behavior)
+- [x] M5.0 Foundations (new; no operator-visible behavior)
   - [ ] Migration `0004_sessions.sql` per decision 17
   - [ ] `election-core`: `PositionState::as_str` and `parse`; `session` module (decisions 3 to 5): constants, phase function, `extend`, `validate_duration`, `admit_submit`, `can_start`; property tests: the deadline never moves earlier, extend after the deadline is refused, the phase only moves forward, `admit_submit` refuses exactly from the deadline on, `can_start` agrees with `can_start_session` for stage 1
   - [ ] `store`: reads for the open or suspended session, turnout count, last audit time and the last N audit rows; one writer command per transition (start, close, extend, void, resume, suspend-all, elect unopposed), each in one transaction with its audit entry

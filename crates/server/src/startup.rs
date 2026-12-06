@@ -86,11 +86,17 @@ impl StartupGate {
     }
 
     pub(crate) fn set_confirmed(&self) {
-        self.answers.lock().expect("gate lock poisoned").clock_confirmed = true;
+        self.answers
+            .lock()
+            .expect("gate lock poisoned")
+            .clock_confirmed = true;
     }
 
     pub(crate) fn set_override(&self, reason: &str) {
-        self.answers.lock().expect("gate lock poisoned").backup_override = Some(reason.to_owned());
+        self.answers
+            .lock()
+            .expect("gate lock poisoned")
+            .backup_override = Some(reason.to_owned());
     }
 
     pub(crate) async fn status(
@@ -154,7 +160,9 @@ fn render(status: &StartupStatus) -> Html<String> {
         |refusal| format!("Sessions are blocked: {refusal}."),
     );
     let confirm = if status.clock_ok && !status.clock_confirmed {
-        format!("<form method=post action=\"{PAGE}/confirm\"><button>Time is correct</button></form>")
+        format!(
+            "<form method=post action=\"{PAGE}/confirm\"><button>Time is correct</button></form>"
+        )
     } else {
         String::new()
     };
@@ -299,7 +307,9 @@ mod tests {
             .oneshot(post(
                 "/operator/login",
                 &csrf,
-                format!("csrf={token}&username=admin&password=correct%20horse%20battery&totp={code}"),
+                format!(
+                    "csrf={token}&username=admin&password=correct%20horse%20battery&totp={code}"
+                ),
             ))
             .await
             .unwrap();

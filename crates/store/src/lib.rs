@@ -19,8 +19,8 @@ use sqlx::{
 };
 
 pub use error::StoreError;
-pub use sessions::{CloseTrigger, SessionRecord, StartedSession, StartupReport};
 use roll::{ReferenceData, Voter};
+pub use sessions::{CloseTrigger, SessionRecord, StartedSession, StartupReport};
 use writer::WriterHandle;
 
 /// File name of the main database inside the data directory.

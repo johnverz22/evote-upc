@@ -457,10 +457,7 @@ async fn suspend_all(conn: &mut SqliteConnection) -> Result<usize, StoreError> {
     Ok(sessions.len())
 }
 
-async fn elect_unopposed(
-    conn: &mut SqliteConnection,
-    position_id: i64,
-) -> Result<i64, StoreError> {
+async fn elect_unopposed(conn: &mut SqliteConnection, position_id: i64) -> Result<i64, StoreError> {
     let mut tx = conn.begin().await?;
     let position = load_position(&mut tx, position_id).await?;
     if position.election_status != "open" {

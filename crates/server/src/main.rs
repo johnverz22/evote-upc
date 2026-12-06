@@ -75,13 +75,13 @@ async fn main() -> anyhow::Result<()> {
     let backup_dir = std::env::var_os("EVOTE_BACKUP_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    let controller = SessionController::configured(store, Clocks::system(), backup_dir, Some(report));
+    let controller =
+        SessionController::configured(store, Clocks::system(), backup_dir, Some(report));
     drive(controller.clone());
 
     axum::serve(
         listener,
-        server::app_with_controller(controller)
-            .into_make_service_with_connect_info::<SocketAddr>(),
+        server::app_with_controller(controller).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;

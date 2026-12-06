@@ -146,7 +146,12 @@ impl State {
                     0
                 };
                 (
-                    (phase, Some(active.position_id), Some(active.stage), deadline),
+                    (
+                        phase,
+                        Some(active.position_id),
+                        Some(active.stage),
+                        deadline,
+                    ),
                     remaining,
                 )
             }
@@ -401,7 +406,7 @@ impl SessionController {
                 .extend_session(session_id, seconds, &reason)
                 .await?;
             timer.deadline_ms.store(deadline, Ordering::SeqCst);
-            this.public_state();
+            let _ = this.public_state();
             Ok(())
         })
         .await
@@ -567,7 +572,11 @@ impl SessionController {
         if let Some(difference) = to_log {
             self.inner
                 .store
-                .append_audit("system", "clock_jump", &format!("difference_ms={difference}"))
+                .append_audit(
+                    "system",
+                    "clock_jump",
+                    &format!("difference_ms={difference}"),
+                )
                 .await?;
         }
         Ok(())
@@ -678,7 +687,9 @@ mod tests {
         assert!(store.unfinished_session().await.unwrap().is_none());
         assert!(matches!(
             controller.start(second, Stage::One, 60).await,
-            Err(ControllerError::Store(StoreError::AnotherPositionUnfinished))
+            Err(ControllerError::Store(
+                StoreError::AnotherPositionUnfinished
+            ))
         ));
     }
 
@@ -699,7 +710,12 @@ mod tests {
         manual.advance_ms(60_000);
         let permit = controller.admit_submit().unwrap();
         controller.close_now(started.session_id).await.unwrap();
-        assert!(controller.extend(started.session_id, 10, "late").await.is_err());
+        assert!(
+            controller
+                .extend(started.session_id, 10, "late")
+                .await
+                .is_err()
+        );
         manual.advance_ms(session::COMMIT_GRACE_MS);
         assert!(!permit.may_commit());
         controller.tick().await.unwrap();
