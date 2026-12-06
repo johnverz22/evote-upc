@@ -29,14 +29,22 @@ BEGIN
     SELECT RAISE(ABORT, 'the recorded winner is write-once');
 END;
 
+-- A closed or voided session is final, with one exception: a closed session may be
+-- flagged as voided, once, when the operator voids the round (decision 7). Nothing
+-- else about it may change.
 CREATE TRIGGER position_sessions_final BEFORE UPDATE ON position_sessions
-WHEN OLD.closed_at IS NOT NULL
-    OR OLD.voided_at IS NOT NULL
-    OR NEW.id IS NOT OLD.id
+WHEN NEW.id IS NOT OLD.id
     OR NEW.position_id IS NOT OLD.position_id
     OR NEW.stage IS NOT OLD.stage
     OR NEW.opened_at IS NOT OLD.opened_at
     OR NEW.duration_seconds IS NOT OLD.duration_seconds
+    OR OLD.voided_at IS NOT NULL
+    OR (OLD.closed_at IS NOT NULL
+        AND (NEW.voided_at IS NULL
+            OR NEW.closed_at IS NOT OLD.closed_at
+            OR NEW.suspended_at IS NOT OLD.suspended_at
+            OR NEW.deadline IS NOT OLD.deadline
+            OR NEW.extended_seconds IS NOT OLD.extended_seconds))
 BEGIN
     SELECT RAISE(ABORT, 'position session is final or the field is immutable');
 END;

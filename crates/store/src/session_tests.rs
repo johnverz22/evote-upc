@@ -300,3 +300,57 @@ async fn broken_foreign_key_and_tampered_audit_chain_abort_the_start() {
         })
     ));
 }
+
+#[tokio::test]
+async fn voiding_flags_every_session_of_the_round_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let (_, [first, second, _]) = open_election(&store).await;
+    let mut conn = raw(dir.path()).await;
+
+    // Void from an open session, from a closed one, and again after a rerun.
+    let open = store.start_session(first, Stage::One, 60).await.unwrap();
+    store.void_position(first, "mistake").await.unwrap();
+    let closed = store.start_session(first, Stage::One, 60).await.unwrap();
+    store
+        .close_session(closed.session_id, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    store.void_position(first, "rerun").await.unwrap();
+
+    type FlagRow = (i64, Option<String>, Option<String>, Option<String>);
+    let rows: Vec<FlagRow> = sqlx::query_as(
+        "SELECT id, closed_at, voided_at, void_reason FROM position_sessions ORDER BY id",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].0, open.session_id);
+    assert_eq!(rows[0].3.as_deref(), Some("mistake"));
+    assert_eq!(rows[1].0, closed.session_id);
+    assert!(rows[1].1.is_some(), "closed_at is kept");
+    assert!(rows[1].2.is_some(), "the closed row is flagged");
+    assert_eq!(rows[1].3.as_deref(), Some("rerun"));
+
+    // A voided row never changes again, and a closed row may only gain the flag.
+    for sql in [
+        "UPDATE position_sessions SET void_reason = 'other' WHERE id = 2",
+        "UPDATE position_sessions SET voided_at = NULL, void_reason = NULL WHERE id = 2",
+    ] {
+        assert!(conn.execute(sql).await.is_err(), "{sql}");
+    }
+    let other = store.start_session(second, Stage::One, 60).await.unwrap();
+    store
+        .close_session(other.session_id, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    for sql in [
+        "UPDATE position_sessions SET closed_at = 'x' WHERE id = 3",
+        "UPDATE position_sessions SET extended_seconds = 5 WHERE id = 3",
+        "UPDATE position_sessions SET suspended_at = 'x' WHERE id = 3",
+        "UPDATE position_sessions SET deadline = 'x' WHERE id = 3",
+    ] {
+        assert!(conn.execute(sql).await.is_err(), "{sql}");
+    }
+}

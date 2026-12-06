@@ -1,0 +1,512 @@
+//! The operator console: positions, the active session, the turnout count and
+//! recent audit events (`docs/implementation-tasks.md` M5.1, decisions 16 and 18).
+//!
+//! Counts and states only. No voter or ballot field is read here, and the audit
+//! list shows time, actor and action, never the detail text.
+
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    response::{Html, IntoResponse, Response},
+};
+use election_core::session::Stage;
+use store::{PositionRecord, SessionRecord, StoreError};
+
+use crate::controller::{PublicPhase, SessionController};
+use crate::startup::GateRefusal;
+use crate::{escape_html, store_error_response, web};
+
+const AUDIT_ROWS: u32 = 10;
+const BACK: &str = "/operator/elections";
+
+/// Why a position's Start button is disabled, in the order the reasons are checked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StartBlock {
+    ElectionNotOpen,
+    ChecksIncomplete,
+    PositionNotReady,
+    Unopposed,
+    AnotherUnfinished,
+}
+
+impl StartBlock {
+    fn text(self) -> &'static str {
+        match self {
+            Self::ElectionNotOpen => "election not open",
+            Self::ChecksIncomplete => "start-up checks incomplete",
+            Self::PositionNotReady => "this position is not ready to start",
+            Self::Unopposed => "unopposed: elect unopposed instead",
+            Self::AnotherUnfinished => "another position is unfinished",
+        }
+    }
+}
+
+/// The reason Start is disabled for `position`, or `None` if it could start.
+fn start_block(
+    election_open: bool,
+    gate: Option<GateRefusal>,
+    position: &PositionRecord,
+    all: &[PositionRecord],
+) -> Option<StartBlock> {
+    use election_core::rules::PositionState;
+    if !election_open {
+        return Some(StartBlock::ElectionNotOpen);
+    }
+    let state = PositionState::parse(&position.state)?;
+    let startable = matches!(state, PositionState::Ready | PositionState::Stage2Ready);
+    if !startable {
+        return Some(StartBlock::PositionNotReady);
+    }
+    let others_unfinished = all.iter().any(|other| {
+        other.id != position.id
+            && PositionState::parse(&other.state).is_some_and(election_core::session::is_unfinished)
+    });
+    if others_unfinished {
+        return Some(StartBlock::AnotherUnfinished);
+    }
+    if state == PositionState::Ready && position.is_unopposed {
+        return Some(StartBlock::Unopposed);
+    }
+    if gate.is_some() {
+        return Some(StartBlock::ChecksIncomplete);
+    }
+    None
+}
+
+fn mm_ss(milliseconds: u64) -> String {
+    let seconds = milliseconds.div_ceil(1000);
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn state_label(state: &str) -> &'static str {
+    match state {
+        "draft" => "draft",
+        "ready" => "ready",
+        "s1_open" => "stage 1 open",
+        "s1_closed" => "stage 1 closed",
+        "top3_review" => "top-3 review",
+        "s2_ready" => "stage 2 ready",
+        "s2_open" => "stage 2 open",
+        "s2_closed" => "stage 2 closed",
+        "elected" => "elected",
+        "vacated" => "vacated",
+        _ => "unknown",
+    }
+}
+
+fn session_panel(
+    session: Option<&SessionRecord>,
+    titles: &[PositionRecord],
+    controller: &SessionController,
+    turnout: i64,
+) -> String {
+    let Some(session) = session else {
+        return "<p>No session is running.</p>".to_owned();
+    };
+    let title = titles
+        .iter()
+        .find(|p| p.id == session.position_id)
+        .map_or_else(String::new, |p| escape_html(&p.title));
+    let stage = if session.stage == Stage::Two.number() {
+        2
+    } else {
+        1
+    };
+    let public = controller.public_state();
+    let status = if session.suspended_at.is_some() {
+        "paused (suspended by a restart)".to_owned()
+    } else {
+        match public.phase {
+            PublicPhase::Open => format!("open, time left {}", mm_ss(public.remaining_ms)),
+            PublicPhase::Closing => "closing".to_owned(),
+            PublicPhase::Paused => "paused".to_owned(),
+            PublicPhase::Waiting => "starting".to_owned(),
+        }
+    };
+    format!(
+        "<p><strong>{title}</strong>, stage {stage}</p>\
+         <p>Status: {status}</p>\
+         <p>Voters who have taken part: <strong>{turnout}</strong></p>"
+    )
+}
+
+async fn live_html(
+    controller: &SessionController,
+    election_id: i64,
+) -> Result<Option<String>, StoreError> {
+    let store = controller.store();
+    let Some(election) = store
+        .elections()
+        .await?
+        .into_iter()
+        .find(|e| e.id == election_id)
+    else {
+        return Ok(None);
+    };
+    let election_open = election.status == "open";
+    let positions = store.positions(election_id).await?;
+    let session = store.unfinished_session().await?;
+    let session = session.filter(|s| s.election_id == election_id);
+    let turnout = match &session {
+        Some(s) => store.turnout(s.id).await?,
+        None => 0,
+    };
+    let gate = controller.startup_status().await?.blocker();
+    let audit = store.recent_audit(AUDIT_ROWS).await?;
+
+    let mut out = String::new();
+    if controller.clock_jump_seen() {
+        out.push_str(
+            "<p class=\"banner\" role=\"alert\">The server clock jumped. Check the time on the \
+             start-up page. Deadlines are not affected.</p>",
+        );
+    }
+    if let Some(refusal) = gate {
+        out.push_str(&format!(
+            "<p class=\"banner\" role=\"alert\">Start-up checks incomplete: {}. \
+             <a href=\"/operator/startup\">Open the start-up page</a>.</p>",
+            escape_html(&refusal.to_string())
+        ));
+    }
+    if !election_open {
+        out.push_str(&format!(
+            "<p class=\"banner\">This election is {}, not open. No session can start.</p>",
+            escape_html(&election.status)
+        ));
+    }
+
+    out.push_str("<h2>Active session</h2>");
+    out.push_str(&session_panel(
+        session.as_ref(),
+        &positions,
+        controller,
+        turnout,
+    ));
+
+    out.push_str(
+        "<h2>Positions</h2><p>Until winners can be recorded (milestone 7), a closed position \
+         blocks every other start. In a rehearsal, void it to move on.</p>\
+         <table><thead><tr><th>Position</th><th>Scope</th><th>State</th><th>R</th>\
+         <th>Nominees</th><th>Start</th></tr></thead><tbody>",
+    );
+    for position in &positions {
+        let r = position
+            .registered_count
+            .map_or_else(|| "not fixed".to_owned(), |r| r.to_string());
+        let start = match start_block(election_open, gate, position, &positions) {
+            Some(block) => format!(
+                "<button type=button disabled>Start</button> <small>{}</small>",
+                block.text()
+            ),
+            None => "<button type=button disabled>Start</button> <small>available soon</small>"
+                .to_owned(),
+        };
+        out.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{r}</td><td>{}</td><td>{start}</td></tr>",
+            escape_html(&position.title),
+            escape_html(&position.scope_label),
+            state_label(&position.state),
+            position.nominee_count,
+        ));
+    }
+    out.push_str("</tbody></table><h2>Recent audit events</h2><ul>");
+    for entry in &audit {
+        out.push_str(&format!(
+            "<li>{} {} {}</li>",
+            escape_html(&entry.at),
+            escape_html(&entry.actor),
+            escape_html(&entry.action)
+        ));
+    }
+    out.push_str("</ul>");
+    Ok(Some(out))
+}
+
+pub(crate) async fn page(
+    State(controller): State<SessionController>,
+    Path(election_id): Path<i64>,
+) -> Response {
+    match live_html(&controller, election_id).await {
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Some(body)) => web::page(
+            "Operator console",
+            &format!(
+                "<h1>Operator console</h1><p><a href=\"{BACK}\">Elections</a> | \
+                 <a href=\"/operator/startup\">Start-up checks</a></p>\
+                 <div id=\"console-live\" hx-get=\"/operator/elections/{election_id}/console/live\" \
+                 hx-trigger=\"every 2s\" hx-swap=\"innerHTML\">{body}</div>"
+            ),
+        )
+        .into_response(),
+        Err(error) => store_error_response(error, BACK),
+    }
+}
+
+pub(crate) async fn live(
+    State(controller): State<SessionController>,
+    Path(election_id): Path<i64>,
+) -> Response {
+    match live_html(&controller, election_id).await {
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Some(body)) => Html(body).into_response(),
+        Err(error) => store_error_response(error, BACK),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        Router,
+        body::Body,
+        http::{Request, StatusCode, header},
+    };
+    use sqlx::{ConnectOptions, Executor, sqlite::SqliteConnectOptions};
+    use store::{ElectionScope, PositionInput, Store};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    use crate::clock::Clocks;
+    use crate::{app_with_controller, operator};
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        store: Store,
+        controller: SessionController,
+        app: Router,
+        cookies: String,
+        election: i64,
+        positions: [i64; 3],
+    }
+
+    fn cookie_pair(response: &Response, name: &str) -> String {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter_map(|raw| raw.split(';').next())
+            .find(|pair| pair.starts_with(&format!("{name}=")))
+            .unwrap()
+            .to_owned()
+    }
+
+    /// Two contested positions and one unopposed one; the election is left in
+    /// registration unless `open` is set.
+    async fn fixture(open: bool) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let account = operator::NewOperator::generate("admin", "correct horse battery").unwrap();
+        store
+            .create_operator(
+                &account.username,
+                &account.password_hash,
+                &account.totp_secret,
+            )
+            .await
+            .unwrap();
+        store.create_district("North").await.unwrap();
+        store.create_section("North", "Alpha").await.unwrap();
+        let department = store.create_department("Board").await.unwrap();
+        let election = store
+            .create_election("Test", "2026-12-06", ElectionScope::National)
+            .await
+            .unwrap();
+        store.start_registration(election).await.unwrap();
+        let mut positions = [0; 3];
+        for (index, nominees) in [2, 2, 1].into_iter().enumerate() {
+            let id = store
+                .create_position(
+                    election,
+                    PositionInput {
+                        department_id: department,
+                        title: format!("Position {index}"),
+                        scope: ElectionScope::National,
+                        min_license_rank: None,
+                        min_age: None,
+                        max_age: None,
+                        sex_rule: "any".into(),
+                        s1_seconds: 60,
+                        s2_seconds: 60,
+                    },
+                )
+                .await
+                .unwrap();
+            for n in 0..nominees {
+                store
+                    .add_outside_nominee(id, &format!("Nominee {n}"), None, "invited")
+                    .await
+                    .unwrap();
+            }
+            store.mark_position_ready(id).await.unwrap();
+            positions[index] = id;
+        }
+        store
+            .add_roll_voter(
+                election,
+                roll::Voter {
+                    first_name: "Ana".into(),
+                    middle_name: None,
+                    last_name: "Secretvoter".into(),
+                    license_number: "L-1".into(),
+                    birth_date: "1990-01-01".into(),
+                    sex: "F".into(),
+                    district: "North".into(),
+                    section: "Alpha".into(),
+                    license_level: None,
+                },
+            )
+            .await
+            .unwrap();
+        if open {
+            store
+                .import_election_public_key(election, &[7; 32])
+                .await
+                .unwrap();
+            store.open_election(election, "start").await.unwrap();
+        }
+        let (clocks, _) = Clocks::manual();
+        let controller = SessionController::new(store.clone(), clocks);
+        let app = app_with_controller(controller.clone());
+        let login = app
+            .clone()
+            .oneshot(Request::get("/operator/login").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let csrf = cookie_pair(&login, "evote_csrf");
+        let token = csrf.split_once('=').unwrap().1.to_owned();
+        let code = operator::generate_totp(&account.totp_secret, "admin", crate::unix_now());
+        let signed_in = app
+            .clone()
+            .oneshot(
+                Request::post("/operator/login")
+                    .header(header::COOKIE, &csrf)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={token}&username=admin&password=correct%20horse%20battery&totp={code}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookies = format!("{csrf}; {}", cookie_pair(&signed_in, "evote_session"));
+        Fixture {
+            _dir: dir,
+            store,
+            controller,
+            app,
+            cookies,
+            election,
+            positions,
+        }
+    }
+
+    async fn fetch(fixture: &Fixture, uri: &str) -> (StatusCode, String) {
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(
+                Request::get(uri)
+                    .header(header::COOKIE, &fixture.cookies)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 256)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    fn console(fixture: &Fixture) -> String {
+        format!("/operator/elections/{}/console", fixture.election)
+    }
+
+    #[tokio::test]
+    async fn the_console_needs_the_operator_session() {
+        let fixture = fixture(true).await;
+        for uri in [console(&fixture), format!("{}/live", console(&fixture))] {
+            let response = fixture
+                .app
+                .clone()
+                .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_election_that_is_not_open_says_so_and_blocks_every_start() {
+        let fixture = fixture(false).await;
+        let (status, body) = fetch(&fixture, &console(&fixture)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("registration, not open"));
+        assert_eq!(body.matches("election not open").count(), 3);
+        assert!(body.contains("No session is running."));
+        let (status, _) = fetch(&fixture, "/operator/elections/999/console").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_console_shows_states_r_turnout_and_start_reasons() {
+        let fixture = fixture(true).await;
+        let (_, body) = fetch(&fixture, &console(&fixture)).await;
+        // R is fixed at opening: the one voter on the roll.
+        assert!(body.contains("<td>ready</td><td>1</td><td>2</td>"));
+        assert!(body.contains("Start-up checks incomplete"));
+        assert_eq!(body.matches("start-up checks incomplete").count(), 2);
+        assert!(body.contains("unopposed: elect unopposed instead"));
+        assert!(body.contains("hx-trigger=\"every 2s\""));
+        assert!(body.contains("blocks every other start"));
+
+        fixture.controller.confirm_clock("admin").await.unwrap();
+        fixture
+            .controller
+            .override_backup("admin", "rehearsal")
+            .await
+            .unwrap();
+        fixture
+            .controller
+            .start(fixture.positions[0], election_core::session::Stage::One, 90)
+            .await
+            .unwrap();
+        let (_, live) = fetch(&fixture, &format!("{}/live", console(&fixture))).await;
+        assert!(!live.contains("<html"));
+        assert!(live.contains("Position 0</strong>, stage 1"));
+        assert!(live.contains("open, time left 1:30"));
+        assert!(live.contains("<td>stage 1 open</td>"));
+        assert!(live.contains("another position is unfinished"));
+        assert!(live.contains("Voters who have taken part: <strong>0</strong>"));
+
+        // The turnout count follows participation rows.
+        let session = fixture.store.unfinished_session().await.unwrap().unwrap();
+        let mut conn = SqliteConnectOptions::new()
+            .filename(fixture._dir.path().join(store::MAIN_DB))
+            .foreign_keys(false)
+            .connect()
+            .await
+            .unwrap();
+        conn.execute(sqlx::query("INSERT INTO participation VALUES (1, ?, 'r1')").bind(session.id))
+            .await
+            .unwrap();
+        let (_, live) = fetch(&fixture, &format!("{}/live", console(&fixture))).await;
+        assert!(live.contains("Voters who have taken part: <strong>1</strong>"));
+
+        // No voter or ballot field, and no audit detail, reaches the page.
+        for forbidden in [
+            "Secretvoter",
+            "L-1",
+            "1990-01-01",
+            "r1",
+            "receipt",
+            "reason=",
+        ] {
+            assert!(!live.contains(forbidden), "{forbidden}");
+        }
+        assert!(live.contains("clock_confirmed"));
+        assert!(!live.contains("utc="));
+    }
+}

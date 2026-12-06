@@ -15,6 +15,7 @@ use serde::Deserialize;
 use store::{ElectionScope, PositionInput, Store, StoreError};
 
 pub mod clock;
+pub mod console;
 pub mod controller;
 pub mod enrollment;
 pub mod keys;
@@ -90,6 +91,8 @@ pub fn app_with_controller(controller: SessionController) -> Router {
     };
     let protected_operator = Router::new()
         .route("/operator/logout", post(logout_submit))
+        .route("/operator/elections/{id}/console", get(console::page))
+        .route("/operator/elections/{id}/console/live", get(console::live))
         .route("/operator/startup", get(startup::page))
         .route("/operator/startup/confirm", post(startup::confirm))
         .route(

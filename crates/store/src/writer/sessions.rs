@@ -360,32 +360,31 @@ async fn void(
     if !session::is_unfinished(position.state) {
         return Err(StoreError::PositionState);
     }
-    let open: Option<(i64,)> = sqlx::query_as(
-        "SELECT id FROM position_sessions
-         WHERE position_id = ? AND closed_at IS NULL AND voided_at IS NULL",
+    // Every session of the position that is not already voided belongs to the round
+    // being voided: voided rounds were flagged when they were voided, and an elected
+    // position cannot be voided. Spool, participation and ballot rows stay (S4).
+    let (flagged,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM position_sessions WHERE position_id = ? AND voided_at IS NULL",
     )
     .bind(position_id)
-    .fetch_optional(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
-    if let Some((session_id,)) = open {
-        sqlx::query(
-            "UPDATE position_sessions
-             SET voided_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), void_reason = ?
-             WHERE id = ?",
-        )
-        .bind(reason)
-        .bind(session_id)
-        .execute(&mut *tx)
-        .await?;
-    }
+    sqlx::query(
+        "UPDATE position_sessions
+         SET voided_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), void_reason = ?
+         WHERE position_id = ? AND voided_at IS NULL",
+    )
+    .bind(reason)
+    .bind(position_id)
+    .execute(&mut *tx)
+    .await?;
     set_state(&mut tx, position_id, position.state, PositionAction::Void).await?;
-    let session = open.map_or_else(|| "none".to_owned(), |(id,)| id.to_string());
     append_audit_in_tx(
         &mut tx,
         "operator",
         "session_voided",
         &format!(
-            "position_id={position_id}; open_session_id={session}; from={}; reason={reason}",
+            "position_id={position_id}; sessions_flagged={flagged}; from={}; reason={reason}",
             position.state.as_str()
         ),
     )

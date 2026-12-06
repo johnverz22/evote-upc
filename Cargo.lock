@@ -2157,6 +2157,7 @@ dependencies = [
  "roll",
  "rpassword",
  "serde",
+ "sqlx",
  "store",
  "tempfile",
  "thiserror 2.0.21",
