@@ -358,6 +358,7 @@ Decisions (settled here unless marked **needs sign-off**):
   - [ ] `election-core::reconcile`: pure checks R1, R3 (root comparison), R4 over plain inputs; typed outcomes with the numbers that explain a failure
   - [ ] Key import: `signing.pub` and `backup.recipient` imported write-once with audited fingerprints; `keygen` writes the backup key pair; `server backup-keygen` (decision 6); no private key is written under the data directory (test)
   - [ ] `store`: `ballots_sorted`, `seal_session_ballots` (root plus `ballots_sealed` audit entry), `participation_for_reconcile`, and the `seed_session` test helper with sealed invented ballots
+  - Progress, group 1 (written without a Rust toolchain; neither compiled nor run): `election-core::merkle` and `election-core::reconcile` with their unit and property tests, `audit::hex_lower` made `pub(crate)`. The two bullets above stay unticked until `./scripts/in-rust-container.sh ./scripts/check.sh` passes
   - [ ] Plan text: section 8 gets the no-live-counts bullet, section 9.1 gets decisions 3 and 6, section 9 table gains `evidence_packages`
   - [ ] Tests: sealing is idempotent and a second call changes nothing; the root equals one recomputed in the test with an independent implementation
 - [ ] M7.3 `evidence-format`: package, Merkle root, audit slice, signature (built before the tally so the tally can fill it)
