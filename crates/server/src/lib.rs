@@ -261,6 +261,7 @@ fn router(state: AppState) -> Router {
         ));
 
     let voter_routes = Router::new()
+        .route("/display", get(live::display_page))
         .route("/session/events", get(live::events))
         .route("/session/state", get(live::state_json_response))
         .route("/", get(voter_web::voter_landing))

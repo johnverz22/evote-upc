@@ -122,6 +122,7 @@ fn session_panel(
             PublicPhase::Closing => "closing".to_owned(),
             PublicPhase::Paused => "paused".to_owned(),
             PublicPhase::Waiting => "starting".to_owned(),
+            PublicPhase::Closed => "closed".to_owned(),
         }
     };
     let base = format!("/operator/elections/{}", session.election_id);

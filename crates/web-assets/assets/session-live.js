@@ -96,6 +96,9 @@
       blocks[i].hidden = blocks[i].getAttribute("data-phase") !== state.phase;
     }
     if (state.position_title !== null) {
+      if (state.election !== null) {
+        setText("election", state.election);
+      }
       setText("title", state.position_title);
       setText("department", state.department);
       setText("scope", state.scope);

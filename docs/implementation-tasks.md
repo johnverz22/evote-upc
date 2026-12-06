@@ -242,10 +242,10 @@ Decisions (settled here so none of them blocks work):
   - [x] `GET /operator/startup`: the four results, the UTC time to confirm, **Time is correct** (operator session and CSRF, no step-up, audit entry), and the backup override form (decision 11)
   - [x] `StartupGate` shared by Start and Resume; reset at every process start
   - [x] Tests: a seeded audit entry in the future fails the clock check even after confirmation; confirmation is refused while the check fails; the gate is closed after a restart until confirmed again; a missing or read-only backup directory blocks Start and the override opens it with a reason and an audit entry; a corrupted database file makes the integrity check fail; a tampered audit chain still aborts the start
-- [ ] M5.6 Venue display page announcing the position and who may vote
-  - [ ] `GET /display`, public and read-only, driven by the same SSE state: election name, position title, department, the voting group in words ("All registered voters", "Voters of District X", "Voters of Section Y, District X"), stage label, countdown and phase (waiting, open, paused, closing, closed); no `R`, turnout, nominees or results (results come in M7.5)
-  - [ ] Large type, no scrolling, high contrast, readable from the back of the hall; `Cache-Control: no-store`
-  - [ ] Tests: the scope text for national, district and section positions; the page changes with start, pause and close; nothing beyond the allow-list appears
+- [x] M5.6 Venue display page announcing the position and who may vote
+  - [x] `GET /display`, public and read-only, driven by the same SSE state: election name, position title, department, the voting group in words ("All registered voters", "Voters of District X", "Voters of Section Y, District X"), stage label, countdown and phase (waiting, open, paused, closing, closed); no `R`, turnout, nominees or results (results come in M7.5)
+  - [x] Large type, no scrolling, high contrast, readable from the back of the hall; `Cache-Control: no-store`
+  - [x] Tests: the scope text for national, district and section positions; the page changes with start, pause and close; nothing beyond the allow-list appears
 - [x] M5.7 Defer TOTP and step-up (decision 19)
   - [x] Plan, AGENTS.md and this file amended; login takes username and password only; `require_reason` replaces `require_step_up_and_reason`; `totp-rs` removed
   - [x] Migration `0005_drop_totp.sql` applies to a copy of a 0004 database (test)

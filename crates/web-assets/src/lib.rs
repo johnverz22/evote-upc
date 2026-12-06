@@ -18,6 +18,10 @@ pub fn asset(path: &str) -> Option<Asset> {
             content_type: "text/css; charset=utf-8",
             body: include_bytes!("../assets/app.css"),
         }),
+        "display.css" => Some(Asset {
+            content_type: "text/css; charset=utf-8",
+            body: include_bytes!("../assets/display.css"),
+        }),
         "session-live.js" => Some(Asset {
             content_type: "text/javascript; charset=utf-8",
             body: include_bytes!("../assets/session-live.js"),

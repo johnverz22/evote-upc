@@ -51,6 +51,7 @@ pub enum PublicPhase {
     Open,
     Closing,
     Paused,
+    Closed,
 }
 
 /// A snapshot of the public session state.
@@ -72,6 +73,7 @@ pub struct PublicState {
 /// voter data ever goes in here.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PublicInfo {
+    pub election: String,
     pub title: String,
     pub department: String,
     /// Who may vote, in words.
@@ -162,6 +164,7 @@ struct StateKey {
 
 struct State {
     active: Option<Active>,
+    last_closed: Option<(i64, Stage, Arc<PublicInfo>)>,
     version: u64,
     key: StateKey,
     delay: u32,
@@ -173,6 +176,7 @@ impl State {
     fn new() -> Self {
         Self {
             active: None,
+            last_closed: None,
             version: 0,
             key: StateKey {
                 phase: PublicPhase::Waiting,
@@ -188,6 +192,19 @@ impl State {
 
     fn refresh(&mut self, now_ms: u64) -> PublicState {
         let (key, remaining_ms) = match &self.active {
+            None if self.last_closed.is_some() => {
+                let (position_id, stage, _) = self.last_closed.as_ref().expect("checked above");
+                (
+                    StateKey {
+                        phase: PublicPhase::Closed,
+                        position_id: Some(*position_id),
+                        stage: Some(*stage),
+                        deadline: 0,
+                        delay: self.delay,
+                    },
+                    0,
+                )
+            }
             None => (
                 StateKey {
                     phase: PublicPhase::Waiting,
@@ -255,7 +272,14 @@ async fn load_info(store: &Store, election_id: i64, position_id: i64) -> Arc<Pub
             None
         }
     };
+    let election = store
+        .elections()
+        .await
+        .ok()
+        .and_then(|rows| rows.into_iter().find(|e| e.id == election_id))
+        .map_or_else(String::new, |e| e.name);
     Arc::new(found.map_or_else(PublicInfo::default, |p| PublicInfo {
+        election,
         scope: crate::live::scope_text(
             &p.scope_kind,
             p.scope_district.as_deref(),
@@ -361,7 +385,11 @@ impl SessionController {
         let public = state.refresh(now);
         LiveSnapshot {
             state: public,
-            info: state.active.as_ref().map(|active| active.info.clone()),
+            info: state
+                .active
+                .as_ref()
+                .map(|active| active.info.clone())
+                .or_else(|| state.last_closed.as_ref().map(|(_, _, info)| info.clone())),
         }
     }
 
@@ -529,6 +557,7 @@ impl SessionController {
             };
             let now = this.now_ms();
             let mut state = lock(&this.inner.state);
+            state.last_closed = None;
             state.active = Some(Active {
                 session_id: started.session_id,
                 position_id,
@@ -752,6 +781,10 @@ impl SessionController {
                 this.inner.store.close_session(session_id, trigger).await?;
                 let now = this.now_ms();
                 let mut state = lock(&this.inner.state);
+                if let Some(active) = state.active.as_ref() {
+                    state.last_closed =
+                        Some((active.position_id, active.stage, active.info.clone()));
+                }
                 state.active = None;
                 state.refresh(now);
             }
@@ -903,7 +936,7 @@ mod tests {
         assert!(permit.may_commit());
         drop(permit);
         controller.tick().await.unwrap();
-        assert_eq!(controller.public_state().phase, PublicPhase::Waiting);
+        assert_eq!(controller.public_state().phase, PublicPhase::Closed);
         assert!(store.unfinished_session().await.unwrap().is_none());
         assert!(matches!(
             controller.start(second, Stage::One, 60).await,
@@ -1164,7 +1197,7 @@ mod tests {
         // The resumed session closes by itself at the new deadline.
         manual.advance_ms(30_000);
         controller.tick().await.unwrap();
-        assert_eq!(controller.public_state().phase, PublicPhase::Waiting);
+        assert_eq!(controller.public_state().phase, PublicPhase::Closed);
         assert!(store.unfinished_session().await.unwrap().is_none());
         assert!(store.verify_audit_chain().await.is_ok());
         let actions = audit_actions(&store).await;

@@ -99,6 +99,7 @@ fn phase_name(phase: PublicPhase) -> &'static str {
         PublicPhase::Open => "open",
         PublicPhase::Closing => "closing",
         PublicPhase::Paused => "paused",
+        PublicPhase::Closed => "closed",
     }
 }
 
@@ -137,8 +138,12 @@ pub fn state_json(snapshot: &LiveSnapshot) -> String {
         (Some(Stage::Two), phase) if phase != PublicPhase::Waiting => "2",
         _ => "null",
     };
+    let election = match (&snapshot.info, state.phase) {
+        (Some(info), phase) if phase != PublicPhase::Waiting => json_string(&info.election),
+        _ => "null".to_owned(),
+    };
     format!(
-        "{{\"version\":{},\"phase\":\"{}\",\"position_title\":{title},\"department\":{department},\
+        "{{\"version\":{},\"phase\":\"{}\",\"election\":{election},\"position_title\":{title},\"department\":{department},\
          \"scope\":{scope},\"stage\":{stage},\"remaining_ms\":{},\"ballot_delay_max_seconds\":{}}}",
         state.version,
         phase_name(state.phase),
@@ -162,6 +167,20 @@ pub(crate) async fn state_json_response(State(state): State<AppState>) -> Respon
         [(header::CONTENT_TYPE, "application/json")],
         state_json(&state.controller.live_snapshot()),
     ))
+}
+
+/// Large public venue display, using the same live state as voter pages.
+pub(crate) async fn display_page(State(state): State<AppState>) -> Response {
+    let snapshot = state.controller.live_snapshot();
+    let election = snapshot
+        .info
+        .as_ref()
+        .map_or_else(String::new, |i| escape_html(&i.election));
+    let live = live_block(&snapshot, false);
+    let body = format!(
+        "<link rel=\"stylesheet\" href=\"/assets/display.css\"><div class=\"venue-display\"><h1 data-field=\"election\">{election}</h1>{live}</div>"
+    );
+    no_store(crate::web::page("Venue display", &body))
 }
 
 /// `GET /session/events`: the current state on connect, then every change.
@@ -247,6 +266,10 @@ pub fn live_block(snapshot: &LiveSnapshot, ballot_link: bool) -> String {
         "paused",
         &format!("{announcement}<p>Voting is paused. Please wait for the operator.</p>"),
     ));
+    out.push_str(&section(
+        "closed",
+        &format!("{announcement}<p>Voting is closed.</p>"),
+    ));
     if ballot_link {
         out.push_str(
             "<p id=\"ballot-link\" hidden><a href=\"/vote/ballot\">Open the ballot</a></p>",
@@ -328,7 +351,7 @@ mod tests {
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let mut stream = response.into_body().into_data_stream();
         let first = next_event(&mut stream).await;
-        let waiting = "{\"version\":0,\"phase\":\"waiting\",\"position_title\":null,\"department\":null,\
+        let waiting = "{\"version\":0,\"phase\":\"waiting\",\"election\":null,\"position_title\":null,\"department\":null,\
                        \"scope\":null,\"stage\":null,\"remaining_ms\":0,\"ballot_delay_max_seconds\":20}";
         assert_eq!(first, waiting);
 
@@ -348,7 +371,7 @@ mod tests {
         let pushed = next_event(&mut late).await;
         let (_, polled) = fetch(&f, "/session/state").await;
         assert_eq!(pushed, polled);
-        let open = "{\"version\":1,\"phase\":\"open\",\"position_title\":\"Position 0\",\"department\":\"Board\",\
+        let open = "{\"version\":1,\"phase\":\"open\",\"election\":\"Test\",\"position_title\":\"Position 0\",\"department\":\"Board\",\
                     \"scope\":\"All registered voters\",\"stage\":1,\"remaining_ms\":59000,\
                     \"ballot_delay_max_seconds\":20}";
         // The payload is an exact allow-list: nothing else (no R, turnout,
@@ -362,6 +385,29 @@ mod tests {
             .unwrap();
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    }
+
+    #[tokio::test]
+    async fn venue_display_is_public_no_store_and_contains_only_public_session_fields() {
+        let f = fixture(true).await;
+        let response = f
+            .app
+            .clone()
+            .oneshot(Request::get("/display").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let html = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(html.to_vec()).unwrap();
+        assert!(html.contains("Venue display"));
+        assert!(html.contains("No position is open"));
+        assert!(html.contains("display.css"));
+        assert!(!html.contains("turnout"));
+        assert!(!html.contains("nominee"));
+        assert!(!html.contains("registered_count"));
     }
 
     #[tokio::test]
@@ -407,7 +453,7 @@ mod tests {
         if last.contains("\"closing\"") {
             last = next_event(&mut stream).await;
         }
-        assert!(last.contains("\"phase\":\"waiting\""), "{last}");
+        assert!(last.contains("\"phase\":\"closed\""), "{last}");
     }
 
     #[tokio::test]
