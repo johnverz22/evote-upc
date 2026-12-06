@@ -193,24 +193,37 @@ The operator orders the positions before the election opens, and may reorder or 
 
 1. The operator selects the next position and presses **Start**.
 2. The start dialog shows the stage and the duration pre-filled from the position's default. The operator sets the system-wide default on the admin settings page (initially 60 seconds); a position may override it. The operator can edit it for this session.
-3. The session opens. Phones are notified by push (SSE), and eligible voters get the ballot.
-4. A countdown runs on the server's monotonic clock. At zero the session closes by itself. The operator can also **Close now** or **Extend** (TOTP and a reason).
+3. The session opens. Phones are notified by push (SSE), with jittered polling as a fallback (section 7.6). A voter who unlocks with the PIN gets the ballot after a random delay of 0 to `ballot_delay_max_seconds` (setting, default 20), chosen in the browser. The delay does not extend the deadline.
+4. A countdown runs on the server's monotonic clock, held in memory only. At zero, or on **Close now**, new submits are refused at once and the session drains for at most 10 seconds: submits admitted before the deadline may finish committing, and the session closes when they finish or the grace ends. The operator can also **Extend** (TOTP and a reason; 10 to 600 seconds per extension, any number of times). Extend is refused after the deadline, while draining and while suspended. Durations are 10 to 3,600 seconds.
 5. At close, reconciliation runs and the tally is prepared. The operator reviews and publishes it.
 6. A stage 2 session follows the same loop after top-3 review.
 
 ### 7.3 Sequential rule, enforced by the server
 
 - Only one session is open at a time.
-- **Start** is disabled for a position while another has an unfinished session: open, awaiting top-3 review, or awaiting stage 2. A position is finished when it is `elected` or `voided`.
+- **Start** is disabled for a position while another has an unfinished session: open, closed and awaiting a decision, awaiting top-3 review, or awaiting stage 2. A position is finished when it is `elected` or `voided`. Start is also refused unless the election is `open`, the start-up gate allows it (section 7.6) and the position has at least two nominees.
+- A `ready` position with exactly one nominee cannot start. The operator elects it by default (section 6.4); the position becomes `elected`, with the nominee and the reason "unopposed" recorded and one audit entry. Between M5 and the result flow of M7, a closed position stays unfinished and the operator moves on by voiding.
 - A voided position returns to `ready` and may be started again later.
 
 ### 7.4 Position states
 
-`draft` → `ready` → `s1_open` → `s1_closed` → (`elected`, or `top3_review` → `s2_ready` → `s2_open` → `s2_closed` → `elected`). From any state the operator can void (reason, TOTP), which returns the position to `ready`. From `elected` the operator can vacate (section 3.5). The states are an enum in `election-core`, so illegal transitions do not compile.
+`draft` → `ready` → `s1_open` → `s1_closed` → (`elected`, or `top3_review` → `s2_ready` → `s2_open` → `s2_closed` → `elected`). From any state the operator can void (reason, TOTP), which returns the position to `ready`. From `elected` the operator can vacate (section 3.5). The states are an enum in `election-core`, so illegal transitions do not compile. They are stored as `draft`, `ready`, `s1_open`, `s1_closed`, `top3_review`, `s2_ready`, `s2_open`, `s2_closed`, `elected` and `vacated`.
+
+**Void** is offered from every unfinished state and from a suspended session, not from `elected` (a recorded result changes only by vacating). The session row is marked voided with its reason, the position returns to `ready`, and the spool, participation and ballot records of that session are kept and flagged. Voiding a stage 2 session returns the position to `ready`, so the rerun starts at stage 1.
 
 ### 7.5 Interruptions
 
-If the server restarts mid-session, it replays the spool and marks the session `suspended`. The operator resumes it with a new deadline or voids it. A receipt is issued only after the data is durable, so no receipted ballot is lost.
+If the server restarts mid-session, then before it accepts connections it replays the spool (from M6) and marks every open session `suspended`, with one audit entry; a session already suspended is not logged again. A clean stop and a crash take the same path. A suspended session accepts nothing, shows as paused to voters, and still blocks other starts and closing the election. The operator can only **resume** it (TOTP, a reason and a new duration, which is logged) or void it; Close now and Extend are refused. Voters unlock again, because unlock sessions are in memory. A receipt is issued only after the data is durable, so no receipted ballot is lost.
+
+### 7.6 Start-up checks and the clock
+
+- **At process start**, before the server listens: database integrity (`integrity_check` on both files, `foreign_key_check` on `main.db`) and the audit chain. A failure stops the start and names the check.
+- **In the app**, three checks gate starting or resuming a session: the server's UTC time is not earlier than the last audit entry (checked live each time); the operator has confirmed the displayed UTC time once since the process started; and backup media is present, meaning the directory in `EVOTE_BACKUP_DIR` exists and accepts a test file. Missing backup media can be overridden with a typed reason and an audit entry until the next restart.
+- **While running**, a one-second check compares wall-clock and monotonic advance; a difference over 2 seconds is logged as a clock jump (at most one entry a minute) and shown on the console. It never changes a deadline.
+
+### 7.7 Live state
+
+One public state value with a version number (phase, position title, department, scope in words, stage, remaining time, ballot delay maximum) drives the voter notice, the venue display and the console. It carries no `R`, turnout, nominee or voter data, so it needs no login. `GET /session/events` streams it over SSE (at most 1,500 streams; beyond that, 503 with `Retry-After`) and `GET /session/state` returns the same body for polling. Phones that lose the stream poll every 5 to 15 seconds at random. A voter can unlock only while a session is open, and the unlock works only for that session: when it closes, is voided or is suspended, the voter unlocks again at the next one.
 
 ## 8. Voting and secrecy
 
