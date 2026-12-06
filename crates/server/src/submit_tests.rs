@@ -49,17 +49,17 @@ impl store::SpoolFiles for FlakySpool {
     }
 }
 
-struct Harness {
-    app: axum::Router,
-    store: Store,
-    controller: SessionController,
-    csrf_cookie: String,
-    csrf_token: String,
-    _dir: tempfile::TempDir,
+pub(crate) struct Harness {
+    pub(crate) app: axum::Router,
+    pub(crate) store: Store,
+    pub(crate) controller: SessionController,
+    pub(crate) csrf_cookie: String,
+    pub(crate) csrf_token: String,
+    pub(crate) _dir: tempfile::TempDir,
 }
 
 impl Harness {
-    async fn new(store_and_dir: (tempfile::TempDir, Store, i64)) -> (Self, i64) {
+    pub(crate) async fn new(store_and_dir: (tempfile::TempDir, Store, i64)) -> (Self, i64) {
         let (dir, store, eid) = store_and_dir;
         store.start_registration(eid).await.unwrap();
         let controller = SessionController::new(store.clone(), Clocks::system());
@@ -78,7 +78,12 @@ impl Harness {
         )
     }
 
-    async fn post_form(&self, uri: &str, cookies: &str, body: String) -> axum::response::Response {
+    pub(crate) async fn post_form(
+        &self,
+        uri: &str,
+        cookies: &str,
+        body: String,
+    ) -> axum::response::Response {
         self.app
             .clone()
             .oneshot(
@@ -94,7 +99,7 @@ impl Harness {
 
     /// Enrols a voter with unchanged details and returns the device cookie.
     #[allow(clippy::too_many_arguments)]
-    async fn enroll(
+    pub(crate) async fn enroll(
         &self,
         license: &str,
         birth: &str,
@@ -138,7 +143,7 @@ impl Harness {
         cookie_pair(&done, "evote_device").unwrap()
     }
 
-    async fn enroll_ana(&self) -> String {
+    pub(crate) async fn enroll_ana(&self) -> String {
         self.enroll(
             "LIC-100",
             "1990-04-27",
@@ -151,13 +156,13 @@ impl Harness {
         .await
     }
 
-    async fn enroll_ben(&self) -> String {
+    pub(crate) async fn enroll_ben(&self) -> String {
         self.enroll("LIC-200", "1988-05-12", "Ben", "Cruz", "M", "Beta", "7351")
             .await
     }
 
     /// Unlocks and returns the voter session cookie.
-    async fn unlock(&self, device: &str, pin: &str) -> String {
+    pub(crate) async fn unlock(&self, device: &str, pin: &str) -> String {
         let res = self
             .post_form(
                 "/vote/unlock",
@@ -169,11 +174,11 @@ impl Harness {
         cookie_pair(&res, "evote_voter").unwrap()
     }
 
-    fn cookies(&self, device: &str, voter: &str) -> String {
+    pub(crate) fn cookies(&self, device: &str, voter: &str) -> String {
         format!("{}; {device}; {voter}", self.csrf_cookie)
     }
 
-    async fn submit(
+    pub(crate) async fn submit(
         &self,
         device: &str,
         voter: &str,
@@ -191,7 +196,7 @@ impl Harness {
         .await
     }
 
-    fn spool_segment(&self, session: i64) -> std::path::PathBuf {
+    pub(crate) fn spool_segment(&self, session: i64) -> std::path::PathBuf {
         self._dir
             .path()
             .join(format!("spool/session-{session}/0.seg"))

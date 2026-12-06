@@ -1419,6 +1419,60 @@ mod submit {
         assert_eq!(store.ballot_count(session).await.unwrap(), 5);
     }
 
+    #[tokio::test]
+    async fn ballot_rows_are_not_in_submit_order_and_carry_no_time_or_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let (session, voters) = open_session_with_voters(&store, 30).await;
+        for (n, voter) in voters.iter().enumerate() {
+            store
+                .submit_ballot(item(*voter, session, u8::try_from(n).unwrap(), true))
+                .await
+                .unwrap();
+        }
+        store.finish_session_ballots(session).await.unwrap();
+
+        // Read in the table's own order. The table is WITHOUT ROWID, so that is
+        // primary key order, which is random ids and not submit order.
+        let rows: Vec<(Vec<u8>,)> = sqlx::query_as("SELECT inclusion_hash FROM ballots")
+            .fetch_all(&store.ballots_read)
+            .await
+            .unwrap();
+        let stored: Vec<u8> = rows.iter().map(|(hash,)| hash[0]).collect();
+        let submit_order: Vec<u8> = (0..30).collect();
+        assert_eq!(stored.len(), 30);
+        assert_ne!(stored, submit_order, "ballots came out in submit order");
+        let mut sorted = stored.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, submit_order, "a ballot is missing or doubled");
+
+        // No column carries a time or a sequence, in either table.
+        for (table, expected) in [
+            (
+                "ballots",
+                vec!["id", "position_session_id", "sealed_payload", "inclusion_hash"],
+            ),
+            (
+                "participation",
+                vec!["voter_id", "position_session_id", "receipt_stamp"],
+            ),
+        ] {
+            let pool = if table == "ballots" {
+                &store.ballots_read
+            } else {
+                &store.main_read
+            };
+            let columns: Vec<(String,)> = sqlx::query_as(&format!(
+                "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
+            ))
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            let names: Vec<&str> = columns.iter().map(|(n,)| n.as_str()).collect();
+            assert_eq!(names, expected, "{table}");
+        }
+    }
+
     /// `join_all` without a new dependency: poll every future on this task.
     async fn futures_join_all<F: std::future::Future>(
         futures: impl IntoIterator<Item = F>,

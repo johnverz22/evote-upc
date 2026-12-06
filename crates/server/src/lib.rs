@@ -26,6 +26,8 @@ pub mod operator;
 mod session;
 pub mod startup;
 #[cfg(test)]
+mod secrecy_tests;
+#[cfg(test)]
 mod submit_tests;
 mod voter_web;
 mod web;
