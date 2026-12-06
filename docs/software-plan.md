@@ -234,6 +234,7 @@ One public state value with a version number (phase, position title, department,
 - Writes go through one writer: the sealed ballot is appended to a durable spool, then the participation row and receipt are committed, and a batch writer moves ballots into the ballots file in shuffled order once at least 20 are waiting and always at close.
 - At close the ballot list is sorted by hash before decryption. Payloads that do not decrypt to a valid choice are counted as invalid.
 - The tally private key is loaded from the operator's USB stick only to tally.
+- **No live candidate counts.** During a session the console and the venue display show turnout only. Candidate counts first exist when the operator tallies after close and are public only after publish. A live count would reveal each voter's choice to anyone who knows who just voted, and early counts could sway voters still in the queue; the shuffled batches of 20 or more exist to prevent the first. Decided 2026-12-06 (live-results issue, option B). An operator-only live view would need the tally key on the server during voting and is not adopted.
 - Triggers reject UPDATE and DELETE on participation, ballots and the audit log. The audit log is hash-chained, and every session produces a signed evidence package (sorted ballot hashes, Merkle root, counts, anonymous tally, `R`, the approved list, the audit slice, the signature).
 - Reconciliation at every close: participation count equals ballots committed and receipts issued, the spool is empty, the Merkle root and hash chain verify, and every participant is a roll voter inside the position's scope with an active device. A failure blocks publishing.
 - **Receipt stamp.** The stamp in `participation.receipt_stamp` is `HMAC-SHA256(stamp_key, "evote/stamp/v1" || voter_id || position_session_id)`. `stamp_key` is 32 random bytes made when the election opens and kept in `settings`; it is not the signing key, which never lives on the server (section 9.1). The server alone verifies stamps. The offline Ed25519 key signs the evidence package. This wins over the specification's word "signed".
@@ -273,6 +274,8 @@ An offline operator command generates the election key pair and the signing key,
 - **Files.** `election.key.age` and `signing.key.age` on the USB stick; public keys and their fingerprints as plain files that the server imports.
 - **Key types.** X25519 for the election key pair and Ed25519 for the signing key.
 - **Passphrase entry.** A terminal prompt in the offline command only, never an argument or environment variable.
+- **Signing and backup keys.** The server also imports the Ed25519 signing public key and an `age` X25519 backup recipient (public). The backup identity is written like the other private keys, as `backup.key.age` on the USB stick.
+- **Use at tally and signing.** The operator types the passphrase on the console (loopback only until HTTPS) when tallying or signing a top-3 approval. Keys are decrypted into zeroized memory, checked against the imported public keys, used, and dropped in the same request. They are never stored, logged or held in application state (M7 decision 3).
 
 ### 9.2 Spool recovery
 
