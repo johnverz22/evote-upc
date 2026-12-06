@@ -15,7 +15,7 @@ use std::path::Path;
 
 use election_core::audit::{self, AuditRecord};
 use sqlx::{
-    ConnectOptions, Connection, SqlitePool,
+    ConnectOptions, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 
@@ -82,6 +82,10 @@ pub enum SubmitOutcome {
     AlreadyVoted,
     /// The permit no longer allowed a commit; nothing was spooled.
     Closed,
+    /// The code is already a counted or spooled ballot of this session, the
+    /// voter has no participation row, and no unreceipted ballot is left for
+    /// them to claim (`D = 0`, plan 9.2 retry rule 4). Nothing was written.
+    CodeRefused,
 }
 
 impl std::fmt::Debug for SubmitItem {
@@ -107,6 +111,25 @@ pub struct ParticipationOutcome {
     /// False when the voter already had a row, so a retry gets the same stamp
     /// and nothing new is written (M6 decision 8, rule 2).
     pub newly_recorded: bool,
+}
+
+/// How many participation rows and ballots a session has: counts only, never a
+/// voter and never a ballot (plan 9.2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BallotTotals {
+    /// `P`: participation rows.
+    pub participation: i64,
+    /// `B`: ballots in `ballots.db` plus spooled ballots not yet moved there.
+    pub ballots: i64,
+}
+
+impl BallotTotals {
+    /// `D = B - P`: ballots whose voter never got a receipt. Above zero at close
+    /// it fails reconciliation R1.
+    #[must_use]
+    pub const fn unreceipted(&self) -> i64 {
+        self.ballots - self.participation
+    }
 }
 
 /// Operator-configurable defaults stored in `settings`.
@@ -328,13 +351,13 @@ impl Store {
             .run(&mut main_conn)
             .await?;
 
-        // ballots.db is migrated here; the batch writer (M6.6) is its only writer.
+        // ballots.db is migrated here. The writer task keeps this connection and
+        // is its only writer; the read pool below only counts.
         let ballots_options = options(&data_dir.join(BALLOTS_DB), false);
         let mut ballots_conn = ballots_options.connect().await?;
         sqlx::migrate!("./migrations/ballots")
             .run(&mut ballots_conn)
             .await?;
-        ballots_conn.close().await?;
 
         let main_read = SqlitePoolOptions::new()
             .max_connections(READ_POOL_SIZE)
@@ -350,7 +373,7 @@ impl Store {
         Ok(Self {
             main_read,
             ballots_read,
-            writer: WriterHandle::spawn(main_conn, spool),
+            writer: WriterHandle::spawn(main_conn, ballots_conn, spool),
         })
     }
 

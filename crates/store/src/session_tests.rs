@@ -636,6 +636,17 @@ mod submit {
                 .unwrap()
                 .contains(&(session, *inclusion_hash)))
         }
+
+        fn hashes(&mut self, session: i64) -> io::Result<Vec<[u8; 32]>> {
+            Ok(self
+                .hashes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(owner, _)| *owner == session)
+                .map(|(_, hash)| *hash)
+                .collect())
+        }
     }
 
     /// An open election with `voters` voters and one two-nominee position.
@@ -774,6 +785,112 @@ mod submit {
         let segment = dir.path().join(format!("spool/session-{session}/0.seg"));
         assert_eq!(std::fs::metadata(segment).unwrap().len(), RECORD_LEN as u64);
         assert_eq!(store.participation_count(session).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_a_crash_completes_the_unreceipted_ballot_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = FakeSpool::default();
+        let store = Store::open_with_spool(dir.path(), Box::new(spool.clone()))
+            .await
+            .unwrap();
+        let (position, voters) = election_with_voters(&store, 2).await;
+        let session = store
+            .start_session(position, Stage::One, 60)
+            .await
+            .unwrap()
+            .session_id;
+
+        // A crash between the spool fsync and the participation commit leaves a
+        // durable ballot with no row: D = B - P = 1.
+        spool.hashes.lock().unwrap().insert((session, [5; 32]));
+        assert_eq!(store.participation_count(session).await.unwrap(), 0);
+
+        // The owner never got a receipt and retries with the same code (rule 3):
+        // a row and the stamp, and no second ballot in the spool.
+        let completed = store
+            .submit_ballot(item(voters[0], session, 5, true))
+            .await
+            .unwrap();
+        assert!(matches!(completed, SubmitOutcome::Receipt { .. }));
+        assert_eq!(store.participation_count(session).await.unwrap(), 1);
+        assert!(spool.appends.lock().unwrap().is_empty());
+
+        // D is now 0, so the same code from another voter is refused (rule 4)
+        // and nothing is written.
+        let refused = store
+            .submit_ballot(item(voters[1], session, 5, true))
+            .await
+            .unwrap();
+        assert_eq!(refused, SubmitOutcome::CodeRefused);
+        assert_eq!(store.participation_count(session).await.unwrap(), 1);
+        assert!(spool.appends.lock().unwrap().is_empty());
+
+        // The owner retrying again gets the identical receipt (rule 2).
+        let again = store
+            .submit_ballot(item(voters[0], session, 5, true))
+            .await
+            .unwrap();
+        assert_eq!(again, completed);
+    }
+
+    #[tokio::test]
+    async fn a_counted_code_is_refused_for_a_voter_without_a_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = FakeSpool::default();
+        let store = Store::open_with_spool(dir.path(), Box::new(spool.clone()))
+            .await
+            .unwrap();
+        let (position, voters) = election_with_voters(&store, 2).await;
+        let session = store
+            .start_session(position, Stage::One, 60)
+            .await
+            .unwrap()
+            .session_id;
+        let first = store
+            .submit_ballot(item(voters[0], session, 1, true))
+            .await
+            .unwrap();
+        assert!(matches!(first, SubmitOutcome::Receipt { .. }));
+
+        let refused = store
+            .submit_ballot(item(voters[1], session, 1, true))
+            .await
+            .unwrap();
+        assert_eq!(refused, SubmitOutcome::CodeRefused);
+        assert_eq!(store.participation_count(session).await.unwrap(), 1);
+        assert_eq!(*spool.appends.lock().unwrap(), vec![(session, 1)]);
+    }
+
+    #[tokio::test]
+    async fn two_voters_in_one_group_cannot_share_a_fresh_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = FakeSpool::default();
+        let store = Store::open_with_spool(dir.path(), Box::new(spool.clone()))
+            .await
+            .unwrap();
+        let (position, voters) = election_with_voters(&store, 2).await;
+        let session = store
+            .start_session(position, Stage::One, 60)
+            .await
+            .unwrap()
+            .session_id;
+        let outcomes = futures_join_all([
+            store.submit_ballot(item(voters[0], session, 3, true)),
+            store.submit_ballot(item(voters[1], session, 3, true)),
+        ])
+        .await;
+        let receipts = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, Ok(SubmitOutcome::Receipt { .. })))
+            .count();
+        let refused = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, Ok(SubmitOutcome::CodeRefused)))
+            .count();
+        assert_eq!((receipts, refused), (1, 1));
+        assert_eq!(store.participation_count(session).await.unwrap(), 1);
+        assert_eq!(*spool.appends.lock().unwrap(), vec![(session, 1)]);
     }
 
     #[tokio::test]

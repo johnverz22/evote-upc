@@ -14,10 +14,11 @@ use election_core::domain::{
 use election_core::rules::{EventAction, EventStatus, position_is_in_event_scope};
 use roll::{ReferenceData, Voter, normalize_license, validate_voter};
 use sqlx::{Connection, SqliteConnection};
+use std::collections::{HashMap, HashSet};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    AdminSettings, ElectionScope, ParticipationEntry, ParticipationOutcome, PinAttemptResult,
+    AdminSettings, BallotTotals, ElectionScope, ParticipationEntry, ParticipationOutcome, PinAttemptResult,
     PositionInput, SpoolFiles, StagedCorrection, StoreError, StoredVoter, SubmitItem,
     SubmitOutcome,
 };
@@ -219,10 +220,15 @@ pub(crate) struct WriterHandle {
 }
 
 impl WriterHandle {
-    /// Starts the writer task, which owns `conn` until every handle is dropped.
-    pub(crate) fn spawn(conn: SqliteConnection, spool: Box<dyn SpoolFiles>) -> Self {
+    /// Starts the writer task, which owns both write connections and the spool
+    /// until every handle is dropped.
+    pub(crate) fn spawn(
+        conn: SqliteConnection,
+        ballots_conn: SqliteConnection,
+        spool: Box<dyn SpoolFiles>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
-        tokio::spawn(run(conn, spool, rx));
+        tokio::spawn(run(conn, BallotSide::new(ballots_conn, spool), rx));
         Self { tx }
     }
 
@@ -689,11 +695,7 @@ fn map_send_error(error: mpsc::error::TrySendError<Command>) -> StoreError {
     }
 }
 
-async fn run(
-    mut conn: SqliteConnection,
-    mut spool: Box<dyn SpoolFiles>,
-    mut rx: mpsc::Receiver<Command>,
-) {
+async fn run(mut conn: SqliteConnection, mut side: BallotSide, mut rx: mpsc::Receiver<Command>) {
     // A command taken off the queue while a submit group was being gathered,
     // handled right after that group.
     let mut carried: Option<Command> = None;
@@ -721,7 +723,7 @@ async fn run(
                         Err(_) => break,
                     }
                 }
-                submit_group(&mut conn, spool.as_mut(), group).await;
+                submit_group(&mut conn, &mut side, group).await;
             }
             Command::CreateElection {
                 name,
@@ -2580,30 +2582,186 @@ fn key_from_hex(text: &str) -> Option<[u8; 32]> {
 
 type SubmitReply = oneshot::Sender<Result<SubmitOutcome, StoreError>>;
 
+/// The ballot side of the writer: the `ballots.db` write connection and the
+/// spool. Both are touched only by the writer task, so neither needs a lock.
+struct BallotSide {
+    conn: SqliteConnection,
+    spool: Box<dyn SpoolFiles>,
+}
+
+impl BallotSide {
+    fn new(conn: SqliteConnection, spool: Box<dyn SpoolFiles>) -> Self {
+        Self { conn, spool }
+    }
+}
+
+fn spool_error(error: &std::io::Error) -> StoreError {
+    StoreError::SpoolFailed(error.kind().to_string())
+}
+
+/// What the retry rules (plan 9.2) decide for one submit.
+enum Verdict {
+    /// A new ballot: spool it and record participation.
+    Admit,
+    /// A retry that claims an unreceipted ballot already in the spool or in
+    /// `ballots.db`: record participation only.
+    Complete,
+    /// Answered without writing anything.
+    Done(SubmitOutcome),
+}
+
+/// Whether the session already holds a ballot with this inclusion hash, in the
+/// spool or in `ballots.db`. It looks at hashes only, never at a voter.
+async fn hash_known(
+    side: &mut BallotSide,
+    position_session_id: i64,
+    inclusion_hash: &[u8; 32],
+) -> Result<bool, StoreError> {
+    if side
+        .spool
+        .contains_inclusion_hash(position_session_id, inclusion_hash)
+        .map_err(|error| spool_error(&error))?
+    {
+        return Ok(true);
+    }
+    hash_in_ballots(&mut side.conn, position_session_id, inclusion_hash).await
+}
+
+async fn hash_in_ballots(
+    conn: &mut SqliteConnection,
+    position_session_id: i64,
+    inclusion_hash: &[u8; 32],
+) -> Result<bool, StoreError> {
+    let row: Option<(i64,)> = sqlx::query_as(
+        "SELECT 1 FROM ballots WHERE position_session_id = ? AND inclusion_hash = ?",
+    )
+    .bind(position_session_id)
+    .bind(inclusion_hash.as_slice())
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.is_some())
+}
+
+/// `B` of plan 9.2 for a live session: ballots in `ballots.db` plus the distinct
+/// spool records that are not there yet. A segment that a batch committed but
+/// did not delete yet is not counted twice.
+async fn ballot_total(side: &mut BallotSide, position_session_id: i64) -> Result<i64, StoreError> {
+    let (in_database,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM ballots WHERE position_session_id = ?")
+            .bind(position_session_id)
+            .fetch_one(&mut side.conn)
+            .await?;
+    let spooled = side
+        .spool
+        .hashes(position_session_id)
+        .map_err(|error| spool_error(&error))?;
+    let mut distinct: HashSet<[u8; 32]> = HashSet::new();
+    let mut waiting = 0_i64;
+    for hash in spooled {
+        if distinct.insert(hash)
+            && !hash_in_ballots(&mut side.conn, position_session_id, &hash).await?
+        {
+            waiting += 1;
+        }
+    }
+    Ok(in_database + waiting)
+}
+
+/// `P` and `B` for one session. Counts only.
+async fn session_totals(
+    conn: &mut SqliteConnection,
+    side: &mut BallotSide,
+    position_session_id: i64,
+) -> Result<BallotTotals, StoreError> {
+    let (participation,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM participation WHERE position_session_id = ?")
+            .bind(position_session_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let ballots = ballot_total(side, position_session_id).await?;
+    Ok(BallotTotals {
+        participation,
+        ballots,
+    })
+}
+
+/// Decides what one submit is, by the retry rules of plan 9.2 and M6 decision 8:
+///
+/// 1. the hash is unknown and the voter has no row: a new ballot;
+/// 2. the hash exists and the voter has a row: the same receipt;
+/// 3. the hash exists, the voter has no row and `D > 0`: complete the ballot,
+///    record participation, write no second ballot, and `D` falls by one;
+/// 4. the hash exists, the voter has no row and `D = 0`: refused;
+/// 5. the voter has a row and the hash is another one: already voted.
+async fn classify(
+    conn: &mut SqliteConnection,
+    side: &mut BallotSide,
+    item: &SubmitItem,
+    unreceipted_left: &mut HashMap<i64, i64>,
+    admitted_hashes: &mut HashSet<(i64, [u8; 32])>,
+) -> Result<Verdict, StoreError> {
+    let session = item.position_session_id;
+    let has_row = has_participation(conn, item.voter_id, session).await?;
+    let known = hash_known(side, session, &item.inclusion_hash).await?;
+    Ok(match (has_row, known) {
+        (true, true) => match participation_stamp(conn, item.voter_id, session).await? {
+            Some(receipt_stamp) => Verdict::Done(SubmitOutcome::Receipt { receipt_stamp }),
+            None => Verdict::Done(SubmitOutcome::AlreadyVoted),
+        },
+        (true, false) => Verdict::Done(SubmitOutcome::AlreadyVoted),
+        (false, true) => {
+            let left = match unreceipted_left.get(&session) {
+                Some(left) => *left,
+                None => session_totals(conn, side, session).await?.unreceipted(),
+            };
+            if left > 0 {
+                unreceipted_left.insert(session, left - 1);
+                Verdict::Complete
+            } else {
+                unreceipted_left.insert(session, left);
+                Verdict::Done(SubmitOutcome::CodeRefused)
+            }
+        }
+        (false, false) => {
+            // Two voters in one group with the same fresh code cannot both own it.
+            if admitted_hashes.insert((session, item.inclusion_hash)) {
+                Verdict::Admit
+            } else {
+                Verdict::Done(SubmitOutcome::CodeRefused)
+            }
+        }
+    })
+}
+
 /// Commits one group of submits (M6 decision 7), in this order:
 ///
 /// 1. a submit whose permit no longer allows a commit is answered `Closed`;
-/// 2. a voter who already has a participation row (or appears twice in the
-///    group) is answered `AlreadyVoted`, and nothing is spooled for them;
-/// 3. the spool records of the rest are appended and made durable together;
-/// 4. only then are their participation rows inserted, in one transaction;
-/// 5. only then is any receipt returned.
+/// 2. each remaining submit is classified by the retry rules (`classify`);
+///    a voter who already has a participation row (or appears twice in the
+///    group) spools nothing;
+/// 3. a retry that claims an unreceipted ballot gets its participation row;
+/// 4. the spool records of the new ballots are appended and made durable
+///    together;
+/// 5. only then are their participation rows inserted, in one transaction;
+/// 6. only then is any receipt returned.
 ///
-/// If step 3 fails nothing is recorded. If step 4 fails the spooled ballots stay
+/// If step 4 fails nothing is recorded. If step 5 fails the spooled ballots stay
 /// in the spool unreceipted, which is the same state a crash between the two
-/// steps leaves, and recovery counts them (decision 8). Either way no receipt
-/// is issued and each submit gets an error the caller answers with 503.
+/// steps leaves, and `D` counts them (decision 8). Either way no receipt is
+/// issued and each submit gets an error the caller answers with 503.
 async fn submit_group(
     conn: &mut SqliteConnection,
-    spool: &mut dyn SpoolFiles,
+    side: &mut BallotSide,
     group: Vec<(SubmitItem, SubmitReply)>,
 ) {
     let mut results: Vec<Option<Result<SubmitOutcome, StoreError>>> =
         group.iter().map(|_| None).collect();
     let mut admitted: Vec<usize> = Vec::new();
-    let mut seen: std::collections::HashMap<(i64, i64), ([u8; 32], usize)> =
-        std::collections::HashMap::new();
+    let mut completions: Vec<usize> = Vec::new();
+    let mut seen: HashMap<(i64, i64), ([u8; 32], usize)> = HashMap::new();
     let mut same_request: Vec<Option<usize>> = vec![None; group.len()];
+    let mut admitted_hashes: HashSet<(i64, [u8; 32])> = HashSet::new();
+    let mut unreceipted_left: HashMap<i64, i64> = HashMap::new();
 
     for (index, (item, _)) in group.iter().enumerate() {
         if !(item.may_commit)() {
@@ -2620,54 +2778,30 @@ async fn submit_group(
             continue;
         }
         seen.insert(key, (item.inclusion_hash, index));
-        let already = match has_participation(conn, item.voter_id, item.position_session_id).await {
-            Ok(found) => found,
+        match classify(
+            conn,
+            side,
+            item,
+            &mut unreceipted_left,
+            &mut admitted_hashes,
+        )
+        .await
+        {
+            Ok(Verdict::Admit) => admitted.push(index),
+            Ok(Verdict::Complete) => completions.push(index),
+            Ok(Verdict::Done(outcome)) => results[index] = Some(Ok(outcome)),
             Err(error) => {
-                fail_group(&mut results, &admitted, &error.to_string());
                 results[index] = Some(Err(StoreError::SubmitFailed(error.to_string())));
                 break;
-            }
-        };
-        if already {
-            match spool.contains_inclusion_hash(item.position_session_id, &item.inclusion_hash) {
-                Ok(true) => {
-                    match participation_stamp(conn, item.voter_id, item.position_session_id).await {
-                        Ok(Some(receipt_stamp)) => {
-                            results[index] = Some(Ok(SubmitOutcome::Receipt { receipt_stamp }));
-                        }
-                        Ok(None) => results[index] = Some(Ok(SubmitOutcome::AlreadyVoted)),
-                        Err(error) => {
-                            results[index] = Some(Err(StoreError::SubmitFailed(error.to_string())));
-                            break;
-                        }
-                    }
-                }
-                Ok(false) => results[index] = Some(Ok(SubmitOutcome::AlreadyVoted)),
-                Err(error) => {
-                    results[index] = Some(Err(StoreError::SubmitFailed(error.kind().to_string())));
-                    break;
-                }
-            }
-        } else {
-            match spool.contains_inclusion_hash(item.position_session_id, &item.inclusion_hash) {
-                Ok(true) => {
-                    // The spool entry survived but participation did not. M6.6
-                    // recovery decides whether D permits completing this retry.
-                    results[index] = Some(Err(StoreError::SubmitFailed(
-                        "unreceipted spool record awaits recovery".into(),
-                    )));
-                }
-                Ok(false) => admitted.push(index),
-                Err(error) => {
-                    results[index] = Some(Err(StoreError::SubmitFailed(error.kind().to_string())));
-                    break;
-                }
             }
         }
     }
 
+    if !completions.is_empty() {
+        complete_orphans(conn, &group, &completions, &mut results).await;
+    }
     if !admitted.is_empty() {
-        commit_admitted(conn, spool, &group, &admitted, &mut results).await;
+        commit_admitted(conn, side, &group, &admitted, &mut results).await;
     }
 
     for (index, first) in same_request.into_iter().enumerate() {
@@ -2678,6 +2812,7 @@ async fn submit_group(
             }),
             Some(Ok(SubmitOutcome::Closed)) => Ok(SubmitOutcome::Closed),
             Some(Ok(SubmitOutcome::AlreadyVoted)) => Ok(SubmitOutcome::AlreadyVoted),
+            Some(Ok(SubmitOutcome::CodeRefused)) => Ok(SubmitOutcome::CodeRefused),
             Some(Err(_)) | None => Err(StoreError::SubmitFailed("submit group failed".into())),
         });
     }
@@ -2689,6 +2824,33 @@ async fn submit_group(
             ))
         });
         let _ = reply.send(result);
+    }
+}
+
+/// Records participation for retries that claim an unreceipted ballot (rule 3).
+/// The ballot is already durable, so only the participation row is written.
+async fn complete_orphans(
+    conn: &mut SqliteConnection,
+    group: &[(SubmitItem, SubmitReply)],
+    completions: &[usize],
+    results: &mut [Option<Result<SubmitOutcome, StoreError>>],
+) {
+    let entries: Vec<ParticipationEntry> = completions
+        .iter()
+        .map(|&index| ParticipationEntry {
+            voter_id: group[index].0.voter_id,
+            position_session_id: group[index].0.position_session_id,
+        })
+        .collect();
+    match record_participation(conn, entries).await {
+        Ok(outcomes) => {
+            for (&index, outcome) in completions.iter().zip(outcomes) {
+                results[index] = Some(Ok(SubmitOutcome::Receipt {
+                    receipt_stamp: outcome.receipt_stamp,
+                }));
+            }
+        }
+        Err(error) => fail_group(results, completions, &error.to_string()),
     }
 }
 
@@ -2709,17 +2871,17 @@ async fn participation_stamp(
 
 fn fail_group(
     results: &mut [Option<Result<SubmitOutcome, StoreError>>],
-    admitted: &[usize],
+    indexes: &[usize],
     reason: &str,
 ) {
-    for &index in admitted {
+    for &index in indexes {
         results[index] = Some(Err(StoreError::SubmitFailed(reason.to_owned())));
     }
 }
 
 async fn commit_admitted(
     conn: &mut SqliteConnection,
-    spool: &mut dyn SpoolFiles,
+    side: &mut BallotSide,
     group: &[(SubmitItem, SubmitReply)],
     admitted: &[usize],
     results: &mut [Option<Result<SubmitOutcome, StoreError>>],
@@ -2748,7 +2910,7 @@ async fn commit_admitted(
             ));
     }
     for (session_id, records) in &by_session {
-        if let Err(error) = spool.append_durable(*session_id, records) {
+        if let Err(error) = side.spool.append_durable(*session_id, records) {
             // Sessions already appended stay in the spool unreceipted (the
             // crash-equivalent state); nobody gets a receipt.
             fail_group(results, &admitted, &format!("spool: {}", error.kind()));

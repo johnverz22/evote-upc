@@ -34,6 +34,20 @@ pub trait SpoolFiles: Send + 'static {
         position_session_id: i64,
         inclusion_hash: &[u8; 32],
     ) -> io::Result<bool>;
+
+    /// The inclusion hash of every record the session still has in the spool,
+    /// in file order. The writer counts them (`D` in plan 9.2) and never reads a
+    /// payload or a voter, because the spool holds none.
+    ///
+    /// The default is for test doubles that keep nothing.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error while reading the segments.
+    fn hashes(&mut self, position_session_id: i64) -> io::Result<Vec<[u8; 32]>> {
+        let _ = position_session_id;
+        Ok(Vec::new())
+    }
 }
 
 /// The real spool under `EVOTE_DATA_DIR/spool`.
@@ -65,18 +79,8 @@ impl DiskSpool {
     /// first one if the session has none yet. Rolling to a new segment belongs
     /// to the batch writer (M6.6).
     fn current_segment_path(dir: &Path) -> io::Result<PathBuf> {
-        let mut highest: Option<u64> = None;
-        for entry in fs::read_dir(dir)? {
-            let name = entry?.file_name();
-            if let Some(number) = name
-                .to_str()
-                .and_then(|name| name.strip_suffix(".seg"))
-                .and_then(|stem| stem.parse::<u64>().ok())
-            {
-                highest = Some(highest.map_or(number, |h| h.max(number)));
-            }
-        }
-        Ok(dir.join(format!("{}.seg", highest.unwrap_or(0))))
+        let highest = segment_numbers(dir)?.last().copied().unwrap_or(0);
+        Ok(dir.join(format!("{highest}.seg")))
     }
 
     fn open_segment(&self, position_session_id: i64) -> io::Result<OpenSegment> {
@@ -104,6 +108,29 @@ impl DiskSpool {
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
+}
+
+/// The numbers of the `.seg` files in a session directory, lowest first. A
+/// missing directory has none.
+fn segment_numbers(dir: &Path) -> io::Result<Vec<u64>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut numbers = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        if let Some(number) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".seg"))
+            .and_then(|stem| stem.parse::<u64>().ok())
+        {
+            numbers.push(number);
+        }
+    }
+    numbers.sort_unstable();
+    Ok(numbers)
 }
 
 impl SpoolFiles for DiskSpool {
@@ -176,4 +203,20 @@ impl SpoolFiles for DiskSpool {
         }
         Ok(false)
     }
+
+    fn hashes(&mut self, position_session_id: i64) -> io::Result<Vec<[u8; 32]>> {
+        let dir = self.session_dir(position_session_id);
+        let mut hashes = Vec::new();
+        for number in segment_numbers(&dir)? {
+            let bytes = fs::read(dir.join(format!("{number}.seg")))?;
+            hashes.extend(
+                election_core::spool::decode(&bytes)
+                    .records
+                    .into_iter()
+                    .map(|record| record.inclusion_hash),
+            );
+        }
+        Ok(hashes)
+    }
 }
+

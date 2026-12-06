@@ -1167,6 +1167,11 @@ pub(crate) async fn vote_submit(
         )
             .into_response(),
         Ok(store::SubmitOutcome::Closed) => closed_response(),
+        Ok(store::SubmitOutcome::CodeRefused) => (
+            StatusCode::BAD_REQUEST,
+            "This ballot cannot be accepted. Ask a helper at the desk.",
+        )
+            .into_response(),
         Err(error) => submit_store_error(&error),
     }
 }
@@ -1183,7 +1188,9 @@ fn closed_response() -> Response {
 /// issued, so the browser may retry with the same code.
 fn submit_store_error(error: &StoreError) -> Response {
     match error {
-        StoreError::Busy | StoreError::SubmitFailed(_) => submit_busy(),
+        StoreError::Busy | StoreError::SubmitFailed(_) | StoreError::SpoolFailed(_) => {
+            submit_busy()
+        }
         _ => (StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.").into_response(),
     }
 }

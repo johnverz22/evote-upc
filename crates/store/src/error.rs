@@ -93,4 +93,7 @@ pub enum StoreError {
     /// was issued; the caller answers 503 and the browser retries (M6.4).
     #[error("the submit could not be made durable: {0}")]
     SubmitFailed(String),
+    /// The spool could not be read, rolled or cleared (M6.6).
+    #[error("the ballot spool failed: {0}")]
+    SpoolFailed(String),
 }
