@@ -2462,6 +2462,7 @@ version = "0.1.0"
 dependencies = [
  "election-core",
  "evidence-format",
+ "getrandom 0.4.3",
  "roll",
  "sqlx",
  "tempfile",

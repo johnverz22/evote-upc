@@ -55,6 +55,24 @@ pub struct OperatorRecord {
     pub password_hash: String,
 }
 
+/// One voter taking part in one position session, as the submit path hands it
+/// to the writer (M6.4). Carries no ballot data and no time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParticipationEntry {
+    pub voter_id: i64,
+    pub position_session_id: i64,
+}
+
+/// The result for one [`ParticipationEntry`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParticipationOutcome {
+    /// The receipt stamp, the same every time for the same voter and session.
+    pub receipt_stamp: String,
+    /// False when the voter already had a row, so a retry gets the same stamp
+    /// and nothing new is written (M6 decision 8, rule 2).
+    pub newly_recorded: bool,
+}
+
 /// Operator-configurable defaults stored in `settings`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AdminSettings {
@@ -233,6 +251,7 @@ pub(crate) type StoredVoter = (
 #[derive(Clone)]
 pub struct Store {
     main_read: SqlitePool,
+    ballots_read: SqlitePool,
     writer: WriterHandle,
 }
 
@@ -252,8 +271,9 @@ impl Store {
             .run(&mut main_conn)
             .await?;
 
-        // ballots.db is only migrated here; ballot writes arrive in milestone M6.
-        let mut ballots_conn = options(&data_dir.join(BALLOTS_DB), false).connect().await?;
+        // ballots.db is migrated here; the batch writer (M6.6) is its only writer.
+        let ballots_options = options(&data_dir.join(BALLOTS_DB), false);
+        let mut ballots_conn = ballots_options.connect().await?;
         sqlx::migrate!("./migrations/ballots")
             .run(&mut ballots_conn)
             .await?;
@@ -264,8 +284,15 @@ impl Store {
             .connect_with(main_options.read_only(true))
             .await?;
 
+        // Read-only, for counts. It never joins `main.db` and holds no voter data.
+        let ballots_read = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(ballots_options.read_only(true))
+            .await?;
+
         Ok(Self {
             main_read,
+            ballots_read,
             writer: WriterHandle::spawn(main_conn),
         })
     }

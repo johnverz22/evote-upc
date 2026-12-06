@@ -17,8 +17,8 @@ use sqlx::{Connection, SqliteConnection};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    AdminSettings, ElectionScope, PinAttemptResult, PositionInput, StagedCorrection, StoreError,
-    StoredVoter,
+    AdminSettings, ElectionScope, ParticipationEntry, ParticipationOutcome, PinAttemptResult,
+    PositionInput, StagedCorrection, StoreError, StoredVoter,
 };
 
 const QUEUE_CAPACITY: usize = 256;
@@ -160,6 +160,10 @@ enum Command {
     UpdateAdminSettings {
         settings: AdminSettings,
         reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    RecordParticipation {
+        entries: Vec<ParticipationEntry>,
+        reply: oneshot::Sender<Result<Vec<ParticipationOutcome>, StoreError>>,
     },
     DecideCorrection {
         correction_id: i64,
@@ -546,6 +550,16 @@ impl WriterHandle {
         self.reference_command(|reply| Command::UpdateAdminSettings { settings, reply })
             .await
     }
+    pub(crate) async fn record_participation(
+        &self,
+        entries: Vec<ParticipationEntry>,
+    ) -> Result<Vec<ParticipationOutcome>, StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::RecordParticipation { entries, reply })
+            .map_err(map_send_error)?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
+    }
     pub(crate) async fn decide_correction(
         &self,
         correction_id: i64,
@@ -857,6 +871,10 @@ async fn run(mut conn: SqliteConnection, mut rx: mpsc::Receiver<Command>) {
             }
             Command::UpdateAdminSettings { settings, reply } => {
                 let result = update_admin_settings(&mut conn, settings).await;
+                let _ = reply.send(result);
+            }
+            Command::RecordParticipation { entries, reply } => {
+                let result = record_participation(&mut conn, entries).await;
                 let _ = reply.send(result);
             }
             Command::DecideCorrection {
@@ -2454,6 +2472,18 @@ async fn open_election(
         .execute(&mut *tx)
         .await?;
 
+    // The receipt-stamp key (M6 decision 9): 32 random bytes made once, here,
+    // kept in `settings` and never logged. It is not the signing key.
+    let mut stamp_key = [0_u8; 32];
+    getrandom::fill(&mut stamp_key).map_err(|_| {
+        StoreError::Io(std::io::Error::other("the operating system random source failed"))
+    })?;
+    sqlx::query("INSERT INTO settings (key, value) VALUES (?, ?)")
+        .bind(stamp_key_setting(election_id))
+        .bind(key_to_hex(&stamp_key))
+        .execute(&mut *tx)
+        .await?;
+
     append_audit_in_tx(
         &mut tx,
         "operator",
@@ -2465,6 +2495,85 @@ async fn open_election(
     .await?;
     tx.commit().await?;
     Ok(hash)
+}
+
+/// The `settings` key that holds an election's receipt-stamp key.
+fn stamp_key_setting(election_id: i64) -> String {
+    format!("stamp_key_{election_id}")
+}
+
+fn key_to_hex(key: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+    key.iter().fold(String::with_capacity(64), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
+}
+
+fn key_from_hex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut key = [0_u8; 32];
+    for (slot, pair) in key.iter_mut().zip(text.as_bytes().chunks(2)) {
+        *slot = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(key)
+}
+
+/// Inserts participation rows for a group of submits in one transaction (M6.4).
+/// A row that already exists is left alone and reported as not new, so a retry
+/// returns the same stamp. Nothing here sees a ballot, a choice or a time.
+async fn record_participation(
+    conn: &mut SqliteConnection,
+    entries: Vec<ParticipationEntry>,
+) -> Result<Vec<ParticipationOutcome>, StoreError> {
+    let mut tx = conn.begin().await?;
+    let mut keys: std::collections::HashMap<i64, [u8; 32]> = std::collections::HashMap::new();
+    let mut outcomes = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let key = if let Some(key) = keys.get(&entry.position_session_id) {
+            *key
+        } else {
+            let stored: Option<(String,)> = sqlx::query_as(
+                "SELECT value FROM settings WHERE key = 'stamp_key_' || (
+                     SELECT p.election_id
+                     FROM position_sessions ps JOIN positions p ON p.id = ps.position_id
+                     WHERE ps.id = ?)",
+            )
+            .bind(entry.position_session_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let key = stored
+                .and_then(|(hex,)| key_from_hex(&hex))
+                .ok_or_else(|| {
+                    StoreError::InvalidReference("session or election stamp key not found".into())
+                })?;
+            keys.insert(entry.position_session_id, key);
+            key
+        };
+        let receipt_stamp = election_core::ballot::receipt_stamp(
+            &key,
+            entry.voter_id,
+            entry.position_session_id,
+        );
+        let inserted = sqlx::query(
+            "INSERT INTO participation (voter_id, position_session_id, receipt_stamp)
+             VALUES (?, ?, ?)
+             ON CONFLICT (voter_id, position_session_id) DO NOTHING",
+        )
+        .bind(entry.voter_id)
+        .bind(entry.position_session_id)
+        .bind(&receipt_stamp)
+        .execute(&mut *tx)
+        .await?;
+        outcomes.push(ParticipationOutcome {
+            receipt_stamp,
+            newly_recorded: inserted.rows_affected() == 1,
+        });
+    }
+    tx.commit().await?;
+    Ok(outcomes)
 }
 
 async fn close_election(

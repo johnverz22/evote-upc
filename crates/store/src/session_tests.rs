@@ -456,3 +456,123 @@ async fn voiding_flags_every_session_of_the_round_once() {
         assert!(conn.execute(sql).await.is_err(), "{sql}");
     }
 }
+
+#[tokio::test]
+async fn opening_an_election_makes_one_stamp_key_and_nothing_logs_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let (election, _) = open_election(&store).await;
+    let mut conn = raw(dir.path()).await;
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT value FROM settings WHERE key = ?")
+            .bind(format!("stamp_key_{election}"))
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 1);
+    let key = &rows[0].0;
+    assert_eq!(key.len(), 64);
+    assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+    // The key is never written to the audit log.
+    let details: Vec<(String,)> = sqlx::query_as("SELECT detail FROM audit_log")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    assert!(details.iter().all(|(d,)| !d.contains(key.as_str())));
+}
+
+#[tokio::test]
+async fn participation_is_recorded_once_and_a_retry_gets_the_same_stamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let (election, [first, _, _]) = open_election(&store).await;
+    let started = store.start_session(first, Stage::One, 60).await.unwrap();
+    let mut conn = raw(dir.path()).await;
+    let (voter,): (i64,) = sqlx::query_as("SELECT id FROM voters LIMIT 1")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    let (hex,): (String,) = sqlx::query_as("SELECT value FROM settings WHERE key = ?")
+        .bind(format!("stamp_key_{election}"))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    let mut key = [0_u8; 32];
+    for (slot, pair) in key.iter_mut().zip(hex.as_bytes().chunks(2)) {
+        *slot = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+    }
+    let entry = ParticipationEntry {
+        voter_id: voter,
+        position_session_id: started.session_id,
+    };
+
+    assert_eq!(store.participation_count(started.session_id).await.unwrap(), 0);
+    let first_try = store.record_participation(vec![entry]).await.unwrap();
+    assert_eq!(first_try.len(), 1);
+    assert!(first_try[0].newly_recorded);
+    assert_eq!(
+        first_try[0].receipt_stamp,
+        election_core::ballot::receipt_stamp(&key, voter, started.session_id)
+    );
+    let retry = store.record_participation(vec![entry]).await.unwrap();
+    assert!(!retry[0].newly_recorded);
+    assert_eq!(retry[0].receipt_stamp, first_try[0].receipt_stamp);
+    assert_eq!(store.participation_count(started.session_id).await.unwrap(), 1);
+    assert_eq!(store.turnout(started.session_id).await.unwrap(), 1);
+    assert_eq!(store.ballot_count(started.session_id).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn an_unknown_session_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let (_, [first, _, _]) = open_election(&store).await;
+    let started = store.start_session(first, Stage::One, 60).await.unwrap();
+    let mut conn = raw(dir.path()).await;
+    let (voter,): (i64,) = sqlx::query_as("SELECT id FROM voters LIMIT 1")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    let good = ParticipationEntry {
+        voter_id: voter,
+        position_session_id: started.session_id,
+    };
+    let bad = ParticipationEntry {
+        voter_id: voter,
+        position_session_id: started.session_id + 1000,
+    };
+    assert!(matches!(
+        store.record_participation(vec![good, bad]).await,
+        Err(StoreError::InvalidReference(_))
+    ));
+    // The whole group rolled back, including the good entry.
+    assert_eq!(store.participation_count(started.session_id).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn participation_rows_still_carry_no_time_or_order_and_stay_append_only() {
+    let dir = tempfile::tempdir().unwrap();
+    Store::open(dir.path()).await.unwrap();
+    let mut conn = raw(dir.path()).await;
+    let columns: Vec<(String,)> =
+        sqlx::query_as("SELECT name FROM pragma_table_info('participation')")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    let names: Vec<&str> = columns.iter().map(|(n,)| n.as_str()).collect();
+    assert_eq!(names, ["voter_id", "position_session_id", "receipt_stamp"]);
+    let (without_rowid,): (i64,) = sqlx::query_as(
+        "SELECT wr FROM pragma_table_list('participation')",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(without_rowid, 1);
+    let index: Vec<(String,)> = sqlx::query_as(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'participation_by_session'",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(index.len(), 1);
+}

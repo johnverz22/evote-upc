@@ -144,12 +144,45 @@ impl Store {
 
     /// How many voters have taken part in a session. A count only.
     pub async fn turnout(&self, session_id: i64) -> Result<i64, StoreError> {
+        self.participation_count(session_id).await
+    }
+
+    /// The number of participation rows of a session (`P` in plan 9.2). A
+    /// count only; it never returns a voter.
+    pub async fn participation_count(&self, session_id: i64) -> Result<i64, StoreError> {
         let (count,): (i64,) =
             sqlx::query_as("SELECT count(*) FROM participation WHERE position_session_id = ?")
                 .bind(session_id)
                 .fetch_one(&self.main_read)
                 .await?;
         Ok(count)
+    }
+
+    /// The number of ballots committed for a session (`B` in plan 9.2). A
+    /// count only; the two files are never joined.
+    pub async fn ballot_count(&self, session_id: i64) -> Result<i64, StoreError> {
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM ballots WHERE position_session_id = ?")
+                .bind(session_id)
+                .fetch_one(&self.ballots_read)
+                .await?;
+        Ok(count)
+    }
+
+    /// Records participation for a group of submits in one transaction and
+    /// returns one outcome per entry, in order (M6.4 group commit). Idempotent:
+    /// an entry whose voter already has a row for the session is not written
+    /// again and comes back with `newly_recorded = false` and the same stamp.
+    ///
+    /// # Errors
+    ///
+    /// Fails, writing nothing, if a session or voter does not exist or the
+    /// election has no stamp key (it is made when the election opens).
+    pub async fn record_participation(
+        &self,
+        entries: Vec<crate::ParticipationEntry>,
+    ) -> Result<Vec<crate::ParticipationOutcome>, StoreError> {
+        self.writer.record_participation(entries).await
     }
 
     /// The time of the newest audit entry.
