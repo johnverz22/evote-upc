@@ -10,6 +10,8 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use std::sync::Arc;
+
 use roll::{ExistingRoll, RowStatus, Voter, preview_import};
 use serde::Deserialize;
 use store::{ElectionScope, PositionInput, Store, StoreError};
@@ -31,6 +33,7 @@ pub mod startup;
 #[cfg(test)]
 mod submit_tests;
 pub mod tally;
+mod tally_route;
 mod voter_web;
 mod web;
 
@@ -51,6 +54,8 @@ pub(crate) struct AppState {
     pub(crate) voter_sessions: VoterSessionStore,
     pub(crate) controller: SessionController,
     pub(crate) sse_slots: live::StreamSlots,
+    pub(crate) tally: Arc<tally::TallyConfig>,
+    pub(crate) key_limiter: limits::SlidingWindowLimiter,
 }
 
 impl FromRef<AppState> for Store {
@@ -91,6 +96,14 @@ pub fn app_with_controller(controller: SessionController) -> Router {
     router(AppState::new(controller))
 }
 
+/// Like [`app_with_controller`], with the key directory and binary hash the
+/// tally action needs (M7.1). The running server uses this one.
+pub fn app_with_tally(controller: SessionController, config: tally::TallyConfig) -> Router {
+    let mut state = AppState::new(controller);
+    state.tally = Arc::new(config);
+    router(state)
+}
+
 impl AppState {
     fn new(controller: SessionController) -> Self {
         Self {
@@ -103,6 +116,8 @@ impl AppState {
             device_locks: PerDeviceLocks::new(),
             voter_sessions: VoterSessionStore::new(),
             sse_slots: live::StreamSlots::default(),
+            tally: Arc::new(tally::TallyConfig::default()),
+            key_limiter: tally::passphrase_limiter(),
         }
     }
 }
@@ -133,6 +148,10 @@ fn router(state: AppState) -> Router {
         .route(
             "/operator/elections/{id}/sessions/{session_id}/resume",
             get(actions::resume_page).post(actions::resume_submit),
+        )
+        .route(
+            "/operator/elections/{id}/sessions/{session_id}/tally",
+            get(tally_route::tally_page).post(tally_route::tally_submit),
         )
         .route("/operator/elections/{id}/console", get(console::page))
         .route("/operator/elections/{id}/console/live", get(console::live))

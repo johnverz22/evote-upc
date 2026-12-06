@@ -90,6 +90,19 @@ pub fn count_ballots(
     }
 }
 
+/// What the tally action needs from the environment (M7 decision 3). The key
+/// directory is the USB mount named by `EVOTE_KEY_DIR`; it is only a path, and
+/// no key is ever held here. The binary hash is the one the app printed at
+/// start. A server started without a key directory refuses the tally with a
+/// plain reason.
+#[derive(Clone, Debug, Default)]
+pub struct TallyConfig {
+    /// Where `election.key.age` and `signing.key.age` are mounted, if set.
+    pub key_dir: Option<PathBuf>,
+    /// SHA-256 of the running binary, lowercase hex.
+    pub binary_hash: String,
+}
+
 /// Failed passphrase attempts allowed per window (M7 decision 3).
 pub const PASSPHRASE_MAX_FAILURES: usize = 5;
 /// The window the failed attempts are counted in.

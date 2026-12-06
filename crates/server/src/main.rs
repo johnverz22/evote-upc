@@ -103,9 +103,19 @@ async fn main() -> anyhow::Result<()> {
 
     drive(controller.clone());
 
+    // The key stick's mount point. Only a path: no key is read until the
+    // operator types the passphrase for a tally (M7 decision 3).
+    let key_dir = std::env::var_os("EVOTE_KEY_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let tally = server::tally::TallyConfig {
+        key_dir,
+        binary_hash,
+    };
+
     axum::serve(
         listener,
-        server::app_with_controller(controller).into_make_service_with_connect_info::<SocketAddr>(),
+        server::app_with_tally(controller, tally).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
