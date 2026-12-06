@@ -30,6 +30,18 @@ pub fn asset(path: &str) -> Option<Asset> {
             content_type: "text/javascript; charset=utf-8",
             body: include_bytes!("../assets/htmx.min.js"),
         }),
+        "nacl-fast.min.js" => Some(Asset {
+            content_type: "text/javascript; charset=utf-8",
+            body: include_bytes!("../assets/nacl-fast.min.js"),
+        }),
+        "blake2b.js" => Some(Asset {
+            content_type: "text/javascript; charset=utf-8",
+            body: include_bytes!("../assets/blake2b.js"),
+        }),
+        "seal.js" => Some(Asset {
+            content_type: "text/javascript; charset=utf-8",
+            body: include_bytes!("../assets/seal.js"),
+        }),
         _ => None,
     }
 }
@@ -55,6 +67,28 @@ mod tests {
         let css = asset("app.css").unwrap();
         assert!(css.content_type.starts_with("text/css"));
         assert!(!css.body.is_empty());
+    }
+
+    #[test]
+    fn the_sealing_scripts_are_embedded_and_need_no_network_or_eval() {
+        for name in ["nacl-fast.min.js", "blake2b.js", "seal.js"] {
+            let js = asset(name).unwrap();
+            assert!(js.content_type.starts_with("text/javascript"), "{name}");
+            let text = std::str::from_utf8(js.body).unwrap();
+            assert!(!text.is_empty(), "{name}");
+            // Upstream comments may carry a project URL, so URLs are only
+            // checked in our own script below.
+            for forbidden in ["XMLHttpRequest", "fetch(", "importScripts", "WebSocket"] {
+                assert!(!text.contains(forbidden), "{name} contains {forbidden}");
+            }
+        }
+        let seal = std::str::from_utf8(asset("seal.js").unwrap().body).unwrap();
+        assert!(!seal.contains("http://") && !seal.contains("https://"));
+        for needed in ["getRandomValues", "blake2bInit", "EvoteSeal", "sealBallot"] {
+            assert!(seal.contains(needed), "{needed}");
+        }
+        // The page must not need the WebCrypto subtle API (plain HTTP).
+        assert!(!seal.contains("crypto.subtle") && !seal.contains(".subtle"));
     }
 
     #[test]

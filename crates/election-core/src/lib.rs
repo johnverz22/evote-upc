@@ -4,6 +4,7 @@
 //! See `docs/software-plan.md` sections 6 and 7.4. Built in milestones M0 and M1.
 
 pub mod audit;
+pub mod ballot;
 pub mod domain;
 pub mod pin;
 pub mod rules;

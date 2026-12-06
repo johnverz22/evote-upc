@@ -236,6 +236,7 @@ One public state value with a version number (phase, position title, department,
 - The tally private key is loaded from the operator's USB stick only to tally.
 - Triggers reject UPDATE and DELETE on participation, ballots and the audit log. The audit log is hash-chained, and every session produces a signed evidence package (sorted ballot hashes, Merkle root, counts, anonymous tally, `R`, the approved list, the audit slice, the signature).
 - Reconciliation at every close: participation count equals ballots committed and receipts issued, the spool is empty, the Merkle root and hash chain verify, and every participant is a roll voter inside the position's scope with an active device. A failure blocks publishing.
+- **Receipt stamp.** The stamp in `participation.receipt_stamp` is `HMAC-SHA256(stamp_key, "evote/stamp/v1" || voter_id || position_session_id)`. `stamp_key` is 32 random bytes made when the election opens and kept in `settings`; it is not the signing key, which never lives on the server (section 9.1). The server alone verifies stamps. The offline Ed25519 key signs the evidence package. This wins over the specification's word "signed".
 - The app records its own binary hash in the audit log at start.
 
 ## 9. Data model
@@ -275,7 +276,31 @@ An offline operator command generates the election key pair and the signing key,
 
 ### 9.2 Spool recovery
 
-The spool is written before participation commits, so replay after a crash must tell whether the matching participation row was saved without the spool linking a voter to a ballot. This protocol must be written and pass a secrecy review before any ballot writer code.
+The spool is written before participation commits, so replay after a crash must tell whether the matching participation row was saved without the spool linking a voter to a ballot. It does this with counts and idempotency, never with a stored link.
+
+**Spool.** Segment files `spool/session-<id>/<n>.seg` under `EVOTE_DATA_DIR`, outside both SQLite files. A record is a length, a CRC-32, then `position_session_id` (8 bytes), `inclusion_hash` (32) and the sealed payload (304). No voter id, device id, cookie, IP, timestamp or sequence number is written. Only the single writer task appends. Durable means `write` then `fdatasync`; the directory is synced when a segment is created or deleted. A torn record at the end of a segment (bad length or CRC) is ignored: its submit was never answered, because the receipt follows the fsync.
+
+**Submit.** One group of submits at a time: append every record, one `fdatasync`, then one `main.db` transaction inserting each `participation` row with its `receipt_stamp`, then the replies. A submit whose permit may no longer commit is refused before the group starts and spools nothing.
+
+**Batch.** When at least 20 ballots of a session are waiting, and always at close and at replay, the writer closes the current segment and opens the next. It reads the closed segment, shuffles the records with a CSPRNG, inserts them into `ballots.db` with random 16-byte ids in one transaction, then deletes the segment. `inclusion_hash` is `UNIQUE`, so running a batch twice cannot duplicate a ballot.
+
+**Replay** (before the listener binds, after sessions are suspended, section 7.5). Every record whose `inclusion_hash` is not in `ballots.db` is moved there by a batch; records already there are dropped. Then, per session, `P` is the number of participation rows and `B` the number of ballots. `D = B - P` is the number of ballots with no receipt. One audit entry (`spool_replayed`) records the counts and nothing else.
+
+**Retry rules.** The browser keeps its inclusion code and retries a submit it did not get a receipt for. (1) The hash is unknown: a normal submit. (2) The hash exists and this voter already has a participation row: return the same receipt (the stamp is a function of voter and session). (3) The hash exists, this voter has no participation row, and `D > 0` for the session: insert the participation row, return the receipt, create no ballot; `D` falls by one. (4) The hash exists, the voter has no row and `D = 0`: refuse; the code belongs to someone else's counted ballot. (5) A different code from a voter with a row: "already voted", nothing spooled. Rule 3 means a stranger who guessed a code could claim an orphan's slot; a code is 128 random bits and is never shown except on the voter's own receipt, so this is not a practical attack, and it is bounded by `D`.
+
+**`D > 0` at close** fails reconciliation R1 and blocks publication; the operator voids and re-runs.
+
+| Crash point | State on disk | Voter | Operator |
+| --- | --- | --- | --- |
+| Before the spool fsync | Nothing durable | No reply; retries; normal submit | Nothing |
+| After the spool fsync, before participation commit | Ballot in spool, no row | No receipt; retries after resume; rule 3 | Replay reports `D > 0`; clears as voters retry |
+| After participation commit, before the reply arrives | Row and spool record | Retries; rule 2 returns the same receipt | Nothing |
+| After the receipt | Complete | Receipt | Nothing |
+| Mid-batch | `ballots.db` transaction rolled back, segment intact | Unaffected | Replay re-runs the batch |
+| After the batch commit, before the segment is deleted | Ballots and segment both present | Unaffected | Replay drops the records already present |
+| Mid-delete | Segment gone or intact; never half-readable | Unaffected | Nothing |
+
+**Secrecy review.** *Content:* the spool holds a hash, a sealed payload and a session id; `participation` holds voter, session and a stamp; `ballots` holds a random id, session, payload and hash. No table or file holds both a voter and anything of a ballot. The stamp is a MAC of voter and session; the inclusion code appears only on the voter's receipt. A receipt that shows both is the voter's own, and the inclusion check (M7.5) looks them up separately. *Order:* `participation` and `ballots` are `WITHOUT ROWID` with no time, so neither has an insertion order; `ballots` ids are random and batches are shuffled. Inside a live spool segment records are in submit order. Pairing them with voters needs a record of when each voter submitted, and none exists in the databases or the logs (logs carry no per-voter timing, section 8). *File position and WAL:* SQLite WAL frames and the spool are written in submit order, so a person with disk access during the event could correlate the write order of `main.db` pages with the spool. This is the residual risk in section 8 (root on the server during the event) and is reduced, not removed, by group commit (many submits per fsync and per transaction), the 20-ballot batch and the deletion of the segment after the batch. *Backups* are taken at session close (M7.7), after the batch and the WAL checkpoint, so they hold no live segment. **Open for sign-off:** whether per-group fsync cost is acceptable under load (M8.1), and whether segment record order is worth hiding further (for example by holding a group in memory and appending it shuffled).
 
 ## 10. Architecture
 
