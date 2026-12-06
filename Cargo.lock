@@ -2159,6 +2159,7 @@ dependencies = [
  "serde",
  "store",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "totp-rs",
  "tower",

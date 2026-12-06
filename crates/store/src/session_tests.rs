@@ -1,0 +1,300 @@
+use election_core::session::Stage;
+use sqlx::{ConnectOptions, Executor, SqliteConnection, sqlite::SqliteConnectOptions};
+
+use super::*;
+
+async fn raw(dir: &Path) -> SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(dir.join(MAIN_DB))
+        .foreign_keys(false)
+        .connect()
+        .await
+        .unwrap()
+}
+
+/// An open election with two two-nominee positions and one unopposed position.
+async fn open_election(store: &Store) -> (i64, [i64; 3]) {
+    store.create_district("North").await.unwrap();
+    store.create_section("North", "Alpha").await.unwrap();
+    let department = store.create_department("Board").await.unwrap();
+    let election = store
+        .create_election("Test", "2026-12-06", ElectionScope::National)
+        .await
+        .unwrap();
+    store.start_registration(election).await.unwrap();
+    let mut positions = [0; 3];
+    for (index, nominees) in [2, 2, 1].into_iter().enumerate() {
+        let id = store
+            .create_position(
+                election,
+                PositionInput {
+                    department_id: department,
+                    title: format!("Position {index}"),
+                    scope: ElectionScope::National,
+                    min_license_rank: None,
+                    min_age: None,
+                    max_age: None,
+                    sex_rule: "any".into(),
+                    s1_seconds: 60,
+                    s2_seconds: 60,
+                },
+            )
+            .await
+            .unwrap();
+        for n in 0..nominees {
+            store
+                .add_outside_nominee(id, &format!("Nominee {n}"), None, "invited")
+                .await
+                .unwrap();
+        }
+        store.mark_position_ready(id).await.unwrap();
+        positions[index] = id;
+    }
+    store
+        .add_roll_voter(
+            election,
+            roll::Voter {
+                first_name: "Ana".into(),
+                middle_name: None,
+                last_name: "Example".into(),
+                license_number: "L-1".into(),
+                birth_date: "1990-01-01".into(),
+                sex: "F".into(),
+                district: "North".into(),
+                section: "Alpha".into(),
+                license_level: None,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .import_election_public_key(election, &[7; 32])
+        .await
+        .unwrap();
+    store.open_election(election, "start").await.unwrap();
+    (election, positions)
+}
+
+async fn state_of(store: &Store, election: i64, position: i64) -> String {
+    let positions = store.positions(election).await.unwrap();
+    positions
+        .into_iter()
+        .find(|p| p.id == position)
+        .unwrap()
+        .state
+}
+
+async fn audit_len(store: &Store) -> usize {
+    store.verify_audit_chain().await.unwrap()
+}
+
+#[tokio::test]
+async fn each_transition_leaves_one_audit_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let (election, [first, second, unopposed]) = open_election(&store).await;
+    let mut entries = audit_len(&store).await;
+    macro_rules! one_more {
+        () => {
+            entries += 1;
+            assert_eq!(audit_len(&store).await, entries);
+        };
+    }
+
+    let started = store.start_session(first, Stage::One, 60).await.unwrap();
+    one_more!();
+    assert_eq!(state_of(&store, election, first).await, "s1_open");
+    assert!(matches!(
+        store.start_session(second, Stage::One, 60).await,
+        Err(StoreError::AnotherPositionUnfinished)
+    ));
+    store
+        .extend_session(started.session_id, 30, "slow network")
+        .await
+        .unwrap();
+    one_more!();
+    assert_eq!(store.suspend_all_sessions().await.unwrap(), 1);
+    one_more!();
+    assert_eq!(store.suspend_all_sessions().await.unwrap(), 0);
+    assert!(matches!(
+        store
+            .close_session(started.session_id, CloseTrigger::Operator)
+            .await,
+        Err(StoreError::SessionSuspended)
+    ));
+    assert!(matches!(
+        store.close_election(election, "done").await,
+        Err(StoreError::OpenSessionExists)
+    ));
+    store
+        .resume_session(started.session_id, 60, "restarted")
+        .await
+        .unwrap();
+    one_more!();
+    store
+        .close_session(started.session_id, CloseTrigger::Deadline)
+        .await
+        .unwrap();
+    one_more!();
+    assert_eq!(state_of(&store, election, first).await, "s1_closed");
+    assert!(store.unfinished_session().await.unwrap().is_none());
+    store.void_position(first, "rerun").await.unwrap();
+    one_more!();
+    assert_eq!(state_of(&store, election, first).await, "ready");
+    assert!(matches!(
+        store.start_session(unopposed, Stage::One, 60).await,
+        Err(StoreError::NotEnoughNominees)
+    ));
+    store.elect_unopposed(unopposed).await.unwrap();
+    one_more!();
+    assert_eq!(state_of(&store, election, unopposed).await, "elected");
+    assert!(matches!(
+        store.void_position(unopposed, "no").await,
+        Err(StoreError::PositionState)
+    ));
+    assert_eq!(audit_len(&store).await, entries);
+}
+
+#[tokio::test]
+async fn session_triggers_reject_violations() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let (_, [first, _, unopposed]) = open_election(&store).await;
+    let session = store.start_session(first, Stage::One, 60).await.unwrap();
+    store.elect_unopposed(unopposed).await.unwrap();
+    let mut conn = raw(dir.path()).await;
+
+    assert!(
+        conn.execute("UPDATE positions SET state = 'bogus'")
+            .await
+            .is_err()
+    );
+    assert!(
+        conn.execute("UPDATE positions SET elected_reason = 'other' WHERE elected_reason IS NOT NULL")
+            .await
+            .is_err()
+    );
+    for immutable in [
+        "UPDATE position_sessions SET id = 99",
+        "UPDATE position_sessions SET position_id = 99",
+        "UPDATE position_sessions SET stage = 2",
+        "UPDATE position_sessions SET opened_at = 'x'",
+        "UPDATE position_sessions SET duration_seconds = 99",
+        "UPDATE position_sessions SET suspended_at = 'x', closed_at = 'y'",
+    ] {
+        assert!(conn.execute(immutable).await.is_err(), "{immutable}");
+    }
+    store
+        .close_session(session.session_id, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    assert!(
+        conn.execute("UPDATE position_sessions SET deadline = 'x'")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn migration_0004_applies_to_a_0003_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let migrations = tempfile::tempdir().unwrap();
+    for (name, sql) in [
+        (
+            "0001_audit_log.sql",
+            include_str!("../migrations/main/0001_audit_log.sql"),
+        ),
+        (
+            "0002_schema.sql",
+            include_str!("../migrations/main/0002_schema.sql"),
+        ),
+        (
+            "0003_enrollment.sql",
+            include_str!("../migrations/main/0003_enrollment.sql"),
+        ),
+    ] {
+        std::fs::write(migrations.path().join(name), sql).unwrap();
+    }
+    let mut conn = SqliteConnectOptions::new()
+        .filename(dir.path().join(MAIN_DB))
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::migrate::Migrator::new(migrations.path())
+        .await
+        .unwrap()
+        .run(&mut conn)
+        .await
+        .unwrap();
+    sqlx::Connection::close(conn).await.unwrap();
+
+    Store::open(dir.path()).await.unwrap();
+    let mut conn = raw(dir.path()).await;
+    let (delay,): (String,) =
+        sqlx::query_as("SELECT value FROM settings WHERE key = 'ballot_delay_max_seconds'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(delay, "20");
+    conn.execute("SELECT suspended_at FROM position_sessions")
+        .await
+        .unwrap();
+    conn.execute("SELECT elected_nominee_id, elected_reason FROM positions")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn damaged_database_files_fail_the_named_check() {
+    for (file, expected) in [
+        (MAIN_DB, "integrity_check of main.db"),
+        (BALLOTS_DB, "integrity_check of ballots.db"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(file), "not a database ".repeat(1000)).unwrap();
+        assert!(matches!(
+            Store::open_checked(dir.path()).await,
+            Err(StoreError::StartupCheck { check, .. }) if check == expected
+        ));
+    }
+}
+
+#[tokio::test]
+async fn broken_foreign_key_and_tampered_audit_chain_abort_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    Store::open(dir.path())
+        .await
+        .unwrap()
+        .append_audit("system", "app_start", "one")
+        .await
+        .unwrap();
+    let (_, report) = Store::open_checked(dir.path()).await.unwrap();
+    assert_eq!(report.audit_entries, 1);
+
+    let mut conn = raw(dir.path()).await;
+    conn.execute("DROP TRIGGER audit_log_no_update")
+        .await
+        .unwrap();
+    conn.execute("UPDATE audit_log SET detail = 'edited'")
+        .await
+        .unwrap();
+    assert!(matches!(
+        Store::open_checked(dir.path()).await,
+        Err(StoreError::StartupCheck {
+            check: "audit chain verification",
+            ..
+        })
+    ));
+
+    conn.execute("INSERT INTO voter_corrections (voter_id, field) VALUES (999, 'x')")
+        .await
+        .unwrap();
+    assert!(matches!(
+        Store::open_checked(dir.path()).await,
+        Err(StoreError::StartupCheck {
+            check: "foreign_key_check of main.db",
+            ..
+        })
+    ));
+}

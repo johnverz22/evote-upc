@@ -661,6 +661,43 @@ pub enum PositionAction {
 }
 
 impl PositionState {
+    /// Every state, in lifecycle order.
+    pub const ALL: [Self; 10] = [
+        Self::Draft,
+        Self::Ready,
+        Self::Stage1Open,
+        Self::Stage1Closed,
+        Self::Top3Review,
+        Self::Stage2Ready,
+        Self::Stage2Open,
+        Self::Stage2Closed,
+        Self::Elected,
+        Self::Vacated,
+    ];
+
+    /// The name stored in `positions.state` (plan 7.4).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Ready => "ready",
+            Self::Stage1Open => "s1_open",
+            Self::Stage1Closed => "s1_closed",
+            Self::Top3Review => "top3_review",
+            Self::Stage2Ready => "s2_ready",
+            Self::Stage2Open => "s2_open",
+            Self::Stage2Closed => "s2_closed",
+            Self::Elected => "elected",
+            Self::Vacated => "vacated",
+        }
+    }
+
+    /// Reads a stored name; `None` for anything else.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|state| state.as_str() == raw)
+    }
+
     pub fn transition(self, action: PositionAction) -> Result<Self, StateTransitionError> {
         use PositionAction as A;
         use PositionState as S;

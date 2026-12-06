@@ -1,0 +1,502 @@
+//! Position session transitions. Each command is one transaction with its
+//! state change and its audit entry.
+
+use election_core::rules::{PositionAction, PositionState};
+use election_core::session::{self, Stage};
+use sqlx::{Connection, SqliteConnection};
+use tokio::sync::oneshot;
+
+use super::{Command, WriterHandle, append_audit_in_tx, map_send_error};
+use crate::{CloseTrigger, StartedSession, StoreError};
+
+type Reply<T> = oneshot::Sender<Result<T, StoreError>>;
+
+pub(crate) enum SessionCommand {
+    Start {
+        position_id: i64,
+        stage: Stage,
+        seconds: i64,
+        reply: Reply<StartedSession>,
+    },
+    Close {
+        session_id: i64,
+        trigger: CloseTrigger,
+        reply: Reply<()>,
+    },
+    Extend {
+        session_id: i64,
+        seconds: i64,
+        reason: String,
+        reply: Reply<()>,
+    },
+    Void {
+        position_id: i64,
+        reason: String,
+        reply: Reply<()>,
+    },
+    Resume {
+        session_id: i64,
+        seconds: i64,
+        reason: String,
+        reply: Reply<()>,
+    },
+    SuspendAll {
+        reply: Reply<usize>,
+    },
+    ElectUnopposed {
+        position_id: i64,
+        reply: Reply<i64>,
+    },
+}
+
+impl WriterHandle {
+    pub(crate) async fn session_command<T>(
+        &self,
+        command: impl FnOnce(Reply<T>) -> SessionCommand,
+    ) -> Result<T, StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::Session(command(reply)))
+            .map_err(map_send_error)?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
+    }
+}
+
+/// Runs one command. A caller that has gone away does not undo the write.
+pub(super) async fn handle(conn: &mut SqliteConnection, command: SessionCommand) {
+    match command {
+        SessionCommand::Start {
+            position_id,
+            stage,
+            seconds,
+            reply,
+        } => {
+            let _ = reply.send(start(conn, position_id, stage, seconds).await);
+        }
+        SessionCommand::Close {
+            session_id,
+            trigger,
+            reply,
+        } => {
+            let _ = reply.send(close(conn, session_id, trigger).await);
+        }
+        SessionCommand::Extend {
+            session_id,
+            seconds,
+            reason,
+            reply,
+        } => {
+            let _ = reply.send(extend(conn, session_id, seconds, &reason).await);
+        }
+        SessionCommand::Void {
+            position_id,
+            reason,
+            reply,
+        } => {
+            let _ = reply.send(void(conn, position_id, &reason).await);
+        }
+        SessionCommand::Resume {
+            session_id,
+            seconds,
+            reason,
+            reply,
+        } => {
+            let _ = reply.send(resume(conn, session_id, seconds, &reason).await);
+        }
+        SessionCommand::SuspendAll { reply } => {
+            let _ = reply.send(suspend_all(conn).await);
+        }
+        SessionCommand::ElectUnopposed { position_id, reply } => {
+            let _ = reply.send(elect_unopposed(conn, position_id).await);
+        }
+    }
+}
+
+struct Position {
+    election_id: i64,
+    election_status: String,
+    state: PositionState,
+    nominees: i64,
+}
+
+async fn load_position(
+    tx: &mut SqliteConnection,
+    position_id: i64,
+) -> Result<Position, StoreError> {
+    let row: Option<(i64, String, String, i64)> = sqlx::query_as(
+        "SELECT p.election_id, e.status, p.state,
+                (SELECT count(*) FROM nominees n WHERE n.position_id = p.id)
+         FROM positions p JOIN elections e ON e.id = p.election_id
+         WHERE p.id = ?",
+    )
+    .bind(position_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (election_id, election_status, state, nominees) = row.ok_or(StoreError::PositionState)?;
+    Ok(Position {
+        election_id,
+        election_status,
+        state: PositionState::parse(&state).ok_or(StoreError::PositionState)?,
+        nominees,
+    })
+}
+
+async fn set_state(
+    tx: &mut SqliteConnection,
+    position_id: i64,
+    from: PositionState,
+    action: PositionAction,
+) -> Result<(), StoreError> {
+    let next = from
+        .transition(action)
+        .map_err(|_| StoreError::PositionState)?;
+    sqlx::query("UPDATE positions SET state = ? WHERE id = ?")
+        .bind(next.as_str())
+        .bind(position_id)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
+}
+
+/// The current UTC time and that time plus `seconds`, both as stored text.
+async fn wall_window(
+    tx: &mut SqliteConnection,
+    seconds: u32,
+) -> Result<(String, String), StoreError> {
+    Ok(sqlx::query_as(
+        "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)",
+    )
+    .bind(format!("+{seconds} seconds"))
+    .fetch_one(&mut *tx)
+    .await?)
+}
+
+/// The position, stage and suspension of a session that is neither closed nor voided.
+async fn unfinished_session(
+    tx: &mut SqliteConnection,
+    session_id: i64,
+) -> Result<(i64, Stage, bool), StoreError> {
+    let row: Option<(i64, i64, Option<String>)> = sqlx::query_as(
+        "SELECT position_id, stage, suspended_at FROM position_sessions
+         WHERE id = ? AND closed_at IS NULL AND voided_at IS NULL",
+    )
+    .bind(session_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (position_id, stage, suspended_at) = row.ok_or(StoreError::SessionNotFound)?;
+    let stage = Stage::from_number(stage).ok_or(StoreError::SessionNotFound)?;
+    Ok((position_id, stage, suspended_at.is_some()))
+}
+
+fn required_reason(reason: &str) -> Result<&str, StoreError> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err(StoreError::ReasonRequired);
+    }
+    Ok(reason)
+}
+
+async fn start(
+    conn: &mut SqliteConnection,
+    position_id: i64,
+    stage: Stage,
+    seconds: i64,
+) -> Result<StartedSession, StoreError> {
+    let seconds = session::validate_duration(seconds)?;
+    let mut tx = conn.begin().await?;
+    let position = load_position(&mut tx, position_id).await?;
+    if position.election_status != "open" {
+        return Err(StoreError::ElectionNotOpen);
+    }
+    if position.state != stage.startable_state() {
+        return Err(StoreError::PositionState);
+    }
+    let rows: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, state FROM positions WHERE election_id = ? ORDER BY id")
+            .bind(position.election_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    let mut states = Vec::with_capacity(rows.len());
+    let mut requested = None;
+    for (index, (id, state)) in rows.iter().enumerate() {
+        states.push(PositionState::parse(state).ok_or(StoreError::PositionState)?);
+        if *id == position_id {
+            requested = Some(index);
+        }
+    }
+    let requested = requested.ok_or(StoreError::PositionState)?;
+    let (open,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM position_sessions WHERE closed_at IS NULL AND voided_at IS NULL",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if open > 0 || !session::can_start(stage, requested, &states) {
+        return Err(StoreError::AnotherPositionUnfinished);
+    }
+    if position.nominees < 2 {
+        return Err(StoreError::NotEnoughNominees);
+    }
+    let action = match stage {
+        Stage::One => PositionAction::StartStage1,
+        Stage::Two => PositionAction::StartStage2,
+    };
+    set_state(&mut tx, position_id, position.state, action).await?;
+    let (opened_at, deadline) = wall_window(&mut tx, seconds).await?;
+    let (session_id,): (i64,) = sqlx::query_as(
+        "INSERT INTO position_sessions (position_id, stage, opened_at, deadline, duration_seconds)
+         VALUES (?, ?, ?, ?, ?) RETURNING id",
+    )
+    .bind(position_id)
+    .bind(stage.number())
+    .bind(&opened_at)
+    .bind(&deadline)
+    .bind(i64::from(seconds))
+    .fetch_one(&mut *tx)
+    .await?;
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "session_started",
+        &format!(
+            "session_id={session_id}; position_id={position_id}; stage={}; seconds={seconds}",
+            stage.number()
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StartedSession {
+        session_id,
+        position_id,
+        stage,
+        seconds,
+    })
+}
+
+async fn close(
+    conn: &mut SqliteConnection,
+    session_id: i64,
+    trigger: CloseTrigger,
+) -> Result<(), StoreError> {
+    let mut tx = conn.begin().await?;
+    let (position_id, stage, suspended) = unfinished_session(&mut tx, session_id).await?;
+    if suspended {
+        return Err(StoreError::SessionSuspended);
+    }
+    let position = load_position(&mut tx, position_id).await?;
+    let action = match stage {
+        Stage::One => PositionAction::CloseStage1,
+        Stage::Two => PositionAction::CloseStage2,
+    };
+    set_state(&mut tx, position_id, position.state, action).await?;
+    sqlx::query(
+        "UPDATE position_sessions SET closed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = ?",
+    )
+    .bind(session_id)
+    .execute(&mut *tx)
+    .await?;
+    let (actor, name) = match trigger {
+        CloseTrigger::Deadline => ("system", "deadline"),
+        CloseTrigger::Operator => ("operator", "close_now"),
+    };
+    append_audit_in_tx(
+        &mut tx,
+        actor,
+        "session_closed",
+        &format!("session_id={session_id}; position_id={position_id}; trigger={name}"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn extend(
+    conn: &mut SqliteConnection,
+    session_id: i64,
+    seconds: i64,
+    reason: &str,
+) -> Result<(), StoreError> {
+    let reason = required_reason(reason)?;
+    let seconds = session::validate_extension(seconds)?;
+    let mut tx = conn.begin().await?;
+    let (position_id, _, suspended) = unfinished_session(&mut tx, session_id).await?;
+    if suspended {
+        return Err(StoreError::SessionSuspended);
+    }
+    sqlx::query(
+        "UPDATE position_sessions
+         SET extended_seconds = extended_seconds + ?,
+             deadline = strftime('%Y-%m-%dT%H:%M:%fZ', deadline, ?)
+         WHERE id = ?",
+    )
+    .bind(i64::from(seconds))
+    .bind(format!("+{seconds} seconds"))
+    .bind(session_id)
+    .execute(&mut *tx)
+    .await?;
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "session_extended",
+        &format!(
+            "session_id={session_id}; position_id={position_id}; seconds={seconds}; reason={reason}"
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn void(
+    conn: &mut SqliteConnection,
+    position_id: i64,
+    reason: &str,
+) -> Result<(), StoreError> {
+    let reason = required_reason(reason)?;
+    let mut tx = conn.begin().await?;
+    let position = load_position(&mut tx, position_id).await?;
+    // Draft and ready have nothing to void; elected and vacated are not offered.
+    if !session::is_unfinished(position.state) {
+        return Err(StoreError::PositionState);
+    }
+    let open: Option<(i64,)> = sqlx::query_as(
+        "SELECT id FROM position_sessions
+         WHERE position_id = ? AND closed_at IS NULL AND voided_at IS NULL",
+    )
+    .bind(position_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((session_id,)) = open {
+        sqlx::query(
+            "UPDATE position_sessions
+             SET voided_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), void_reason = ?
+             WHERE id = ?",
+        )
+        .bind(reason)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    set_state(&mut tx, position_id, position.state, PositionAction::Void).await?;
+    let session = open.map_or_else(|| "none".to_owned(), |(id,)| id.to_string());
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "session_voided",
+        &format!(
+            "position_id={position_id}; open_session_id={session}; from={}; reason={reason}",
+            position.state.as_str()
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn resume(
+    conn: &mut SqliteConnection,
+    session_id: i64,
+    seconds: i64,
+    reason: &str,
+) -> Result<(), StoreError> {
+    let reason = required_reason(reason)?;
+    let seconds = session::validate_duration(seconds)?;
+    let mut tx = conn.begin().await?;
+    let (position_id, _, suspended) = unfinished_session(&mut tx, session_id).await?;
+    if !suspended {
+        return Err(StoreError::SessionNotSuspended);
+    }
+    if load_position(&mut tx, position_id).await?.election_status != "open" {
+        return Err(StoreError::ElectionNotOpen);
+    }
+    let (_, deadline) = wall_window(&mut tx, seconds).await?;
+    sqlx::query("UPDATE position_sessions SET suspended_at = NULL, deadline = ? WHERE id = ?")
+        .bind(deadline)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "session_resumed",
+        &format!(
+            "session_id={session_id}; position_id={position_id}; seconds={seconds}; reason={reason}"
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn suspend_all(conn: &mut SqliteConnection) -> Result<usize, StoreError> {
+    let mut tx = conn.begin().await?;
+    let sessions: Vec<(i64,)> = sqlx::query_as(
+        "SELECT id FROM position_sessions
+         WHERE closed_at IS NULL AND voided_at IS NULL AND suspended_at IS NULL",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for (session_id,) in &sessions {
+        sqlx::query(
+            "UPDATE position_sessions SET suspended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE id = ?",
+        )
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+        append_audit_in_tx(
+            &mut tx,
+            "system",
+            "session_suspended",
+            &format!("session_id={session_id}; reason=restart"),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(sessions.len())
+}
+
+async fn elect_unopposed(
+    conn: &mut SqliteConnection,
+    position_id: i64,
+) -> Result<i64, StoreError> {
+    let mut tx = conn.begin().await?;
+    let position = load_position(&mut tx, position_id).await?;
+    if position.election_status != "open" {
+        return Err(StoreError::ElectionNotOpen);
+    }
+    if position.state != PositionState::Ready {
+        return Err(StoreError::PositionState);
+    }
+    if position.nominees != 1 {
+        return Err(StoreError::NotUnopposed);
+    }
+    let (nominee_id,): (i64,) = sqlx::query_as("SELECT id FROM nominees WHERE position_id = ?")
+        .bind(position_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    set_state(
+        &mut tx,
+        position_id,
+        position.state,
+        PositionAction::Stage1WinnerRecorded,
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE positions SET elected_nominee_id = ?, elected_reason = 'unopposed' WHERE id = ?",
+    )
+    .bind(nominee_id)
+    .bind(position_id)
+    .execute(&mut *tx)
+    .await?;
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "position_elected",
+        &format!("position_id={position_id}; nominee_id={nominee_id}; reason=unopposed"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(nominee_id)
+}

@@ -1,6 +1,10 @@
 //! The single writer task. Handlers send typed commands and await a reply; they
 //! never hold a write connection or open a transaction themselves.
 
+mod sessions;
+
+pub(crate) use sessions::SessionCommand;
+
 use election_core::audit::{self, AuditRecord, GENESIS_HASH};
 use election_core::domain::{
     CivilDate, DepartmentId, DistrictId, Geography, NomineeRules, Position as CorePosition,
@@ -20,6 +24,7 @@ use crate::{
 const QUEUE_CAPACITY: usize = 256;
 
 enum Command {
+    Session(SessionCommand),
     CreateElection {
         name: String,
         date: String,
@@ -678,6 +683,7 @@ fn map_send_error(error: mpsc::error::TrySendError<Command>) -> StoreError {
 async fn run(mut conn: SqliteConnection, mut rx: mpsc::Receiver<Command>) {
     while let Some(command) = rx.recv().await {
         match command {
+            Command::Session(command) => sessions::handle(&mut conn, command).await,
             Command::CreateElection {
                 name,
                 date,
