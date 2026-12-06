@@ -12,12 +12,17 @@ use std::sync::{Arc, Mutex};
 use axum::http::StatusCode;
 use crypto_box::{PublicKey, aead::OsRng};
 use election_core::ballot::{self, Choice, PADDING_LEN};
+use election_core::session::Stage;
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnectOptions;
 use tracing_subscriber::fmt::MakeWriter;
 
+use crate::clock::Clocks;
 use crate::submit_tests::Harness;
-use crate::voter_web::tests::{open_with_position, seed_store_with_voter, start_running};
+use crate::voter_web::tests::{
+    alpha_position, body_string, open_with_position, seed_store_with_voter, start_running,
+};
+
 
 /// What a scan looks for. Everything here is invented by the test.
 #[derive(Default)]
@@ -93,14 +98,18 @@ pub(crate) fn assert_no_voter_ballot_link(
         let both = !ballot_side && !voter_side;
 
         // Nothing ever stores a code or a plaintext, on either side.
-        for (what, needle) in invented
-            .codes
-            .iter()
-            .map(|c| ("inclusion code", c.to_vec()))
-            .chain(code_hex.iter().map(|c| ("inclusion code hex", c.clone().into_bytes())))
-            .chain(invented.plaintexts.iter().map(|p| ("plaintext", p.clone())))
-        {
-            assert!(!contains(&bytes, &needle), "{what} found in {label}");
+        let mut never: Vec<(&str, Vec<u8>)> = Vec::new();
+        for code in &invented.codes {
+            never.push(("inclusion code", code.to_vec()));
+        }
+        for code in &code_hex {
+            never.push(("inclusion code hex", code.clone().into_bytes()));
+        }
+        for plaintext in &invented.plaintexts {
+            never.push(("plaintext", plaintext.clone()));
+        }
+        for (what, needle) in &never {
+            assert!(!contains(&bytes, needle), "{what} found in {label}");
         }
         if ballot_side || both {
             for token in &invented.voter_tokens {
@@ -111,14 +120,19 @@ pub(crate) fn assert_no_voter_ballot_link(
             }
         }
         if voter_side || both {
-            for (what, needle) in hashes
-                .iter()
-                .map(|h| ("inclusion hash", h.to_vec()))
-                .chain(hash_hex.iter().map(|h| ("inclusion hash hex", h.clone().into_bytes())))
-                .chain(invented.sealed.iter().map(|s| ("sealed payload", s.clone())))
-            {
+            let mut apart: Vec<(&str, Vec<u8>)> = Vec::new();
+            for hash in &hashes {
+                apart.push(("inclusion hash", hash.to_vec()));
+            }
+            for hash in &hash_hex {
+                apart.push(("inclusion hash hex", hash.clone().into_bytes()));
+            }
+            for sealed in &invented.sealed {
+                apart.push(("sealed payload", sealed.clone()));
+            }
+            for (what, needle) in &apart {
                 assert!(
-                    !contains(&bytes, &needle),
+                    !contains(&bytes, needle),
                     "{what} found next to voters in {label}"
                 );
             }
@@ -302,4 +316,141 @@ async fn a_full_session_leaves_no_voter_to_ballot_link_anywhere() {
         ["id", "position_session_id", "sealed_payload", "inclusion_hash"]
     );
     conn.close().await.unwrap();
+}
+
+/// Every byte still in the spool directory, whole records or not.
+fn spool_bytes(data_dir: &Path) -> u64 {
+    let root = data_dir.join("spool");
+    if !root.exists() {
+        return 0;
+    }
+    files_under(&root)
+        .iter()
+        .map(|path| std::fs::metadata(path).unwrap().len())
+        .sum()
+}
+
+async fn submit_cast(
+    h: &Harness,
+    device: &str,
+    pin: &str,
+    cast: &Cast,
+) -> axum::response::Response {
+    // A voter session ends with every receipt, so each submit unlocks first.
+    let voter = h.unlock(device, pin).await;
+    h.submit(
+        device,
+        &voter,
+        &hex::encode(cast.code),
+        &hex::encode(&cast.sealed),
+    )
+    .await
+}
+
+/// M6 checkpoint, end to end through the router with the manual clock: a
+/// national and a section position, eligible and out-of-scope voters, repeated
+/// submits, a restart, then close and drain. The counts reconcile, the spool is
+/// empty and the secrecy scan is clean.
+#[tokio::test]
+async fn voting_checkpoint() {
+    let (_logs_guard, logs) = capture_logs();
+    let (clocks, _manual) = Clocks::manual();
+    let (h, eid) = Harness::with_clocks(seed_store_with_voter().await, clocks).await;
+    let ana = h.enroll_ana().await;
+    let ben = h.enroll_ben().await;
+    let national = open_with_position(&h.store, eid).await;
+    let alpha = alpha_position(&h.store, eid).await;
+    let first = start_running(&h.controller, national).await;
+
+    // Session one is national: both voters are eligible.
+    let ana_one = cast(first, Choice::Nominee(1), 0x11);
+    let ben_one = cast(first, Choice::Abstain, 0x22);
+    let ana_other = cast(first, Choice::Nominee(2), 0x33);
+    let res = submit_cast(&h, &ana, "4829", &ana_one).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let ana_receipt = body_string(res).await;
+    // The same code again gives the same receipt; a different code is refused.
+    let again = submit_cast(&h, &ana, "4829", &ana_one).await;
+    assert_eq!(again.status(), StatusCode::OK);
+    assert_eq!(body_string(again).await, ana_receipt);
+    let second = submit_cast(&h, &ana, "4829", &ana_other).await;
+    assert_eq!(second.status(), StatusCode::CONFLICT);
+    let res = submit_cast(&h, &ben, "7351", &ben_one).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(h.store.participation_count(first).await.unwrap(), 2);
+    assert_eq!(h.store.ballot_count(first).await.unwrap(), 0);
+
+    // The process dies and starts again. Recovery suspends the session and
+    // replays the spool; the operator resumes it.
+    let (clocks, _manual) = Clocks::manual();
+    let h = h.restart(clocks).await;
+    h.controller.confirm_clock("admin").await.unwrap();
+    h.controller
+        .override_backup("admin", "rehearsal")
+        .await
+        .unwrap();
+    h.controller.recover().await.unwrap();
+    assert_eq!(h.store.participation_count(first).await.unwrap(), 2);
+    assert_eq!(h.store.ballot_count(first).await.unwrap(), 2);
+    h.controller.resume(first, 3600, "restart").await.unwrap();
+
+    // Voters unlock again. Ana's retry returns the receipt she already held.
+    let retry = submit_cast(&h, &ana, "4829", &ana_one).await;
+    assert_eq!(retry.status(), StatusCode::OK);
+    assert_eq!(body_string(retry).await, ana_receipt);
+    assert_eq!(h.store.participation_count(first).await.unwrap(), 2);
+    assert_eq!(h.store.ballot_count(first).await.unwrap(), 2);
+
+    // Close and drain: the final batch runs, nothing is left in the spool.
+    h.controller.close_now(first).await.unwrap();
+    h.controller.tick().await.unwrap();
+    assert_eq!(h.store.participation_count(first).await.unwrap(), 2);
+    assert_eq!(h.store.ballot_count(first).await.unwrap(), 2);
+    assert_eq!(spool_bytes(h._dir.path()), 0);
+
+    // Session two is section Alpha: Ana is in scope, Ben is not.
+    let second_session = h
+        .controller
+        .start(alpha, Stage::One, 3600)
+        .await
+        .unwrap()
+        .session_id;
+    let ana_two = cast(second_session, Choice::Nominee(3), 0x44);
+    let ben_two = cast(second_session, Choice::Nominee(4), 0x55);
+    let res = submit_cast(&h, &ana, "4829", &ana_two).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    for _ in 0..2 {
+        let refused = submit_cast(&h, &ben, "7351", &ben_two).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    }
+    assert_eq!(h.store.participation_count(second_session).await.unwrap(), 1);
+    h.controller.close_now(second_session).await.unwrap();
+    h.controller.tick().await.unwrap();
+
+    // Counts reconcile for both sessions, with no unreceipted ballot.
+    for (session, expected) in [(first, 2), (second_session, 1)] {
+        assert_eq!(h.store.participation_count(session).await.unwrap(), expected);
+        assert_eq!(h.store.ballot_count(session).await.unwrap(), expected);
+    }
+    assert_eq!(spool_bytes(h._dir.path()), 0);
+    let audit = audit_text(&h.store).await;
+    for (session, expected) in [(first, 2), (second_session, 1)] {
+        assert!(
+            audit.contains(&format!(
+                "session_id={session}; participation={expected}; ballots={expected}; unreceipted=0"
+            )),
+            "no reconciled close entry for session {session}"
+        );
+    }
+    assert!(h.store.verify_audit_chain().await.is_ok());
+
+    // The secrecy scan is clean over the whole run.
+    let casts = [&ana_one, &ben_one, &ana_other, &ana_two, &ben_two];
+    let invented = Invented {
+        voter_tokens: invented_voters(),
+        codes: casts.iter().map(|c| c.code).collect(),
+        plaintexts: casts.iter().map(|c| c.plaintext.clone()).collect(),
+        sealed: casts.iter().map(|c| c.sealed.clone()).collect(),
+    };
+    assert_no_voter_ballot_link(h._dir.path(), &audit, &logs.text(), &invented);
 }

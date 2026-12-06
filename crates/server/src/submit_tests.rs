@@ -60,9 +60,16 @@ pub(crate) struct Harness {
 
 impl Harness {
     pub(crate) async fn new(store_and_dir: (tempfile::TempDir, Store, i64)) -> (Self, i64) {
+        Self::with_clocks(store_and_dir, Clocks::system()).await
+    }
+
+    pub(crate) async fn with_clocks(
+        store_and_dir: (tempfile::TempDir, Store, i64),
+        clocks: Clocks,
+    ) -> (Self, i64) {
         let (dir, store, eid) = store_and_dir;
         store.start_registration(eid).await.unwrap();
-        let controller = SessionController::new(store.clone(), Clocks::system());
+        let controller = SessionController::new(store.clone(), clocks);
         let app = app_with_controller(controller.clone());
         let (csrf_cookie, csrf_token) = get_csrf(&app).await;
         (
@@ -76,6 +83,33 @@ impl Harness {
             },
             eid,
         )
+    }
+
+    /// Stops the process and starts it again on the same data directory: a new
+    /// store, a new controller and a new router. Device credentials survive
+    /// (they are in `main.db`); voter sessions and the start-up gate do not.
+    pub(crate) async fn restart(self, clocks: Clocks) -> Self {
+        let Self {
+            app,
+            store,
+            controller,
+            _dir,
+            ..
+        } = self;
+        drop((app, store, controller));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let store = Store::open(_dir.path()).await.unwrap();
+        let controller = SessionController::new(store.clone(), clocks);
+        let app = app_with_controller(controller.clone());
+        let (csrf_cookie, csrf_token) = get_csrf(&app).await;
+        Self {
+            app,
+            store,
+            controller,
+            csrf_cookie,
+            csrf_token,
+            _dir,
+        }
     }
 
     pub(crate) async fn post_form(

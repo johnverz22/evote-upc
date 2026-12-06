@@ -318,11 +318,11 @@ Decisions (settled here so none of them blocks work; the two that were put to th
   - [x] Receipt of decision 12 with vendored Nayuki QR encoder (local, no network); Save/Print hint; code and sealed payload are cleared from page state and `sessionStorage`
   - [x] Five-second lock timer redirects to `/vote/unlock`; reload after submit requires unlocking again (decision 13)
   - [x] Tests: receipt text and QR carry the code and stamp and no choice; unlock is required again after submit; QR decoded to the same text
-- [ ] M6.8 Secrecy and fault tests: files, WALs, spool, logs; kill mid-submit; full disk
-  - [ ] `assert_no_voter_ballot_link` over a full session of invented voters: spool bytes, `main.db`, `ballots.db` and their `-wal` and `-shm`, the audit log and the captured logs hold no voter id, license number, inclusion code or plaintext choice next to a ballot; participation and ballot rows carry no time or sequence; ballot row order is not submit order
-  - [ ] Kill mid-submit at every crash point of the M6.1 table and restart: receipted ballots all present, no duplicates, `D` correct
-  - [ ] Full disk (small tmpfs) on the spool and on `ballots.db`: a clean 503, no receipt, no half record, recovery after space is freed
-  - [ ] Checkpoint test (`voting_checkpoint`, end to end through the router with the manual clock): section and national positions, a mix of eligible and out-of-scope voters, repeated submits, a crash and restart, close and drain; counts reconcile (participation = ballots + 0 unreceipted, spool empty) and the secrecy scan is clean
+- [x] M6.8 Secrecy and fault tests: files, WALs, spool, logs; kill mid-submit; full disk
+  - [x] `assert_no_voter_ballot_link` over a full session of invented voters: spool bytes, `main.db`, `ballots.db` and their `-wal` and `-shm`, the audit log and the captured logs hold no voter id, license number, inclusion code or plaintext choice next to a ballot; participation and ballot rows carry no time or sequence; ballot row order is not submit order
+  - [x] Kill mid-submit at every crash point of the M6.1 table and restart: receipted ballots all present, no duplicates, `D` correct
+  - [x] Full disk (small tmpfs) on the spool and on `ballots.db`: a clean 503, no receipt, no half record, recovery after space is freed
+  - [x] Checkpoint test (`voting_checkpoint`, end to end through the router with the manual clock): section and national positions, a mix of eligible and out-of-scope voters, repeated submits, a crash and restart, close and drain; counts reconcile (participation = ballots + 0 unreceipted, spool empty) and the secrecy scan is clean
 
 **Done when:** out-of-scope voters are refused, repeated submits yield one ballot, and no voter-to-ballot link is found.
 
