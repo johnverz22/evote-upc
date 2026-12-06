@@ -20,7 +20,9 @@ use sqlx::{
 
 pub use error::StoreError;
 use roll::{ReferenceData, Voter};
-pub use sessions::{CloseTrigger, SessionRecord, StartedSession, StartupReport};
+pub use sessions::{
+    CloseTrigger, SealedBallot, SealedSession, SessionRecord, StartedSession, StartupReport,
+};
 use writer::{WriteOnceKey, WriterHandle};
 
 /// File name of the main database inside the data directory.

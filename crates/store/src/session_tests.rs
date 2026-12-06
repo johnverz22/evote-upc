@@ -754,3 +754,277 @@ async fn result_tables_are_write_once() {
         assert!(conn.execute(sql).await.is_err(), "{sql}");
     }
 }
+
+// ---- M7.0 group 4: ballot reads, sealing and the seeding helper -------------
+
+/// Ballots written the way M6.6 will write them, sealed to an invented key.
+struct Seeded {
+    secret: crypto_box::SecretKey,
+    codes: Vec<[u8; election_core::ballot::INCLUSION_CODE_LEN]>,
+}
+
+/// Writes one sealed ballot per entry of `choices` for `session_id` to
+/// `ballots.db`, in random-id order (no insertion order carries meaning), and
+/// one participation row per voter in `voters`. The two counts may differ, so
+/// a test can build the `B > P` case of plan 9.2.
+async fn seed_session(
+    dir: &Path,
+    store: &Store,
+    session_id: i64,
+    choices: &[election_core::ballot::Choice],
+    voters: &[i64],
+) -> Seeded {
+    use crypto_box::{SecretKey, aead::OsRng};
+    use election_core::ballot::{self, INCLUSION_CODE_LEN, PADDING_LEN};
+
+    let secret = SecretKey::from_bytes([42_u8; 32]);
+    let public = secret.public_key();
+    let mut conn = SqliteConnectOptions::new()
+        .filename(dir.join(BALLOTS_DB))
+        .foreign_keys(false)
+        .connect()
+        .await
+        .unwrap();
+    let mut codes = Vec::new();
+    for choice in choices {
+        let mut code = [0_u8; INCLUSION_CODE_LEN];
+        let mut padding = [0_u8; PADDING_LEN];
+        let mut id = [0_u8; 16];
+        getrandom::fill(&mut code).unwrap();
+        getrandom::fill(&mut padding).unwrap();
+        getrandom::fill(&mut id).unwrap();
+        let plaintext = ballot::encode(u64::try_from(session_id).unwrap(), *choice, &padding);
+        let sealed = public.seal(&mut OsRng, &plaintext).unwrap();
+        assert_eq!(sealed.len(), ballot::SEALED_LEN);
+        sqlx::query(
+            "INSERT INTO ballots (id, position_session_id, sealed_payload, inclusion_hash)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(id.as_slice())
+        .bind(session_id)
+        .bind(sealed)
+        .bind(ballot::inclusion_hash(&code).as_slice())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        codes.push(code);
+    }
+    let entries = voters
+        .iter()
+        .map(|voter| ParticipationEntry {
+            voter_id: *voter,
+            position_session_id: session_id,
+        })
+        .collect();
+    store.record_participation(entries).await.unwrap();
+    Seeded { secret, codes }
+}
+
+/// Root computed without `election-core::merkle`: sort by hash, hash the
+/// leaves, pair neighbours, promote an odd last node.
+fn independent_root(mut ballots: Vec<(Vec<u8>, Vec<u8>)>) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    if ballots.is_empty() {
+        return Sha256::digest(b"evote/merkle-empty/v1").into();
+    }
+    ballots.sort();
+    let mut level: Vec<[u8; 32]> = ballots
+        .iter()
+        .map(|(hash, payload)| {
+            let mut h = Sha256::new();
+            h.update(b"evote/leaf/v1");
+            h.update(hash);
+            h.update(payload);
+            h.finalize().into()
+        })
+        .collect();
+    while level.len() > 1 {
+        level = level
+            .chunks(2)
+            .map(|pair| match pair {
+                [left, right] => {
+                    let mut h = Sha256::new();
+                    h.update(b"evote/node/v1");
+                    h.update(left);
+                    h.update(right);
+                    h.finalize().into()
+                }
+                [only] => *only,
+                _ => unreachable!(),
+            })
+            .collect();
+    }
+    level[0]
+}
+
+async fn started_first_session(dir: &Path) -> (Store, i64, i64) {
+    let store = Store::open(dir).await.unwrap();
+    let (_election, [first, ..]) = open_election(&store).await;
+    let started = store.start_session(first, Stage::One, 60).await.unwrap();
+    (store, started.session_id, first)
+}
+
+#[tokio::test]
+async fn ballots_come_back_sorted_and_open_to_what_was_sealed() {
+    use election_core::ballot::{self, Choice};
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, _) = started_first_session(dir.path()).await;
+    let choices = [
+        Choice::Nominee(1),
+        Choice::Abstain,
+        Choice::Nominee(2),
+        Choice::Nominee(1),
+        Choice::Abstain,
+    ];
+    let seeded = seed_session(dir.path(), &store, session, &choices, &[]).await;
+    let sorted = store.ballots_sorted(session).await.unwrap();
+
+    assert_eq!(sorted.len(), choices.len());
+    assert!(sorted.windows(2).all(|w| w[0].inclusion_hash < w[1].inclusion_hash));
+    let mut expected: Vec<_> = seeded.codes.iter().map(ballot::inclusion_hash).collect();
+    expected.sort();
+    let got: Vec<_> = sorted.iter().map(|b| b.inclusion_hash).collect();
+    assert_eq!(got, expected);
+    let mut wires: Vec<u32> = sorted
+        .iter()
+        .map(|b| {
+            let plain = seeded.secret.unseal(&b.sealed_payload).unwrap();
+            ballot::decode(&plain).unwrap().choice.to_wire()
+        })
+        .collect();
+    wires.sort_unstable();
+    assert_eq!(wires, vec![0, 0, 1, 1, 2]);
+    assert!(store.ballots_sorted(session + 1).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sealing_records_the_root_once_and_matches_an_independent_computation() {
+    use election_core::ballot::Choice;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, _) = started_first_session(dir.path()).await;
+    seed_session(
+        dir.path(),
+        &store,
+        session,
+        &[Choice::Nominee(1), Choice::Abstain, Choice::Nominee(2)],
+        &[],
+    )
+    .await;
+    assert!(
+        store.seal_session_ballots(session).await.is_err(),
+        "an open session is never sealed"
+    );
+    store
+        .close_session(session, CloseTrigger::Operator)
+        .await
+        .unwrap();
+
+    let before = audit_len(&store).await;
+    let first = store.seal_session_ballots(session).await.unwrap();
+    assert_eq!(first.count, 3);
+    let independent = independent_root(
+        store
+            .ballots_sorted(session)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|b| (b.inclusion_hash.to_vec(), b.sealed_payload))
+            .collect(),
+    );
+    assert_eq!(first.root, independent);
+    assert_eq!(audit_len(&store).await, before + 1);
+
+    let second = store.seal_session_ballots(session).await.unwrap();
+    assert_eq!(second, first);
+    assert_eq!(audit_len(&store).await, before + 1, "a second call changes nothing");
+    let sealed_entries = store
+        .recent_audit(10)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.action == "ballots_sealed")
+        .count();
+    assert_eq!(sealed_entries, 1);
+}
+
+#[tokio::test]
+async fn an_empty_session_seals_to_the_empty_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, _) = started_first_session(dir.path()).await;
+    store
+        .close_session(session, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    let sealed = store.seal_session_ballots(session).await.unwrap();
+    assert_eq!(sealed.count, 0);
+    assert_eq!(sealed.root, election_core::merkle::empty_root());
+    assert!(matches!(
+        store.seal_session_ballots(session + 100).await,
+        Err(StoreError::InvalidReference(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_ballot_edited_outside_the_app_no_longer_matches_the_sealed_root() {
+    use election_core::ballot::Choice;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, _) = started_first_session(dir.path()).await;
+    seed_session(
+        dir.path(),
+        &store,
+        session,
+        &[Choice::Nominee(1), Choice::Nominee(2)],
+        &[],
+    )
+    .await;
+    store
+        .close_session(session, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    store.seal_session_ballots(session).await.unwrap();
+
+    let mut conn = SqliteConnectOptions::new()
+        .filename(dir.path().join(BALLOTS_DB))
+        .connect()
+        .await
+        .unwrap();
+    conn.execute("DROP TRIGGER ballots_no_update").await.unwrap();
+    conn.execute("UPDATE ballots SET sealed_payload = x'00'")
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.seal_session_ballots(session).await,
+        Err(StoreError::InvalidReference(_))
+    ));
+}
+
+#[tokio::test]
+async fn participation_for_reconcile_lists_participants_and_never_ballots() {
+    use election_core::ballot::Choice;
+    use election_core::reconcile::{R4, R4Reason, check_r4};
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, _) = started_first_session(dir.path()).await;
+    let mut conn = raw(dir.path()).await;
+    let (voter,): (i64,) = sqlx::query_as("SELECT id FROM voters LIMIT 1")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    seed_session(dir.path(), &store, session, &[Choice::Abstain], &[voter]).await;
+
+    let participants = store.participation_for_reconcile(session).await.unwrap();
+    assert_eq!(participants.len(), 1);
+    assert!(participants[0].on_roll);
+    assert!(participants[0].in_scope, "the position is national");
+    assert!(!participants[0].had_active_device, "nobody enrolled a device");
+    match check_r4(participants) {
+        R4::Flagged(flags) => {
+            assert_eq!(flags.len(), 1);
+            assert_eq!(flags[0].reason, R4Reason::NoActiveDevice);
+        }
+        R4::Pass => panic!("a voter without a device must be flagged"),
+    }
+    assert!(matches!(
+        store.participation_for_reconcile(session + 100).await,
+        Err(StoreError::InvalidReference(_))
+    ));
+}
