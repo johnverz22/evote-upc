@@ -441,7 +441,10 @@ mod tests {
         .await
         .unwrap();
         let (_, body) = fetch(&f, &uri(&f, session, "")).await;
-        assert!(body.contains("FAIL: 1 ballots but only 0 receipts"), "{body}");
+        assert!(
+            body.contains("FAIL: 1 ballots but only 0 receipts"),
+            "{body}"
+        );
         assert!(body.contains("FAIL: the ballots no longer match"), "{body}");
         assert!(body.contains("The tally is blocked"));
         assert!(body.contains("Publishing is blocked"));
@@ -458,7 +461,13 @@ mod tests {
         let runs = entries(&f, "reconciliation").await;
         assert_eq!(runs.len(), 1);
         assert!(runs[0].starts_with(&format!("session={session}; r1=pass; r2=pass; r3=pass")));
-        assert!(f.store.recorded_sealed_root(session).await.unwrap().is_some());
+        assert!(
+            f.store
+                .recorded_sealed_root(session)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]

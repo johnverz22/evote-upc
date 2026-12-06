@@ -553,7 +553,10 @@ mod tests {
                 .is_none()
         );
         assert!(unsealed.audit("key_load_failed").await.is_empty());
-        assert_eq!(unsealed.audit("reconciliation").await.len(), runs_before + 1);
+        assert_eq!(
+            unsealed.audit("reconciliation").await.len(),
+            runs_before + 1
+        );
         // The refusal did not count against the passphrase limiter.
         for _ in 0..4 {
             assert_eq!(unsealed.post(PASSPHRASE).await.0, StatusCode::CONFLICT);
