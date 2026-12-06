@@ -125,7 +125,9 @@ pub(crate) async fn page(
         ),
     };
     let r3 = match &result.r3 {
-        R3::Pass => "pass: the ballots match the sealed root and the audit chain verifies".to_owned(),
+        R3::Pass => {
+            "pass: the ballots match the sealed root and the audit chain verifies".to_owned()
+        }
         R3::NoRecordedRoot => "FAIL: the session was never sealed".to_owned(),
         R3::RootMismatch { .. } => {
             "FAIL: the ballots no longer match the root recorded when the session was sealed"
@@ -404,14 +406,20 @@ mod tests {
             assert_eq!(entries(&f, "reconciliation").await.len(), expected);
         }
         let detail = entries(&f, "reconciliation").await.pop().unwrap();
-        assert!(detail.contains("r1=pass") && detail.contains("r3=pass"), "{detail}");
+        assert!(
+            detail.contains("r1=pass") && detail.contains("r3=pass"),
+            "{detail}"
+        );
     }
 
     #[tokio::test]
     async fn an_unsealed_session_fails_r3_and_the_page_says_the_tally_is_blocked() {
         let (f, session) = closed_session(false).await;
         let (_, body) = fetch(&f, &uri(&f, session, "")).await;
-        assert!(body.contains("FAIL: the session was never sealed"), "{body}");
+        assert!(
+            body.contains("FAIL: the session was never sealed"),
+            "{body}"
+        );
         assert!(body.contains("The tally is blocked"));
         assert!(body.contains("Publishing is blocked"));
     }
@@ -440,7 +448,10 @@ mod tests {
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(location, uri(&f, session, ""));
         let (_, body) = fetch(&f, &uri(&f, session, "")).await;
-        assert!(body.contains("count matched &lt;b&gt;the report&lt;/b&gt;"), "{body}");
+        assert!(
+            body.contains("count matched &lt;b&gt;the report&lt;/b&gt;"),
+            "{body}"
+        );
         assert!(!body.contains("<b>the report"));
 
         let (status, _, _) = f.post(&uri(&f, session, "/note"), "note=").await;

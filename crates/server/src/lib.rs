@@ -26,6 +26,7 @@ pub mod keys;
 pub mod limits;
 pub mod live;
 pub mod operator;
+mod reconcile_route;
 #[cfg(test)]
 mod secrecy_tests;
 mod session;
@@ -33,7 +34,6 @@ pub mod startup;
 #[cfg(test)]
 mod submit_tests;
 pub mod tally;
-mod reconcile_route;
 mod tally_route;
 mod voter_web;
 mod web;
