@@ -233,10 +233,10 @@ Decisions (settled here so none of them blocks work):
   - [ ] Admin settings page field and validation for `ballot_delay_max_seconds`, audited like the other settings
   - [ ] `/vote` shows "No position is open", the live announcement, or "paused"; after unlock it reveals the ballot link once the delay has passed (the ballot page itself is M6.3, so the link points at a placeholder until then)
   - [ ] Tests: the first SSE event is the current state; start, extend, close and void each push one event; the polling body equals the SSE body; the payload keys are an exact allow-list (no `R`, turnout or voter data); the 1,501st stream gets 503 with `Retry-After`; 1,000 in-memory subscribers all receive a change; the delay stays inside 0 to the setting
-- [ ] M5.4 Suspend on restart; resume or void
-  - [ ] Recovery step at start-up (decision 9), run before the listener binds, with the empty spool-replay hook in the same place
-  - [ ] **Resume** with a reason and seconds (no step-up, decision 19); void from suspended; the console shows the suspended session with exactly those two actions
-  - [ ] Tests: drop the store and controller while a session is open and reopen the same files; the session is suspended with one audit entry, and a second restart adds none; seeded participation rows survive; start, close now and extend are refused while suspended; the election cannot be closed; resume reopens with the new deadline and the session then closes by itself; void from suspended works; the audit chain verifies after each step
+- [x] M5.4 Suspend on restart; resume or void
+  - [x] Recovery step at start-up (decision 9), run before the listener binds, with the empty spool-replay hook in the same place
+  - [x] **Resume** with a reason and seconds (no step-up, decision 19); void from suspended; the console shows the suspended session with exactly those two actions
+  - [x] Tests: drop the store and controller while a session is open and reopen the same files; the session is suspended with one audit entry, and a second restart adds none; seeded participation rows survive; start, close now and extend are refused while suspended; the election cannot be closed; resume reopens with the new deadline and the session then closes by itself; void from suspended works; the audit chain verifies after each step
 - [x] M5.5 Start-up checks: database integrity, audit chain, clock confirmation, backup media (S9, S10); clock must not be earlier than the last audit time
   - [x] Process-start checks and abort messages (decision 10); the results are recorded in one `startup_checks` audit entry
   - [x] `GET /operator/startup`: the four results, the UTC time to confirm, **Time is correct** (operator session and CSRF, no step-up, audit entry), and the backup override form (decision 11)

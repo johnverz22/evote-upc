@@ -205,6 +205,85 @@ pub(crate) async fn extend_submit(
 }
 
 #[derive(Deserialize)]
+pub(crate) struct ResumeForm {
+    seconds: i64,
+    reason: String,
+}
+
+/// The suspended session of this election with this id, if there is one.
+async fn suspended_session(
+    state: &AppState,
+    election_id: i64,
+    session_id: i64,
+) -> Result<Option<store::SessionRecord>, Response> {
+    match state.store.unfinished_session().await {
+        Ok(found) => Ok(found.filter(|s| {
+            s.id == session_id && s.election_id == election_id && s.suspended_at.is_some()
+        })),
+        Err(error) => Err(store_error_response(error, &console_href(election_id))),
+    }
+}
+
+pub(crate) async fn resume_page(
+    State(state): State<AppState>,
+    Path((election_id, session_id)): Path<(i64, i64)>,
+) -> Response {
+    let session = match suspended_session(&state, election_id, session_id).await {
+        Ok(Some(session)) => session,
+        Ok(None) => return not_found(),
+        Err(response) => return response,
+    };
+    let here = format!("/operator/elections/{election_id}/sessions/{session_id}/resume");
+    let seconds = session.duration_seconds.clamp(
+        i64::from(session::MIN_DURATION_SECONDS),
+        i64::from(session::MAX_DURATION_SECONDS),
+    );
+    web::page(
+        "Resume the session",
+        &format!(
+            "<h1>Resume the session</h1>\
+             <p>The server restarted, so this session is paused. Resuming reopens voting for \
+             the time below, counted from now. Voters unlock again first. This needs a reason \
+             and is recorded.</p>\
+             <form method=post action=\"{here}\">\
+             <label>Seconds of voting ({} to {}) <input name=seconds type=number min={} max={} value=\"{seconds}\" required></label>\
+             <label>Reason <input name=reason required></label>\
+             <button>Resume</button></form><p><a href=\"{}\">Cancel</a></p>",
+            session::MIN_DURATION_SECONDS,
+            session::MAX_DURATION_SECONDS,
+            session::MIN_DURATION_SECONDS,
+            session::MAX_DURATION_SECONDS,
+            console_href(election_id),
+        ),
+    )
+    .into_response()
+}
+
+pub(crate) async fn resume_submit(
+    State(state): State<AppState>,
+    Path((election_id, session_id)): Path<(i64, i64)>,
+    Form(form): Form<ResumeForm>,
+) -> Response {
+    let reason = match require_reason(&form.reason) {
+        Ok(reason) => reason,
+        Err(response) => return response,
+    };
+    match suspended_session(&state, election_id, session_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return not_found(),
+        Err(response) => return response,
+    }
+    match state
+        .controller
+        .resume(session_id, form.seconds, reason)
+        .await
+    {
+        Ok(()) => Redirect::to(&console_href(election_id)).into_response(),
+        Err(error) => refusal(error, election_id),
+    }
+}
+
+#[derive(Deserialize)]
 pub(crate) struct ReasonOnly {
     reason: String,
 }
@@ -520,5 +599,102 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(state_of(&f, unopposed).await, "elected");
+    }
+
+    #[tokio::test]
+    async fn a_suspended_session_offers_exactly_resume_and_void() {
+        let f = fixture(true).await;
+        let [first, ..] = f.positions;
+        f.pass_gate().await;
+        let started = f.controller.start(first, Stage::One, 60).await.unwrap();
+        f.controller.recover().await.unwrap();
+
+        let live = format!("{}/live", crate::console::tests::console(&f));
+        let (_, body) = fetch(&f, &live).await;
+        assert!(body.contains("paused (suspended by a restart)"));
+        assert!(body.contains(&format!(
+            "sessions/{}/resume\">Resume</a>",
+            started.session_id
+        )));
+        assert!(body.contains("/void\">Void</a>"));
+        assert!(!body.contains("Close now") && !body.contains(">Extend</a>"));
+
+        let uri = format!(
+            "/operator/elections/{}/sessions/{}/resume",
+            f.election, started.session_id
+        );
+        let (status, page) = fetch(&f, &uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("value=\"60\""));
+        // Close and extend are refused while suspended.
+        let (status, ..) = f
+            .post(
+                &format!(
+                    "/operator/elections/{}/sessions/{}/close",
+                    f.election, started.session_id
+                ),
+                "",
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, ..) = f
+            .post(
+                &format!(
+                    "/operator/elections/{}/sessions/{}/extend",
+                    f.election, started.session_id
+                ),
+                "seconds=30&reason=slow",
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn resume_needs_a_reason_and_one_audit_entry() {
+        let f = fixture(true).await;
+        let [first, ..] = f.positions;
+        f.pass_gate().await;
+        let started = f.controller.start(first, Stage::One, 60).await.unwrap();
+        f.controller.recover().await.unwrap();
+        let uri = format!(
+            "/operator/elections/{}/sessions/{}/resume",
+            f.election, started.session_id
+        );
+
+        let (status, ..) = f.post(&uri, "seconds=45&reason=+++").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(audit_details(&f, "session_resumed").await.is_empty());
+
+        let (status, location, _) = f.post(&uri, "seconds=45&reason=power+cut").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location, crate::console::tests::console(&f));
+        let resumed = audit_details(&f, "session_resumed").await;
+        assert_eq!(resumed.len(), 1);
+        assert!(resumed[0].contains("45") && resumed[0].contains("power cut"));
+        assert_eq!(state_of(&f, first).await, "s1_open");
+
+        // It is running now, so there is nothing left to resume.
+        let (status, ..) = f.post(&uri, "seconds=45&reason=again").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(fetch(&f, &uri).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn void_from_a_suspended_session_returns_the_position_to_ready() {
+        let f = fixture(true).await;
+        let [first, ..] = f.positions;
+        f.pass_gate().await;
+        f.controller.start(first, Stage::One, 60).await.unwrap();
+        f.controller.recover().await.unwrap();
+        let (status, ..) = f
+            .post(&format!("{}/void", base(&f, first)), "reason=rerun")
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(state_of(&f, first).await, "ready");
+        assert!(
+            audit_actions(&f)
+                .await
+                .contains(&"session_voided".to_owned())
+        );
     }
 }

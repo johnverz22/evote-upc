@@ -130,8 +130,11 @@ fn session_panel(
         session.position_id
     );
     let actions = if session.suspended_at.is_some() {
-        // Resume arrives with M5.4; until then a suspended session can only be voided.
-        void
+        // A suspended session offers exactly these two actions (decision 9).
+        format!(
+            "<a href=\"{base}/sessions/{}/resume\">Resume</a> {void}",
+            session.id
+        )
     } else if public.phase == PublicPhase::Open {
         format!(
             "<form method=post action=\"{base}/sessions/{}/close\"><button>Close now</button></form> \

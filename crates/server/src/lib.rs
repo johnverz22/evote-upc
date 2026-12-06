@@ -121,6 +121,10 @@ fn router(state: AppState) -> Router {
             "/operator/elections/{id}/sessions/{session_id}/extend",
             get(actions::extend_page).post(actions::extend_submit),
         )
+        .route(
+            "/operator/elections/{id}/sessions/{session_id}/resume",
+            get(actions::resume_page).post(actions::resume_submit),
+        )
         .route("/operator/elections/{id}/console", get(console::page))
         .route("/operator/elections/{id}/console/live", get(console::live))
         .route("/operator/startup", get(startup::page))

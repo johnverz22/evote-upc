@@ -33,6 +33,15 @@ pub enum ControllerError {
     NotSuspended,
 }
 
+/// What the recovery step at process start found (M5 decision 9).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Recovery {
+    /// Sessions this call suspended; zero when they were already suspended.
+    pub newly_suspended: usize,
+    /// The suspended session now waiting for the operator, if any.
+    pub waiting_session: Option<i64>,
+}
+
 /// What voters and the venue display may know about the current session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PublicPhase {
@@ -207,6 +216,14 @@ async fn detached<T: Send + 'static>(
         .map_err(|_| StoreError::WriterStopped)?
 }
 
+/// Replays spooled ballots that were durable but not yet committed when the
+/// process stopped. Empty until M6.6; it is called here so the order of the
+/// recovery step (suspend, then replay) is fixed now.
+#[allow(clippy::unused_async)]
+async fn replay_spool(_store: &Store) -> Result<(), StoreError> {
+    Ok(())
+}
+
 impl SessionController {
     /// A controller with a closed start-up gate and no backup directory.
     #[must_use]
@@ -306,6 +323,58 @@ impl SessionController {
             Some(refusal) => Err(refusal.into()),
             None => Ok(()),
         }
+    }
+
+    /// The recovery step of decision 9; run it once, before the listener binds.
+    ///
+    /// Every session that was running when the process stopped is suspended
+    /// (one audit entry each, none for one already suspended), then the
+    /// suspended session is loaded so the console and the public state show
+    /// it as paused. A clean stop and a crash take this same path. Spool replay
+    /// (M6.6) runs last, in this same step.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the sessions cannot be suspended or read; the server then
+    /// must not start.
+    pub async fn recover(&self) -> Result<Recovery, ControllerError> {
+        let this = self.clone();
+        detached(async move {
+            let _guard = this.inner.transitions.lock().await;
+            let newly_suspended = this.inner.store.suspend_all_sessions().await?;
+            let record = this.inner.store.unfinished_session().await?;
+            let waiting_session = match record {
+                None => None,
+                Some(record) => {
+                    let stage = Stage::from_number(record.stage).ok_or_else(|| {
+                        StoreError::StartupCheck {
+                            check: "session recovery",
+                            detail: format!("session {} has stage {}", record.id, record.stage),
+                        }
+                    })?;
+                    let now = this.now_ms();
+                    let mut state = lock(&this.inner.state);
+                    // Nothing monotonic survives a restart; a suspended session
+                    // gets a fresh deadline only when it is resumed.
+                    state.active = Some(Active {
+                        session_id: record.id,
+                        position_id: record.position_id,
+                        stage,
+                        suspended: true,
+                        trigger: CloseTrigger::Deadline,
+                        timer: Timer::new(0),
+                    });
+                    state.refresh(now);
+                    Some(record.id)
+                }
+            };
+            replay_spool(&this.inner.store).await?;
+            Ok(Recovery {
+                newly_suspended,
+                waiting_session,
+            })
+        })
+        .await
     }
 
     /// Starts a session and arms its monotonic deadline.
@@ -831,6 +900,199 @@ mod tests {
             store.recent_audit(1).await.unwrap()[0].action,
             "backup_override"
         );
+    }
+
+    async fn audit_actions(store: &Store) -> Vec<String> {
+        store
+            .recent_audit(100)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.action)
+            .collect()
+    }
+
+    async fn seed_participation(dir: &std::path::Path, session_id: i64) {
+        use sqlx::{ConnectOptions, Connection, Executor, sqlite::SqliteConnectOptions};
+        let mut conn = SqliteConnectOptions::new()
+            .filename(dir.join(store::MAIN_DB))
+            .foreign_keys(false)
+            .connect()
+            .await
+            .unwrap();
+        conn.execute(sqlx::query("INSERT INTO participation VALUES (1, ?, 'r1')").bind(session_id))
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restart_suspends_the_open_session_once_and_resume_reopens_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let [first, second] = two_positions(&store).await;
+        let (clocks, manual) = Clocks::manual();
+        let controller = SessionController::new(store.clone(), clocks.clone());
+        pass_gate(&controller).await;
+        let started = controller.start(first, Stage::One, 60).await.unwrap();
+        seed_participation(dir.path(), started.session_id).await;
+
+        // Kill the server: the store and controller are dropped, the files stay.
+        drop(controller);
+        drop(store);
+        let store = Store::open(dir.path()).await.unwrap();
+        let controller = SessionController::new(store.clone(), clocks.clone());
+        let suspended_entries = |store: Store| async move {
+            audit_actions(&store)
+                .await
+                .iter()
+                .filter(|action| *action == "session_suspended")
+                .count()
+        };
+        assert_eq!(
+            controller.recover().await.unwrap(),
+            Recovery {
+                newly_suspended: 1,
+                waiting_session: Some(started.session_id)
+            }
+        );
+        assert_eq!(suspended_entries(store.clone()).await, 1);
+        assert!(store.verify_audit_chain().await.is_ok());
+        assert_eq!(controller.public_state().phase, PublicPhase::Paused);
+        assert_eq!(store.turnout(started.session_id).await.unwrap(), 1);
+        assert!(controller.open_session_id().is_none());
+        assert!(controller.admit_submit().is_none());
+        assert!(!controller.is_running(started.session_id));
+
+        // A second restart finds it suspended already and logs nothing more.
+        drop(controller);
+        drop(store);
+        let store = Store::open(dir.path()).await.unwrap();
+        let controller = SessionController::new(store.clone(), clocks.clone());
+        assert_eq!(
+            controller.recover().await.unwrap(),
+            Recovery {
+                newly_suspended: 0,
+                waiting_session: Some(started.session_id)
+            }
+        );
+        assert_eq!(suspended_entries(store.clone()).await, 1);
+        assert_eq!(store.turnout(started.session_id).await.unwrap(), 1);
+
+        // Nothing runs while suspended, and the election cannot be closed.
+        pass_gate(&controller).await;
+        assert!(matches!(
+            controller.close_now(started.session_id).await,
+            Err(ControllerError::Suspended)
+        ));
+        assert!(matches!(
+            controller.extend(started.session_id, 10, "late").await,
+            Err(ControllerError::Suspended)
+        ));
+        assert!(matches!(
+            controller.start(second, Stage::One, 60).await,
+            Err(ControllerError::Store(
+                StoreError::AnotherPositionUnfinished
+            ))
+        ));
+        let election = store.elections().await.unwrap()[0].id;
+        assert!(matches!(
+            store.close_election(election, "done").await,
+            Err(StoreError::OpenSessionExists)
+        ));
+        manual.advance_ms(10 * 60_000);
+        controller.tick().await.unwrap();
+        assert_eq!(controller.public_state().phase, PublicPhase::Paused);
+
+        // Resume needs a bad length and a reason refused, then reopens.
+        assert!(
+            controller
+                .resume(started.session_id, 5, "ok")
+                .await
+                .is_err()
+        );
+        assert!(
+            controller
+                .resume(started.session_id, 30, "  ")
+                .await
+                .is_err()
+        );
+        controller
+            .resume(started.session_id, 30, "power cut")
+            .await
+            .unwrap();
+        assert!(matches!(
+            controller.resume(started.session_id, 30, "again").await,
+            Err(ControllerError::NotSuspended)
+        ));
+        assert_eq!(controller.public_state().phase, PublicPhase::Open);
+        assert_eq!(controller.public_state().remaining_ms, 30_000);
+        assert_eq!(controller.open_session_id(), Some(started.session_id));
+        assert!(store.verify_audit_chain().await.is_ok());
+
+        // The resumed session closes by itself at the new deadline.
+        manual.advance_ms(30_000);
+        controller.tick().await.unwrap();
+        assert_eq!(controller.public_state().phase, PublicPhase::Waiting);
+        assert!(store.unfinished_session().await.unwrap().is_none());
+        assert!(store.verify_audit_chain().await.is_ok());
+        let actions = audit_actions(&store).await;
+        assert!(actions.iter().any(|a| a == "session_resumed"));
+        assert_eq!(actions[0], "session_closed");
+    }
+
+    #[tokio::test]
+    async fn a_suspended_session_can_be_voided_and_resume_waits_for_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let [first, second] = two_positions(&store).await;
+        let (clocks, _) = Clocks::manual();
+        let controller = SessionController::new(store.clone(), clocks.clone());
+        pass_gate(&controller).await;
+        let started = controller.start(first, Stage::One, 60).await.unwrap();
+        seed_participation(dir.path(), started.session_id).await;
+
+        drop(controller);
+        drop(store);
+        let store = Store::open(dir.path()).await.unwrap();
+        let controller = SessionController::new(store.clone(), clocks);
+        controller.recover().await.unwrap();
+
+        // The start-up gate is closed again after a restart, so resume is refused.
+        assert!(matches!(
+            controller.resume(started.session_id, 60, "restart").await,
+            Err(ControllerError::Gate(GateRefusal::ClockUnconfirmed))
+        ));
+        assert_eq!(controller.public_state().phase, PublicPhase::Paused);
+
+        controller
+            .void(first, "rerun after the power cut")
+            .await
+            .unwrap();
+        assert_eq!(controller.public_state().phase, PublicPhase::Waiting);
+        assert!(store.unfinished_session().await.unwrap().is_none());
+        // The flagged session keeps its participation row (S4).
+        assert_eq!(store.turnout(started.session_id).await.unwrap(), 1);
+        pass_gate(&controller).await;
+        controller.start(second, Stage::One, 60).await.unwrap();
+        assert!(store.verify_audit_chain().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn recovery_with_nothing_running_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let (clocks, _) = Clocks::manual();
+        let controller = SessionController::new(store.clone(), clocks);
+        assert_eq!(
+            controller.recover().await.unwrap(),
+            Recovery {
+                newly_suspended: 0,
+                waiting_session: None
+            }
+        );
+        assert_eq!(controller.public_state().phase, PublicPhase::Waiting);
+        assert!(audit_actions(&store).await.is_empty());
     }
 
     #[tokio::test]

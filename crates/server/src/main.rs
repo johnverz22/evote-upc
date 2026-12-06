@@ -62,6 +62,26 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("cannot record the start-up checks in the audit log")?;
 
+    let backup_dir = std::env::var_os("EVOTE_BACKUP_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let controller =
+        SessionController::configured(store, Clocks::system(), backup_dir, Some(report));
+
+    // Recovery runs before the listener binds: a session that was running when
+    // the process stopped is suspended, and nobody can reach it until then.
+    let recovery = controller
+        .recover()
+        .await
+        .context("cannot recover the running session")?;
+    if let Some(session_id) = recovery.waiting_session {
+        tracing::warn!(
+            session_id,
+            newly_suspended = recovery.newly_suspended,
+            "a session is suspended; resume or void it from the operator console"
+        );
+    }
+
     // The venue serves on port 80; development defaults to an unprivileged local port.
     let addr = std::env::var("EVOTE_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
     let _socket_addr: SocketAddr = addr
@@ -72,11 +92,6 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("cannot listen on {addr}"))?;
     tracing::info!(%addr, "listening");
 
-    let backup_dir = std::env::var_os("EVOTE_BACKUP_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    let controller =
-        SessionController::configured(store, Clocks::system(), backup_dir, Some(report));
     drive(controller.clone());
 
     axum::serve(
