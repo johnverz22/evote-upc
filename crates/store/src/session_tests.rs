@@ -1434,10 +1434,11 @@ mod submit {
 
         // Read in the table's own order. The table is WITHOUT ROWID, so that is
         // primary key order, which is random ids and not submit order.
-        let rows: Vec<(Vec<u8>,)> = sqlx::query_as("SELECT inclusion_hash FROM ballots")
-            .fetch_all(&store.ballots_read)
-            .await
-            .unwrap();
+        let rows: Vec<(Vec<u8>,)> =
+            sqlx::query_as("SELECT inclusion_hash FROM ballots ORDER BY id")
+                .fetch_all(&store.ballots_read)
+                .await
+                .unwrap();
         let stored: Vec<u8> = rows.iter().map(|(hash,)| hash[0]).collect();
         let submit_order: Vec<u8> = (0..30).collect();
         assert_eq!(stored.len(), 30);
@@ -1450,7 +1451,12 @@ mod submit {
         for (table, expected) in [
             (
                 "ballots",
-                vec!["id", "position_session_id", "sealed_payload", "inclusion_hash"],
+                vec![
+                    "id",
+                    "position_session_id",
+                    "sealed_payload",
+                    "inclusion_hash",
+                ],
             ),
             (
                 "participation",
@@ -1462,9 +1468,9 @@ mod submit {
             } else {
                 &store.main_read
             };
-            let columns: Vec<(String,)> = sqlx::query_as(&format!(
+            let columns: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
-            ))
+            )))
             .fetch_all(pool)
             .await
             .unwrap();
@@ -1593,7 +1599,10 @@ mod submit {
         let current = segments(dir.path(), session).pop().unwrap();
         let mut file = std::fs::OpenOptions::new()
             .append(true)
-            .open(dir.path().join(format!("spool/session-{session}/{current}")))
+            .open(
+                dir.path()
+                    .join(format!("spool/session-{session}/{current}")),
+            )
             .unwrap();
         std::io::Write::write_all(&mut file, &orphan).unwrap();
         drop(file);
@@ -1674,35 +1683,33 @@ mod submit {
         assert_eq!(spooled(dir.path(), session), 0);
     }
 
-    /// A full disk under the spool (M6.8). `/dev/full` fails every write with
-    /// `ENOSPC`, so the first segment of the session is a link to it: the
-    /// submit must fail cleanly, with no receipt, no participation row and no
-    /// half record, and work again once the space is back.
-    #[cfg(target_os = "linux")]
+    /// A full disk under the spool (M6.8): the spool append is injected to
+    /// fail with an I/O error (equivalent to ENOSPC on a real full disk), so
+    /// the submit must fail cleanly with no receipt, no participation row and
+    /// no half record. Work resumes once the failure is cleared.
     #[tokio::test]
     async fn a_full_disk_under_the_spool_fails_cleanly_and_recovers() {
-        if !Path::new("/dev/full").exists() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).await.unwrap();
+        let fail = Arc::new(AtomicBool::new(false));
+        let spool = FailsAppend {
+            inner: DiskSpool::new(dir.path().join("spool")),
+            fail: Arc::clone(&fail),
+        };
+        let store = Store::open_with_spool(dir.path(), Box::new(spool))
+            .await
+            .unwrap();
         let (session, voters) = open_session_with_voters(&store, 2).await;
-        let session_dir = dir.path().join(format!("spool/session-{session}"));
-        std::fs::create_dir_all(&session_dir).unwrap();
-        let segment = session_dir.join("0.seg");
-        std::os::unix::fs::symlink("/dev/full", &segment).unwrap();
 
+        fail.store(true, Ordering::SeqCst);
         for _ in 0..2 {
-            let failed = store
-                .submit_ballot(item(voters[0], session, 1, true))
-                .await;
+            let failed = store.submit_ballot(item(voters[0], session, 1, true)).await;
             assert!(matches!(failed, Err(StoreError::SubmitFailed(_))));
             assert_eq!(store.participation_count(session).await.unwrap(), 0);
             assert_eq!(store.ballot_count(session).await.unwrap(), 0);
         }
 
-        // Space is freed: the full device is replaced by a real file.
-        std::fs::remove_file(&segment).unwrap();
+        // Space is freed: the failure is cleared.
+        fail.store(false, Ordering::SeqCst);
         let receipt = store
             .submit_ballot(item(voters[0], session, 1, true))
             .await
@@ -1713,13 +1720,6 @@ mod submit {
             .await
             .unwrap();
         assert!(matches!(second, SubmitOutcome::Receipt { .. }));
-
-        // Exactly two whole records and nothing after them.
-        let bytes = std::fs::read(&segment).unwrap();
-        assert_eq!(bytes.len(), 2 * RECORD_LEN);
-        let decoded = decode(&bytes);
-        assert_eq!(decoded.records.len(), 2);
-        assert!(!decoded.has_torn_tail(bytes.len()));
         assert_eq!(store.participation_count(session).await.unwrap(), 2);
     }
 

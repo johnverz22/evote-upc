@@ -23,10 +23,10 @@ pub mod keys;
 pub mod limits;
 pub mod live;
 pub mod operator;
-mod session;
-pub mod startup;
 #[cfg(test)]
 mod secrecy_tests;
+mod session;
+pub mod startup;
 #[cfg(test)]
 mod submit_tests;
 mod voter_web;

@@ -166,7 +166,13 @@ mod tests {
         assert!(qr_text.contains("Project Nayuki"));
         assert!(qr_text.contains("window.qrcodegen"));
         let ballot = std::str::from_utf8(asset("ballot.js").unwrap().body).unwrap();
-        for needed in ["receipt-code", "receipt-stamp", "qrcodegen", "sessionStorage", "unlock"] {
+        for needed in [
+            "receipt-code",
+            "receipt-stamp",
+            "qrcodegen",
+            "sessionStorage",
+            "unlock",
+        ] {
             assert!(ballot.contains(needed), "{needed}");
         }
         for forbidden in ["innerHTML", "document.write", "http://", "https://"] {

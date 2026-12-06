@@ -265,16 +265,18 @@ async fn an_eligible_voter_gets_a_receipt_and_is_locked_out_of_the_page() {
         .collect();
     assert_eq!(cleared.len(), 1);
     let body = body_string(res).await;
-    let stamp = body
-        .strip_prefix("{\"receipt_stamp\":\"")
-        .and_then(|rest| rest.strip_suffix("\"}"))
-        .unwrap();
-    assert_eq!(stamp.len(), 64);
-    assert!(stamp.bytes().all(|b| b.is_ascii_hexdigit()));
     let code = hex::encode([
         0x01_u8, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
         0xcd, 0xef,
     ]);
+    let stamp = body
+        .strip_prefix(&format!(
+            "{{\"inclusion_code\":\"{code}\",\"receipt_stamp\":\""
+        ))
+        .and_then(|rest| rest.strip_suffix("\"}"))
+        .unwrap();
+    assert_eq!(stamp.len(), 64);
+    assert!(stamp.bytes().all(|b| b.is_ascii_hexdigit()));
     assert_eq!(
         body,
         format!("{{\"inclusion_code\":\"{code}\",\"receipt_stamp\":\"{stamp}\"}}")

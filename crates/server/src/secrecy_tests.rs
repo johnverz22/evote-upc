@@ -13,6 +13,7 @@ use axum::http::StatusCode;
 use crypto_box::{PublicKey, aead::OsRng};
 use election_core::ballot::{self, Choice, PADDING_LEN};
 use election_core::session::Stage;
+use sqlx::ConnectOptions;
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnectOptions;
 use tracing_subscriber::fmt::MakeWriter;
@@ -22,7 +23,6 @@ use crate::submit_tests::Harness;
 use crate::voter_web::tests::{
     alpha_position, body_string, open_with_position, seed_store_with_voter, start_running,
 };
-
 
 /// What a scan looks for. Everything here is invented by the test.
 #[derive(Default)]
@@ -39,7 +39,10 @@ pub(crate) struct Invented {
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
 }
 
 fn files_under(root: &Path) -> Vec<PathBuf> {
@@ -144,7 +147,10 @@ pub(crate) fn assert_no_voter_ballot_link(
             assert!(!text.contains(token.as_str()), "{token:?} in the {name}");
         }
         for needle in code_hex.iter().chain(hash_hex.iter()) {
-            assert!(!text.contains(needle.as_str()), "a code or hash in the {name}");
+            assert!(
+                !text.contains(needle.as_str()),
+                "a code or hash in the {name}"
+            );
         }
         for sealed in &invented.sealed {
             assert!(
@@ -313,7 +319,12 @@ async fn a_full_session_leaves_no_voter_to_ballot_link_anywhere() {
     let names: Vec<&str> = columns.iter().map(|(n,)| n.as_str()).collect();
     assert_eq!(
         names,
-        ["id", "position_session_id", "sealed_payload", "inclusion_hash"]
+        [
+            "id",
+            "position_session_id",
+            "sealed_payload",
+            "inclusion_hash"
+        ]
     );
     conn.close().await.unwrap();
 }
@@ -408,6 +419,13 @@ async fn voting_checkpoint() {
     assert_eq!(h.store.ballot_count(first).await.unwrap(), 2);
     assert_eq!(spool_bytes(h._dir.path()), 0);
 
+    // M7.4 (top-3 review) has not landed yet. Void the closed national
+    // position so it is no longer "unfinished", allowing the section session
+    // to start (M5 decision 18). The ballot and participation rows are kept.
+    h.controller.void(national, "done").await.unwrap();
+    assert_eq!(h.store.participation_count(first).await.unwrap(), 2);
+    assert_eq!(h.store.ballot_count(first).await.unwrap(), 2);
+
     // Session two is section Alpha: Ana is in scope, Ben is not.
     let second_session = h
         .controller
@@ -423,13 +441,19 @@ async fn voting_checkpoint() {
         let refused = submit_cast(&h, &ben, "7351", &ben_two).await;
         assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     }
-    assert_eq!(h.store.participation_count(second_session).await.unwrap(), 1);
+    assert_eq!(
+        h.store.participation_count(second_session).await.unwrap(),
+        1
+    );
     h.controller.close_now(second_session).await.unwrap();
     h.controller.tick().await.unwrap();
 
     // Counts reconcile for both sessions, with no unreceipted ballot.
     for (session, expected) in [(first, 2), (second_session, 1)] {
-        assert_eq!(h.store.participation_count(session).await.unwrap(), expected);
+        assert_eq!(
+            h.store.participation_count(session).await.unwrap(),
+            expected
+        );
         assert_eq!(h.store.ballot_count(session).await.unwrap(), expected);
     }
     assert_eq!(spool_bytes(h._dir.path()), 0);
