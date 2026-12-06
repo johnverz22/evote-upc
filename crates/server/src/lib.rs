@@ -24,6 +24,7 @@ pub mod limits;
 pub mod live;
 pub mod operator;
 mod session;
+pub mod tally;
 pub mod startup;
 mod voter_web;
 mod web;
