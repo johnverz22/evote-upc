@@ -7,7 +7,7 @@ use sqlx::{Connection, SqliteConnection};
 use tokio::sync::oneshot;
 
 use super::{Command, WriterHandle, append_audit_in_tx, map_send_error};
-use crate::{CloseTrigger, PublishDecision, StartedSession, StoreError, TallyWrite};
+use crate::{ApprovalWrite, CloseTrigger, PublishDecision, StartedSession, StoreError, TallyWrite};
 
 type Reply<T> = oneshot::Sender<Result<T, StoreError>>;
 
@@ -56,6 +56,11 @@ pub(crate) enum SessionCommand {
         session_id: i64,
         reason: String,
         decision: PublishDecision,
+        reply: Reply<()>,
+    },
+    ApproveTop3 {
+        session_id: i64,
+        approval: ApprovalWrite,
         reply: Reply<()>,
     },
 }
@@ -134,6 +139,13 @@ pub(super) async fn handle(conn: &mut SqliteConnection, command: SessionCommand)
             reply,
         } => {
             let _ = reply.send(publish_session(conn, session_id, &reason, decision).await);
+        }
+        SessionCommand::ApproveTop3 {
+            session_id,
+            approval,
+            reply,
+        } => {
+            let _ = reply.send(approve_top3(conn, session_id, &approval).await);
         }
     }
 }
@@ -674,6 +686,119 @@ async fn publish_session(
     }
     detail.push_str(&format!("; reason={reason}"));
     append_audit_in_tx(&mut tx, "operator", "result_published", &detail).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Stores the signed top-3 approval and moves the position to `s2_ready`, in
+/// one transaction with one audit entry (M7.4). The rules that chose the list
+/// ran in `election-core`; this checks the session, the published tally, the
+/// position state and that every listed nominee belongs to the position.
+async fn approve_top3(
+    conn: &mut SqliteConnection,
+    session_id: i64,
+    approval: &ApprovalWrite,
+) -> Result<(), StoreError> {
+    let mut tx = conn.begin().await?;
+    let row: Option<(i64, i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT position_id, stage, closed_at, voided_at FROM position_sessions WHERE id = ?",
+    )
+    .bind(session_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let position_id = match row {
+        Some((position_id, 1, Some(_), None)) => position_id,
+        _ => {
+            return Err(StoreError::InvalidReference(
+                "only a closed, unvoided stage 1 session can be approved".into(),
+            ));
+        }
+    };
+    let tally: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT published_at FROM tallies WHERE position_session_id = ?")
+            .bind(session_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if !matches!(tally, Some((Some(_),))) {
+        return Err(StoreError::InvalidReference(
+            "the stage 1 tally is not published".into(),
+        ));
+    }
+    let existing: Option<(i64,)> =
+        sqlx::query_as("SELECT position_session_id FROM approvals WHERE position_session_id = ?")
+            .bind(session_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if existing.is_some() {
+        return Err(StoreError::InvalidReference(
+            "the session is already approved".into(),
+        ));
+    }
+    if approval.approved.is_empty()
+        || approval.approved.len() > 3
+        || approval
+            .reasons_missing()
+    {
+        return Err(StoreError::InvalidReference(
+            "an approval lists 1 to 3 nominees and a reason for every disqualification".into(),
+        ));
+    }
+    for nominee_id in approval
+        .approved
+        .iter()
+        .chain(approval.disqualifications.iter().map(|(id, _)| id))
+    {
+        let belongs: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM nominees WHERE id = ? AND position_id = ?")
+                .bind(nominee_id)
+                .bind(position_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if belongs.is_none() {
+            return Err(StoreError::InvalidReference(
+                "the approval names a nominee that is not on this position".into(),
+            ));
+        }
+    }
+    let position = load_position(&mut tx, position_id).await?;
+    set_state(
+        &mut tx,
+        position_id,
+        position.state,
+        PositionAction::ApproveTop3,
+    )
+    .await?;
+    let list = format!(
+        "[{}]",
+        approval
+            .approved
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    sqlx::query(
+        "INSERT INTO approvals (position_session_id, approved_list, tie_decisions, reasons, signature)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(session_id)
+    .bind(&list)
+    .bind(approval.tie_break_reason.as_deref())
+    .bind(&approval.signed_json)
+    .bind(&approval.signature)
+    .execute(&mut *tx)
+    .await?;
+    let mut detail = format!(
+        "session_id={session_id}; position_id={position_id}; approved={}",
+        list.trim_matches(['[', ']'])
+    );
+    for (nominee_id, reason) in &approval.disqualifications {
+        detail.push_str(&format!("; disqualified={nominee_id} reason={reason}"));
+    }
+    if let Some(reason) = &approval.tie_break_reason {
+        detail.push_str(&format!("; tie_break_reason={reason}"));
+    }
+    append_audit_in_tx(&mut tx, "operator", "top3_approved", &detail).await?;
     tx.commit().await?;
     Ok(())
 }

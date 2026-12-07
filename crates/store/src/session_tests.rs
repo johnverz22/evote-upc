@@ -3357,3 +3357,139 @@ async fn an_unacknowledged_r4_flag_blocks_publishing_until_acknowledged() {
         "top3_review"
     );
 }
+
+// ---- M7.4 group 2: the signed top-3 approval --------------------------------
+
+fn approval_for(approved: Vec<i64>) -> ApprovalWrite {
+    ApprovalWrite {
+        approved,
+        disqualifications: Vec::new(),
+        tie_break_reason: None,
+        signed_json: r#"{"signed":true}"#.to_owned(),
+        signature: vec![5_u8; 64],
+    }
+}
+
+/// A published stage 1 tally that sent the position to top-3 review.
+async fn in_review(dir: &Path) -> (Store, i64, SessionFacts) {
+    let (store, session, facts) = tallied(dir).await;
+    store
+        .publish_session(
+            session,
+            "no winner",
+            PublishDecision::Top3Review,
+            SpoolState::EMPTY,
+        )
+        .await
+        .unwrap();
+    (store, session, facts)
+}
+
+#[tokio::test]
+async fn an_approval_is_stored_and_the_position_moves_to_stage_2_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, facts) = in_review(dir.path()).await;
+    let (first, second) = (facts.nominee_ids[0], facts.nominee_ids[1]);
+    let mut approval = approval_for(vec![second, first]);
+    approval.disqualifications = vec![];
+    approval.tie_break_reason = Some("drew lots".to_owned());
+    store.approve_top3(session, approval).await.unwrap();
+
+    assert_eq!(
+        position_row(&store, facts.position_id).await.0,
+        "s2_ready"
+    );
+    let stored = store.approval(session).await.unwrap().unwrap();
+    assert_eq!(stored.approved, vec![second, first]);
+    assert_eq!(stored.signed_json, r#"{"signed":true}"#);
+    assert_eq!(stored.signature, vec![5_u8; 64]);
+    assert_eq!(
+        entries_of(&store, "top3_approved").await,
+        vec![format!(
+            "session_id={session}; position_id={}; approved={second},{first}; \
+             tie_break_reason=drew lots",
+            facts.position_id
+        )]
+    );
+    assert!(store.approval(session + 1).await.unwrap().is_none());
+    // Approved once only.
+    assert!(matches!(
+        store.approve_top3(session, approval_for(vec![first])).await,
+        Err(StoreError::InvalidReference(_))
+    ));
+}
+
+#[tokio::test]
+async fn every_disqualification_reason_reaches_the_audit_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, facts) = in_review(dir.path()).await;
+    let (first, second) = (facts.nominee_ids[0], facts.nominee_ids[1]);
+    let mut approval = approval_for(vec![second]);
+    approval.disqualifications = vec![(first, "left the college".to_owned())];
+    store.approve_top3(session, approval).await.unwrap();
+    let entries = entries_of(&store, "top3_approved").await;
+    assert_eq!(entries.len(), 1);
+    assert!(
+        entries[0].contains(&format!("disqualified={first} reason=left the college")),
+        "{entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_approval_that_cannot_apply_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, facts) = in_review(dir.path()).await;
+    let first = facts.nominee_ids[0];
+    let mut no_reason = approval_for(vec![first]);
+    no_reason.disqualifications = vec![(facts.nominee_ids[1], "  ".to_owned())];
+    for bad in [
+        approval_for(vec![]),
+        approval_for(vec![9_999]),
+        approval_for(vec![first, first, first, first]),
+        no_reason,
+    ] {
+        assert!(matches!(
+            store.approve_top3(session, bad).await,
+            Err(StoreError::InvalidReference(_))
+        ));
+    }
+    assert_eq!(
+        position_row(&store, facts.position_id).await.0,
+        "top3_review"
+    );
+    assert!(store.approval(session).await.unwrap().is_none());
+    assert!(entries_of(&store, "top3_approved").await.is_empty());
+}
+
+#[tokio::test]
+async fn an_unpublished_tally_or_a_position_not_in_review_cannot_be_approved() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, facts) = tallied(dir.path()).await;
+    assert!(matches!(
+        store
+            .approve_top3(session, approval_for(vec![facts.nominee_ids[0]]))
+            .await,
+        Err(StoreError::InvalidReference(_))
+    ));
+    // An elected position is not in review.
+    store
+        .publish_session(
+            session,
+            "winner",
+            PublishDecision::Elected {
+                nominee_id: facts.nominee_ids[0],
+                reason: "stage1_two_thirds",
+            },
+            SpoolState::EMPTY,
+        )
+        .await
+        .unwrap();
+    assert!(store
+        .approve_top3(session, approval_for(vec![facts.nominee_ids[0]]))
+        .await
+        .is_err());
+    assert_eq!(
+        position_row(&store, facts.position_id).await.0,
+        "elected"
+    );
+}

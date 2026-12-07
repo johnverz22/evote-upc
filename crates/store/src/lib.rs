@@ -22,9 +22,9 @@ use sqlx::{
 pub use error::StoreError;
 use roll::{ReferenceData, Voter};
 pub use sessions::{
-    CloseTrigger, EvidenceFacts, PublishCheck, PublishDecision, PublishResult, R5_NOTE_MAX_CHARS,
+    ApprovalWrite, CloseTrigger, EvidenceFacts, PublishCheck, PublishDecision, PublishResult, R5_NOTE_MAX_CHARS,
     ReconciliationReport, SealedBallot, SealedSession, SessionFacts, SessionRecord, SpoolState, StartedSession, StartupReport,
-    StoredTally, TallyWrite,
+    StoredApproval, StoredTally, TallyWrite,
 };
 pub use spool::{DiskSpool, SpoolBatch, SpoolFiles};
 use writer::{WriteOnceKey, WriterHandle};

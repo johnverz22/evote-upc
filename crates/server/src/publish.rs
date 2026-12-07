@@ -41,13 +41,13 @@ pub enum PublishError {
 }
 
 /// The stored counts of one tally: votes by nominee, abstentions, invalid.
-struct Counts {
-    votes: BTreeMap<NomineeId, u64>,
-    abstain: u64,
-    invalid: u64,
+pub(crate) struct Counts {
+    pub(crate) votes: BTreeMap<NomineeId, u64>,
+    pub(crate) abstain: u64,
+    pub(crate) invalid: u64,
 }
 
-fn parse_counts(json: &str) -> Result<Counts, PublishError> {
+pub(crate) fn parse_counts(json: &str) -> Result<Counts, PublishError> {
     let bad = |what: &str| PublishError::BadTally(what.to_owned());
     let value: serde_json::Value = serde_json::from_str(json).map_err(|_| bad("not JSON"))?;
     let object = value.as_object().ok_or_else(|| bad("not an object"))?;

@@ -17,6 +17,7 @@ use serde::Deserialize;
 use store::{ElectionScope, PositionInput, Store, StoreError};
 
 mod actions;
+pub mod approve;
 pub mod clock;
 pub mod console;
 pub mod controller;
@@ -154,6 +155,10 @@ fn router(state: AppState) -> Router {
         .route(
             "/operator/elections/{id}/sessions/{session_id}/tally",
             get(tally_route::tally_page).post(tally_route::tally_submit),
+        )
+        .route(
+            "/operator/elections/{id}/sessions/{session_id}/top3",
+            get(approve::page).post(approve::submit),
         )
         .route(
             "/operator/elections/{id}/sessions/{session_id}/publish",

@@ -163,6 +163,40 @@ pub enum PublishResult {
     Blocked(Box<PublishCheck>),
 }
 
+/// A signed top-3 approval to store (M7.4, decision 11). The signature and the
+/// signed JSON are made by the server; the store checks only that the
+/// transition is legal and that the list holds nominees of the position.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApprovalWrite {
+    /// Nominee ids that advance to stage 2, in the order approved.
+    pub approved: Vec<i64>,
+    /// Disqualified nominees with their typed reasons.
+    pub disqualifications: Vec<(i64, String)>,
+    /// The reason for a third-place tie decision, when there was one.
+    pub tie_break_reason: Option<String>,
+    /// The whole signed approval (`SignedApproval`) as JSON.
+    pub signed_json: String,
+    /// Ed25519 signature, raw 64 bytes.
+    pub signature: Vec<u8>,
+}
+
+impl ApprovalWrite {
+    /// A disqualification without a typed reason.
+    pub(crate) fn reasons_missing(&self) -> bool {
+        self.disqualifications
+            .iter()
+            .any(|(_, reason)| reason.trim().is_empty())
+    }
+}
+
+/// A stored approval.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredApproval {
+    pub approved: Vec<i64>,
+    pub signed_json: String,
+    pub signature: Vec<u8>,
+}
+
 /// The longest R5 note, in characters.
 pub const R5_NOTE_MAX_CHARS: usize = 500;
 
@@ -726,6 +760,60 @@ impl Store {
             })
             .await?;
         Ok(PublishResult::Published)
+    }
+
+    /// Stores the signed top-3 approval of a stage 1 session and moves its
+    /// position from `top3_review` to `s2_ready`, with one `top3_approved`
+    /// audit entry that carries every disqualification reason (M7.4).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidReference`] when the session is not a closed,
+    /// unvoided stage 1 session with a published tally, was already
+    /// approved, or the list has a non-nominee or a wrong length;
+    /// [`StoreError::PositionState`] when the position is not in review.
+    pub async fn approve_top3(
+        &self,
+        session_id: i64,
+        approval: ApprovalWrite,
+    ) -> Result<(), StoreError> {
+        self.writer
+            .session_command(|reply| crate::writer::SessionCommand::ApproveTop3 {
+                session_id,
+                approval,
+                reply,
+            })
+            .await
+    }
+
+    /// The stored approval of a stage 1 session, if any.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or an unreadable stored list.
+    pub async fn approval(&self, session_id: i64) -> Result<Option<StoredApproval>, StoreError> {
+        let row: Option<(String, Option<String>, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT approved_list, reasons, signature FROM approvals
+             WHERE position_session_id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        let Some((list, signed, signature)) = row else {
+            return Ok(None);
+        };
+        let approved = list
+            .trim_matches(['[', ']'])
+            .split(',')
+            .filter(|part| !part.trim().is_empty())
+            .map(|part| part.trim().parse::<i64>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StoreError::InvalidReference("the stored approval list is unreadable".into()))?;
+        Ok(Some(StoredApproval {
+            approved,
+            signed_json: signed.unwrap_or_default(),
+            signature: signature.unwrap_or_default(),
+        }))
     }
 
     /// The election a session belongs to, if the session exists.
