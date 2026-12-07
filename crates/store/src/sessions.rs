@@ -129,6 +129,40 @@ pub struct ReconciliationReport {
     pub ballots: u64,
 }
 
+/// What the rules need to publish one closed session (M7.4).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionFacts {
+    pub position_id: i64,
+    pub election_id: i64,
+    pub stage: election_core::session::Stage,
+    pub position_state: election_core::rules::PositionState,
+    /// `positions.registered_count`, frozen when the election opened.
+    pub registered_count: Option<u64>,
+    /// The position's nominees in id order (the stage 1 candidate list).
+    pub nominee_ids: Vec<i64>,
+}
+
+/// What publishing a tally does to its position. The rules that choose it
+/// live in `election-core`; the store only checks the transition is legal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PublishDecision {
+    /// A winner: `elected_reason` is `reason` (`stage1_two_thirds` and so on).
+    Elected {
+        nominee_id: i64,
+        reason: &'static str,
+    },
+    /// Stage 1 produced no winner: the position goes to top-3 review.
+    Top3Review,
+}
+
+/// The result of a publish command.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PublishResult {
+    Published,
+    /// R1 to R4 did not allow it; nothing was published.
+    Blocked(Box<PublishCheck>),
+}
+
 /// The longest R5 note, in characters.
 pub const R5_NOTE_MAX_CHARS: usize = 500;
 
@@ -620,6 +654,78 @@ impl Store {
             self.seal_session_ballots(session_id).await?;
         }
         self.reconcile_session(session_id, spool).await
+    }
+
+    /// The facts the stage rules need for a closed, unvoided session.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidReference`] for an unknown, open or voided
+    /// session; otherwise a database error.
+    pub async fn session_facts(&self, session_id: i64) -> Result<SessionFacts, StoreError> {
+        self.require_closed_session(session_id).await?;
+        let row: (i64, i64, i64, String, Option<i64>) = sqlx::query_as(
+            "SELECT s.position_id, p.election_id, s.stage, p.state, p.registered_count
+             FROM position_sessions s JOIN positions p ON p.id = s.position_id
+             WHERE s.id = ?",
+        )
+        .bind(session_id)
+        .fetch_one(&self.main_read)
+        .await?;
+        let (position_id, election_id, stage, state, registered) = row;
+        let nominee_ids: Vec<(i64,)> =
+            sqlx::query_as("SELECT id FROM nominees WHERE position_id = ? ORDER BY id")
+                .bind(position_id)
+                .fetch_all(&self.main_read)
+                .await?;
+        Ok(SessionFacts {
+            position_id,
+            election_id,
+            stage: election_core::session::Stage::from_number(stage)
+                .ok_or_else(|| StoreError::InvalidReference("bad stage".into()))?,
+            position_state: election_core::rules::PositionState::parse(&state)
+                .ok_or(StoreError::PositionState)?,
+            registered_count: registered.and_then(|n| u64::try_from(n).ok()),
+            nominee_ids: nominee_ids.into_iter().map(|(id,)| id).collect(),
+        })
+    }
+
+    /// Publishes a tally (M7 decision 13): re-runs R1 to R4 now, and only if
+    /// they allow it, in one transaction sets `published_at` and
+    /// `publish_reason` and applies `decision` to the position, with one
+    /// `result_published` audit entry. A published tally never changes.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::ReasonRequired`] for an empty reason;
+    /// [`StoreError::InvalidReference`] when the session is not closed, was
+    /// voided, has no tally or is already published;
+    /// [`StoreError::PositionState`] when the position is not where the
+    /// decision can apply; otherwise a database error.
+    pub async fn publish_session(
+        &self,
+        session_id: i64,
+        reason: &str,
+        decision: PublishDecision,
+        spool: SpoolState,
+    ) -> Result<PublishResult, StoreError> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(StoreError::ReasonRequired);
+        }
+        let check = self.publish_check(session_id, spool).await?;
+        if !check.allowed {
+            return Ok(PublishResult::Blocked(Box::new(check)));
+        }
+        self.writer
+            .session_command(|reply| crate::writer::SessionCommand::PublishSession {
+                session_id,
+                reason: reason.to_owned(),
+                decision,
+                reply,
+            })
+            .await?;
+        Ok(PublishResult::Published)
     }
 
     /// The election a session belongs to, if the session exists.

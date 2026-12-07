@@ -96,10 +96,21 @@ pub(crate) async fn tally_page(
             "<h1>Tally</h1><p>This session has been tallied ({status}).</p>\
              <p>Counts by nominee id, with abstentions and invalid ballots:</p>\
              <pre>{}</pre><p>Invalid ballots: {}</p><p>Merkle root: <code>{}</code></p>\
-             <p><a href=\"{back}\">Back to the console</a></p>",
+             {publish}<p><a href=\"{back}\">Back to the console</a></p>",
             escape_html(&tally.counts_json),
             tally.invalid,
             escape_html(&tally.merkle_root),
+            publish = if tally.published {
+                String::new()
+            } else {
+                format!(
+                    "<h2>Publish</h2><p>Publishing runs the reconciliation checks again, makes \
+                     these counts public and moves the position on. It cannot be undone.</p>\
+                     <form method=post action=\"/operator/elections/{election_id}/sessions/\
+                     {session_id}/publish\"><label>Reason <input name=reason required></label>\
+                     <button>Publish</button></form>"
+                )
+            },
         )
     } else if state.tally.key_dir.is_none() {
         format!(

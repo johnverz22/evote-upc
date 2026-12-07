@@ -3141,3 +3141,219 @@ async fn close_reconciliation_on_an_open_session_is_refused_and_writes_no_run() 
     assert!(store.close_reconciliation(session).await.is_err());
     assert!(reconciliation_entries(&store).await.is_empty());
 }
+
+// ---- M7.4 group 1: publish applies the stage 1 decision ---------------------
+
+async fn position_row(store: &Store, position: i64) -> (String, Option<i64>, Option<String>) {
+    sqlx::query_as("SELECT state, elected_nominee_id, elected_reason FROM positions WHERE id = ?")
+        .bind(position)
+        .fetch_one(&store.main_read)
+        .await
+        .unwrap()
+}
+
+async fn tallied(dir: &Path) -> (Store, i64, SessionFacts) {
+    let (store, session) = closed_sealed(dir, &[], &[]).await;
+    store.record_tally(session, tally_write()).await.unwrap();
+    let facts = store.session_facts(session).await.unwrap();
+    (store, session, facts)
+}
+
+#[tokio::test]
+async fn session_facts_describe_a_closed_session_and_refuse_an_open_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, position) = started_first_session(dir.path()).await;
+    assert!(matches!(
+        store.session_facts(session).await,
+        Err(StoreError::InvalidReference(_))
+    ));
+    store
+        .close_session(session, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    let facts = store.session_facts(session).await.unwrap();
+    assert_eq!(facts.position_id, position);
+    assert_eq!(facts.stage, Stage::One);
+    assert_eq!(
+        facts.position_state,
+        election_core::rules::PositionState::Stage1Closed
+    );
+    assert!(facts.nominee_ids.len() >= 2);
+    assert!(facts.nominee_ids.windows(2).all(|w| w[0] < w[1]));
+    assert!(matches!(
+        store.session_facts(session + 40).await,
+        Err(StoreError::InvalidReference(_))
+    ));
+}
+
+#[tokio::test]
+async fn publishing_a_winner_elects_and_publishes_in_one_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, facts) = tallied(dir.path()).await;
+    let winner = facts.nominee_ids[0];
+    let result = store
+        .publish_session(
+            session,
+            "  counts match the printed report  ",
+            PublishDecision::Elected {
+                nominee_id: winner,
+                reason: "stage1_two_thirds",
+            },
+            SpoolState::EMPTY,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, PublishResult::Published);
+    assert_eq!(
+        position_row(&store, facts.position_id).await,
+        (
+            "elected".to_owned(),
+            Some(winner),
+            Some("stage1_two_thirds".to_owned())
+        )
+    );
+    assert!(store.stored_tally(session).await.unwrap().unwrap().published);
+    let reason: (Option<String>,) =
+        sqlx::query_as("SELECT publish_reason FROM tallies WHERE position_session_id = ?")
+            .bind(session)
+            .fetch_one(&store.main_read)
+            .await
+            .unwrap();
+    assert_eq!(reason.0.as_deref(), Some("counts match the printed report"));
+    let entries = entries_of(&store, "result_published").await;
+    assert_eq!(
+        entries,
+        vec![format!(
+            "session_id={session}; position_id={}; outcome=elected; nominee_id={winner}; \
+             rule=stage1_two_thirds; reason=counts match the printed report",
+            facts.position_id
+        )]
+    );
+    // A published tally is never published twice.
+    assert!(matches!(
+        store
+            .publish_session(
+                session,
+                "again",
+                PublishDecision::Top3Review,
+                SpoolState::EMPTY
+            )
+            .await,
+        Err(StoreError::InvalidReference(_))
+    ));
+    assert_eq!(entries_of(&store, "result_published").await.len(), 1);
+}
+
+#[tokio::test]
+async fn no_winner_sends_the_position_to_top3_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, facts) = tallied(dir.path()).await;
+    let result = store
+        .publish_session(
+            session,
+            "no one reached two thirds",
+            PublishDecision::Top3Review,
+            SpoolState::EMPTY,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, PublishResult::Published);
+    assert_eq!(
+        position_row(&store, facts.position_id).await,
+        ("top3_review".to_owned(), None, None)
+    );
+    assert!(store.stored_tally(session).await.unwrap().unwrap().published);
+}
+
+#[tokio::test]
+async fn a_publish_that_cannot_apply_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, facts) = tallied(dir.path()).await;
+    let before = audit_len(&store).await;
+
+    // An empty reason.
+    assert!(matches!(
+        store
+            .publish_session(session, "  ", PublishDecision::Top3Review, SpoolState::EMPTY)
+            .await,
+        Err(StoreError::ReasonRequired)
+    ));
+    // A winner who is not a nominee of the position.
+    assert!(matches!(
+        store
+            .publish_session(
+                session,
+                "why",
+                PublishDecision::Elected {
+                    nominee_id: 9_999,
+                    reason: "stage1_two_thirds"
+                },
+                SpoolState::EMPTY
+            )
+            .await,
+        Err(StoreError::InvalidReference(_))
+    ));
+    assert!(!store.stored_tally(session).await.unwrap().unwrap().published);
+    assert_eq!(
+        position_row(&store, facts.position_id).await.0,
+        "s1_closed"
+    );
+    assert!(entries_of(&store, "result_published").await.is_empty());
+    // Only the reconciliation runs of the two attempts were written.
+    assert!(audit_len(&store).await <= before + 2);
+}
+
+#[tokio::test]
+async fn a_session_without_a_tally_cannot_be_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = closed_sealed(dir.path(), &[], &[]).await;
+    assert!(matches!(
+        store
+            .publish_session(session, "why", PublishDecision::Top3Review, SpoolState::EMPTY)
+            .await,
+        Err(StoreError::InvalidReference(_))
+    ));
+}
+
+#[tokio::test]
+async fn an_unacknowledged_r4_flag_blocks_publishing_until_acknowledged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = closed_sealed_flagged(dir.path()).await;
+    store.record_tally(session, tally_write()).await.unwrap();
+    let facts = store.session_facts(session).await.unwrap();
+
+    let blocked = store
+        .publish_session(
+            session,
+            "why",
+            PublishDecision::Top3Review,
+            SpoolState::EMPTY,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(blocked, PublishResult::Blocked(check) if !check.allowed));
+    assert!(!store.stored_tally(session).await.unwrap().unwrap().published);
+    assert_eq!(
+        position_row(&store, facts.position_id).await.0,
+        "s1_closed"
+    );
+
+    store
+        .acknowledge_r4(session, "operator", "checked", SpoolState::EMPTY)
+        .await
+        .unwrap();
+    let done = store
+        .publish_session(
+            session,
+            "why",
+            PublishDecision::Top3Review,
+            SpoolState::EMPTY,
+        )
+        .await
+        .unwrap();
+    assert_eq!(done, PublishResult::Published);
+    assert_eq!(
+        position_row(&store, facts.position_id).await.0,
+        "top3_review"
+    );
+}

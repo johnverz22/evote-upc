@@ -7,7 +7,7 @@ use sqlx::{Connection, SqliteConnection};
 use tokio::sync::oneshot;
 
 use super::{Command, WriterHandle, append_audit_in_tx, map_send_error};
-use crate::{CloseTrigger, StartedSession, StoreError, TallyWrite};
+use crate::{CloseTrigger, PublishDecision, StartedSession, StoreError, TallyWrite};
 
 type Reply<T> = oneshot::Sender<Result<T, StoreError>>;
 
@@ -50,6 +50,12 @@ pub(crate) enum SessionCommand {
     RecordTally {
         session_id: i64,
         tally: TallyWrite,
+        reply: Reply<()>,
+    },
+    PublishSession {
+        session_id: i64,
+        reason: String,
+        decision: PublishDecision,
         reply: Reply<()>,
     },
 }
@@ -120,6 +126,14 @@ pub(super) async fn handle(conn: &mut SqliteConnection, command: SessionCommand)
             reply,
         } => {
             let _ = reply.send(record_tally(conn, session_id, &tally).await);
+        }
+        SessionCommand::PublishSession {
+            session_id,
+            reason,
+            decision,
+            reply,
+        } => {
+            let _ = reply.send(publish_session(conn, session_id, &reason, decision).await);
         }
     }
 }
@@ -568,6 +582,98 @@ async fn record_tally(
         ),
     )
     .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Publishes a tally and applies its decision to the position in one
+/// transaction (M7.4). The rule that chose `decision` ran in `election-core`;
+/// this checks only that the session, the tally and the position allow it.
+async fn publish_session(
+    conn: &mut SqliteConnection,
+    session_id: i64,
+    reason: &str,
+    decision: PublishDecision,
+) -> Result<(), StoreError> {
+    let mut tx = conn.begin().await?;
+    let row: Option<(i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT position_id, closed_at, voided_at FROM position_sessions WHERE id = ?",
+    )
+    .bind(session_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let position_id = match row {
+        Some((position_id, Some(_), None)) => position_id,
+        _ => {
+            return Err(StoreError::InvalidReference(
+                "only a closed session that was not voided can be published".into(),
+            ));
+        }
+    };
+    let tally: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT published_at FROM tallies WHERE position_session_id = ?")
+            .bind(session_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match tally {
+        None => {
+            return Err(StoreError::InvalidReference(
+                "the session has no tally to publish".into(),
+            ));
+        }
+        Some((Some(_),)) => {
+            return Err(StoreError::InvalidReference(
+                "the tally is already published".into(),
+            ));
+        }
+        Some((None,)) => {}
+    }
+    let position = load_position(&mut tx, position_id).await?;
+    let (action, outcome) = match (position.state, decision) {
+        (PositionState::Stage1Closed, PublishDecision::Elected { .. }) => {
+            (PositionAction::Stage1WinnerRecorded, "elected")
+        }
+        (PositionState::Stage1Closed, PublishDecision::Top3Review) => {
+            (PositionAction::RequireTop3Review, "top3_review")
+        }
+        (PositionState::Stage2Closed, PublishDecision::Elected { .. }) => {
+            (PositionAction::WinnerRecorded, "elected")
+        }
+        _ => return Err(StoreError::PositionState),
+    };
+    sqlx::query(
+        "UPDATE tallies SET published_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                publish_reason = ?
+         WHERE position_session_id = ?",
+    )
+    .bind(reason)
+    .bind(session_id)
+    .execute(&mut *tx)
+    .await?;
+    set_state(&mut tx, position_id, position.state, action).await?;
+    let mut detail = format!("session_id={session_id}; position_id={position_id}; outcome={outcome}");
+    if let PublishDecision::Elected { nominee_id, reason: code } = decision {
+        let belongs: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM nominees WHERE id = ? AND position_id = ?")
+                .bind(nominee_id)
+                .bind(position_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if belongs.is_none() {
+            return Err(StoreError::InvalidReference(
+                "the winner is not a nominee of this position".into(),
+            ));
+        }
+        sqlx::query("UPDATE positions SET elected_nominee_id = ?, elected_reason = ? WHERE id = ?")
+            .bind(nominee_id)
+            .bind(code)
+            .bind(position_id)
+            .execute(&mut *tx)
+            .await?;
+        detail.push_str(&format!("; nominee_id={nominee_id}; rule={code}"));
+    }
+    detail.push_str(&format!("; reason={reason}"));
+    append_audit_in_tx(&mut tx, "operator", "result_published", &detail).await?;
     tx.commit().await?;
     Ok(())
 }

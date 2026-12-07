@@ -26,6 +26,7 @@ pub mod keys;
 pub mod limits;
 pub mod live;
 pub mod operator;
+mod publish;
 mod reconcile_route;
 #[cfg(test)]
 mod secrecy_tests;
@@ -153,6 +154,10 @@ fn router(state: AppState) -> Router {
         .route(
             "/operator/elections/{id}/sessions/{session_id}/tally",
             get(tally_route::tally_page).post(tally_route::tally_submit),
+        )
+        .route(
+            "/operator/elections/{id}/sessions/{session_id}/publish",
+            post(publish::publish_submit),
         )
         .route(
             "/operator/elections/{id}/sessions/{session_id}/reconciliation",
