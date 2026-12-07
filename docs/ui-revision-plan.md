@@ -1,6 +1,6 @@
 # UI revision plan
 
-Status: proposed, nothing implemented yet. Written 2026-12-07.
+Status: decisions confirmed 2026-12-07 (section 2); implementation starting with phase 1.
 
 This plan covers three requested changes and a new color palette:
 
@@ -23,38 +23,16 @@ Where this plan conflicts with `docs/software-plan.md` or `docs/design-specifica
 | Constraints | The binary is one Rust executable. `AGENTS.md` requires embedded assets only (no CDN, no external fonts), works offline, and the CSP is `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:`. No inline styles are allowed. Rules stay out of JavaScript. |
 | Departments | A `departments` table, `positions.department_id`, `DepartmentId` in `election-core`, store functions (create, rename, remove, reorder, `DepartmentInUse`), five operator routes, a department `<select>` on the positions form, and `department` in the live session JSON, the venue display, the ballot, printed results, results pages and `session-live.js`. The e2e specs in `e2e/specs/operator/setup.spec.ts` and `e2e/fixtures/operator.ts` also create departments. |
 
-## 2. Decisions needed before phase 2
+## 2. Decisions (confirmed)
 
-### 2.1 React, Vue, or neither
-
-My recommendation is **neither**: keep server-rendered pages with htmx, add Tailwind, and put the repeated markup into a component layer written in Rust.
-
-Reasons:
-
-- A React or Vue front end needs a JSON API for every operator action. That is about 60 operator routes whose handlers today return HTML and redirects, plus a second copy of CSRF, error and reason-prompt handling in JavaScript. The invariants (typed reason plus audit entry on sensitive actions, append-only data) live in those handlers. Moving the UI means touching all of them, with roughly 2,500 lines of existing route tests that assert on HTML.
-- It adds a Node toolchain, a bundler and an npm dependency tree to a project that currently builds with `cargo` alone, runs `cargo-deny`, and pins its vendored JavaScript by SHA-256.
-- Operator pages here are forms, tables and status screens. They do not need client-side state. The one live page (console) already uses a small script and `/session/events`.
-- Page weight matters on venue Wi-Fi only for voters, and the voter side stays server-rendered either way.
-
-If you still want a client framework, the lighter choice is **Preact** (about 4 KB, React-compatible) or **Vue 3** (about 35 KB), not React (about 45 KB for React plus ReactDOM). It would cost an extra phase for the JSON API and would need the e2e specs reworked. Tell me if you want that and I will re-plan.
-
-### 2.2 Tailwind build
-
-Tailwind needs a build step to produce CSS. Proposal: use the **standalone Tailwind CLI** (a single binary, no Node), pin its version and SHA-256, and commit the generated `crates/web-assets/assets/app.css`. CI regenerates it and fails if `git diff` is not empty, the same pattern as other generated files. This keeps `cargo build` free of any non-Rust tool and the stylesheet embedded.
-
-Tailwind classes would appear in the Rust component functions, so the CLI scans `crates/server/src/**/*.rs` and `crates/web-assets/templates/*.html`.
-
-### 2.3 Component layer in Rust
-
-Option A (recommended): add the `maud` crate. It escapes output by default, which removes a class of mistakes in the hand-built `format!` strings, and components are plain functions. This is a new dependency, so it goes in `[workspace.dependencies]` and through `cargo-deny`.
-
-Option B: no new crate, plain functions that return escaped `String`, using the existing `escape_html`. More typing, no new dependency.
-
-I would take A unless you prefer to keep the dependency list as it is.
-
-### 2.4 Existing data
-
-If any election database has already been created with departments, the migration should rewrite titles so nothing is lost. Proposal: `title = department_name || ' - ' || title` for existing rows. If nothing is deployed yet, the migration can skip the rewrite. Please confirm which.
+| # | Decision | Consequence |
+| --- | --- | --- |
+| 1 | No React or Vue. Pages stay server-rendered with htmx. | No JSON API, no Node runtime toolchain, existing route tests keep working. A client framework would add about 60 JSON endpoints and a rewrite of the HTML-asserting tests, and would put CSRF, reason prompts and error handling in two places. |
+| 2 | Tailwind through the standalone CLI (single binary, no Node), pinned version and SHA-256. The generated `crates/web-assets/assets/app.css` is committed. CI regenerates it and fails on a diff. | `cargo build` needs no non-Rust tool. The CLI scans `crates/server/src/**/*.rs` and `crates/web-assets/templates/*.html`. |
+| 3 | Components are Rust functions using the `maud` crate. | New dependency: added to `[workspace.dependencies]` and checked by `cargo-deny`. Output is escaped by default, which replaces the hand-built `format!` HTML. |
+| 4 | No existing data. The migration drops departments and does not rewrite titles. | Simpler migration. Operators type the department into the position title. |
+| 5 | Keep dark mode, with tokens derived from the new palette and checked by a contrast script. | The script fails the build below AA (3:1 for control outlines). |
+| 6 | System font stack. No bundled font. | Nothing to license or vendor. Codes use the system monospace with `tabular-nums slashed-zero`. |
 
 ## 3. Palette
 
@@ -84,8 +62,8 @@ Rules carried over:
 - Status is never color alone: every badge and alert has a word and an icon or shape.
 - The selected candidate card gets a 3px secondary border, a check mark and the word "Selected". This replaces the current yellow fill.
 - Focus ring: `3px solid #1D5B9E`, offset 2px.
-- Receipt codes, inclusion codes and hashes use the system monospace stack with `tabular-nums slashed-zero`. Fonts stay as the system stack unless you want Public Sans bundled (about 40 KB as a Latin woff2, OFL licence); I would not bundle it.
-- Dark mode: the note has none. Keep the existing `prefers-color-scheme: dark` support with tokens derived from this palette and checked by a script for the same ratios. Say if you would rather drop dark mode.
+- Receipt codes, inclusion codes and hashes use the system monospace stack with `tabular-nums slashed-zero`. Fonts stay as the system stack (decision 6).
+- Dark mode: the note has none. The existing `prefers-color-scheme: dark` support stays, with tokens derived from this palette and checked by a script for the same ratios (decision 5).
 
 ## 4. Phases
 
@@ -94,7 +72,7 @@ Each phase ends with `./scripts/in-rust-container.sh ./scripts/check.sh` green a
 ### Phase 1: remove departments
 
 1. Update `docs/software-plan.md`, `docs/design-specification.md` and `docs/implementation-tasks.md` first (about 30 mentions).
-2. New migration `0008_drop_departments.sql`: rebuild `positions` without `department_id` (SQLite cannot drop a column that has a foreign key), optionally fold the department into `title` (decision 2.4), drop `departments`. Forward only, as the migration README requires. Check that no trigger, index or audit payload refers to the column.
+2. New migration `0008_drop_departments.sql`: rebuild `positions` without `department_id` (SQLite cannot drop a column that has a foreign key) and drop `departments`. Titles are not rewritten (decision 4). Forward only, as the migration README requires. Check that no trigger, index or audit payload refers to the column.
 3. `election-core`: remove `DepartmentId` and `Position.department_id`; adjust `rules.rs` and its property tests.
 4. `store`: remove create, rename, remove, reorder and list department functions, `StoreError::DepartmentInUse`, and the related tests.
 5. `server`: remove the five `/operator/departments*` routes and the page; remove the department `<select>` from the positions form and edit form; drop `department` / `department_name` from the controller snapshot, `/session/state` JSON, the venue display, the ballot, printed results and results pages; update `session-live.js`. The positions form gets a hint under Title ("Include the department, for example `Treasurer, Finance`").
@@ -105,7 +83,7 @@ Risk: the public `/session/state` JSON loses a field. Only `session-live.js` rea
 
 ### Phase 2: design tokens and Tailwind
 
-1. Add the standalone Tailwind CLI to `scripts/` with a pinned version and checksum; `tailwind.config` maps the palette above to theme colors.
+1. Add the standalone Tailwind CLI (decision 2) to `scripts/` with a pinned version and checksum; `tailwind.config` maps the palette above to theme colors.
 2. Two density modes, chosen by a class on `<body>` from the page shell:
    - `ui-voter`: keeps the current accessibility choices (20px base, 56px targets, full-width buttons, one column) with the new palette.
    - `ui-operator`: 16px base, 40px controls, buttons sized to their text, content width up to about 72rem, tables not forced to scroll unless they overflow.
@@ -114,7 +92,7 @@ Risk: the public `/session/state` JSON loses a field. Only `session-live.js` rea
 
 ### Phase 3: component layer and operator shell
 
-New module `crates/server/src/ui/` (or a small `web-ui` crate if the module grows). Components, each one function with one set of classes:
+New module `crates/server/src/ui/` using `maud` (decision 3) (or a small `web-ui` crate if the module grows). Components, each one function with one set of classes:
 
 | Component | Replaces |
 | --- | --- |
@@ -163,8 +141,4 @@ Apply the palette and the selected-card rule. No layout or size changes on the v
 
 ## 6. Open questions
 
-1. No client framework (recommended), Preact, or Vue?
-2. `maud` (recommended) or plain functions?
-3. Fold existing department names into titles, or skip because nothing is deployed?
-4. Keep dark mode?
-5. Bundle Public Sans, or stay on the system font stack?
+None at the moment.
