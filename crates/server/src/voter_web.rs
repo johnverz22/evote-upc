@@ -1013,15 +1013,28 @@ pub(crate) async fn vote_ballot_page(
         return web::page("Not eligible", "<h1>Not eligible for this position</h1>")
             .into_response();
     }
-    if current.stage != 1 {
+    let stage = if current.stage == election_core::session::Stage::Two.number() {
+        election_core::session::Stage::Two
+    } else {
+        election_core::session::Stage::One
+    };
+    let candidates = match state
+        .store
+        .ballot_candidates(current.position_id, stage)
+        .await
+    {
+        Ok(candidates) => candidates,
+        Err(error) => return store_error_response(error, "/vote"),
+    };
+    if candidates.is_empty() {
         return web::page(
             "Ballot unavailable",
-            "<h1>Ballot unavailable</h1><p>The approved stage 2 list is not available yet.</p>",
+            "<h1>Ballot unavailable</h1><p>The candidate list is not available.</p>",
         )
         .into_response();
     }
     let mut choices = String::new();
-    for nominee in &info.nominees {
+    for nominee in &candidates {
         choices.push_str(&format!(
             "<label><input type=\"radio\" name=\"choice\" value=\"{}\" data-name=\"{}\" required> {}</label><br>",
             nominee.id, escape_html(&nominee.display_name), escape_html(&nominee.display_name)
@@ -1031,7 +1044,7 @@ pub(crate) async fn vote_ballot_page(
     let key = hex::encode(info.election_public_key);
     let body = format!(
         "<div id=\"ballot\" data-session=\"{}\" data-public-key=\"{key}\" data-csrf=\"{{{{csrf}}}}\">\
-         <h1>{}</h1><p>{}</p><p>Stage 1 ballot</p><div id=\"ballot-content\">\
+         <h1>{}</h1><p>{}</p><p>Stage {} ballot</p><div id=\"ballot-content\">\
          <form id=\"ballot-choice\">{choices}<button type=\"submit\">Review choice</button></form>\
          <section id=\"ballot-review\" hidden><h2>Review your choice</h2><p>Your choice: <strong id=\"choice-text\"></strong></p>\
          <button id=\"edit-choice\" type=\"button\">Change choice</button> <button id=\"submit-ballot\" type=\"button\">Submit ballot</button></section></div>\
@@ -1046,6 +1059,7 @@ pub(crate) async fn vote_ballot_page(
         current.id,
         escape_html(&info.position.title),
         escape_html(&info.position.department_name),
+        stage.number(),
         live::live_block(&state.controller.live_snapshot(), false)
     );
     web::page("Ballot", &body).into_response()
@@ -1115,9 +1129,6 @@ pub(crate) async fn vote_submit(
         Ok(_) => return closed_response(),
         Err(error) => return submit_store_error(&error),
     };
-    if session.stage != 1 {
-        return (StatusCode::BAD_REQUEST, "This ballot is not available yet.").into_response();
-    }
     match state
         .store
         .voter_in_position_scope(session.position_id, voter_session.voter_id)

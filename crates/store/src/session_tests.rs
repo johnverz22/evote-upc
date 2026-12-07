@@ -3521,3 +3521,181 @@ async fn an_unpublished_tally_or_a_position_not_in_review_cannot_be_approved() {
     );
     assert_eq!(position_row(&store, facts.position_id).await.0, "elected");
 }
+
+// ---- M7.4 group 3: the candidate call and stage 2 publish -------------------
+
+#[tokio::test]
+async fn the_candidate_call_lists_every_nominee_in_stage_1_and_the_approved_list_in_stage_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, facts) = in_review(dir.path()).await;
+    let position = facts.position_id;
+    let (first, second) = (facts.nominee_ids[0], facts.nominee_ids[1]);
+
+    // Before the approval there is no stage 2 list at all.
+    assert_eq!(store.stage2_candidates(position).await.unwrap(), None);
+    assert!(
+        store
+            .ballot_candidates(position, Stage::Two)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    store
+        .approve_top3(session, approval_for(vec![second, first]))
+        .await
+        .unwrap();
+    // The list is returned in nominee id order, whatever order it was approved in.
+    assert_eq!(
+        store.stage2_candidates(position).await.unwrap(),
+        Some(vec![first, second])
+    );
+    let stage1: Vec<i64> = store
+        .ballot_candidates(position, Stage::One)
+        .await
+        .unwrap()
+        .iter()
+        .map(|n| n.id)
+        .collect();
+    assert_eq!(stage1, facts.nominee_ids);
+    let stage2: Vec<i64> = store
+        .ballot_candidates(position, Stage::Two)
+        .await
+        .unwrap()
+        .iter()
+        .map(|n| n.id)
+        .collect();
+    assert_eq!(stage2, vec![first, second]);
+}
+
+#[tokio::test]
+async fn a_narrowed_approval_hides_the_other_nominees_from_the_stage_2_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, facts) = in_review(dir.path()).await;
+    let second = facts.nominee_ids[1];
+    store
+        .approve_top3(session, approval_for(vec![second]))
+        .await
+        .unwrap();
+    let ids: Vec<i64> = store
+        .ballot_candidates(facts.position_id, Stage::Two)
+        .await
+        .unwrap()
+        .iter()
+        .map(|n| n.id)
+        .collect();
+    assert_eq!(ids, vec![second]);
+}
+
+#[tokio::test]
+async fn a_stage_2_session_runs_from_the_approval_to_a_published_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, facts) = in_review(dir.path()).await;
+    let position = facts.position_id;
+    let (first, second) = (facts.nominee_ids[0], facts.nominee_ids[1]);
+    store
+        .approve_top3(session, approval_for(vec![second]))
+        .await
+        .unwrap();
+
+    let started = store.start_session(position, Stage::Two, 60).await.unwrap();
+    let stage2_session = started.session_id;
+    assert_ne!(stage2_session, session);
+    assert_eq!(position_row(&store, position).await.0, "s2_open");
+    seed_session(dir.path(), &store, stage2_session, &[], &[]).await;
+    store
+        .close_session(stage2_session, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    store.seal_session_ballots(stage2_session).await.unwrap();
+
+    // The evidence of stage 2 names stage 2 and the approved list only.
+    let evidence = store.evidence_facts(stage2_session).await.unwrap();
+    assert_eq!(evidence.stage, Stage::Two);
+    let listed: Vec<i64> = evidence.candidates.iter().map(|(id, _)| *id).collect();
+    assert_eq!(listed, vec![second]);
+    assert!(!listed.contains(&first));
+    // Stage 1 evidence still lists every nominee.
+    let stage1 = store.evidence_facts(session).await.unwrap();
+    assert_eq!(stage1.stage, Stage::One);
+    assert_eq!(stage1.candidates.len(), facts.nominee_ids.len());
+
+    store
+        .record_tally(stage2_session, tally_write())
+        .await
+        .unwrap();
+    let result = store
+        .publish_session(
+            stage2_session,
+            "counts match the printed report",
+            PublishDecision::Elected {
+                nominee_id: second,
+                reason: "stage2_plurality",
+            },
+            SpoolState::EMPTY,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, PublishResult::Published);
+    assert_eq!(
+        position_row(&store, position).await,
+        (
+            "elected".to_owned(),
+            Some(second),
+            Some("stage2_plurality".to_owned())
+        )
+    );
+    assert_eq!(
+        entries_of(&store, "result_published").await.last().cloned(),
+        Some(format!(
+            "session_id={stage2_session}; position_id={position}; outcome=elected; \
+             nominee_id={second}; rule=stage2_plurality; reason=counts match the printed report"
+        ))
+    );
+}
+
+#[tokio::test]
+async fn a_stage_2_publish_cannot_start_a_top_3_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, facts) = in_review(dir.path()).await;
+    let position = facts.position_id;
+    store
+        .approve_top3(session, approval_for(vec![facts.nominee_ids[0]]))
+        .await
+        .unwrap();
+    let stage2_session = store
+        .start_session(position, Stage::Two, 60)
+        .await
+        .unwrap()
+        .session_id;
+    seed_session(dir.path(), &store, stage2_session, &[], &[]).await;
+    store
+        .close_session(stage2_session, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    store.seal_session_ballots(stage2_session).await.unwrap();
+    store
+        .record_tally(stage2_session, tally_write())
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .publish_session(
+                stage2_session,
+                "no",
+                PublishDecision::Top3Review,
+                SpoolState::EMPTY
+            )
+            .await,
+        Err(StoreError::PositionState)
+    ));
+    assert_eq!(position_row(&store, position).await.0, "s2_closed");
+    assert!(
+        !store
+            .stored_tally(stage2_session)
+            .await
+            .unwrap()
+            .unwrap()
+            .published
+    );
+}

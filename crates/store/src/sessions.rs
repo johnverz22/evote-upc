@@ -802,20 +802,62 @@ impl Store {
         let Some((list, signed, signature)) = row else {
             return Ok(None);
         };
-        let approved = list
-            .trim_matches(['[', ']'])
-            .split(',')
-            .filter(|part| !part.trim().is_empty())
-            .map(|part| part.trim().parse::<i64>())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| {
-                StoreError::InvalidReference("the stored approval list is unreadable".into())
-            })?;
+        let approved = parse_id_list(&list)?;
         Ok(Some(StoredApproval {
             approved,
             signed_json: signed.unwrap_or_default(),
             signature: signature.unwrap_or_default(),
         }))
+    }
+
+    /// The approved stage 2 candidates of a position (M7.4): the list of the
+    /// latest unvoided stage 1 session that has a signed approval, in nominee
+    /// id order. `None` until such an approval exists.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or an unreadable stored list.
+    pub async fn stage2_candidates(&self, position_id: i64) -> Result<Option<Vec<i64>>, StoreError> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT a.approved_list FROM approvals a
+             JOIN position_sessions s ON s.id = a.position_session_id
+             WHERE s.position_id = ? AND s.stage = 1 AND s.voided_at IS NULL
+             ORDER BY s.id DESC LIMIT 1",
+        )
+        .bind(position_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        let Some((list,)) = row else {
+            return Ok(None);
+        };
+        let mut ids = parse_id_list(&list)?;
+        ids.sort_unstable();
+        Ok(Some(ids))
+    }
+
+    /// The candidate call of the ballot page (M6.3, M7.4): stage 1 lists every
+    /// nominee, stage 2 only the approved list. Both are in `nominees.id`
+    /// order, the same for everyone. Stage 2 without an approval is empty.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn ballot_candidates(
+        &self,
+        position_id: i64,
+        stage: election_core::session::Stage,
+    ) -> Result<Vec<crate::NomineeRecord>, StoreError> {
+        let nominees = self.nominees(position_id).await?;
+        match stage {
+            Stage::One => Ok(nominees),
+            Stage::Two => {
+                let approved = self.stage2_candidates(position_id).await?.unwrap_or_default();
+                Ok(nominees
+                    .into_iter()
+                    .filter(|nominee| approved.contains(&nominee.id))
+                    .collect())
+            }
+        }
     }
 
     /// The election a session belongs to, if the session exists.
@@ -1012,14 +1054,14 @@ impl Store {
 
     /// Reads what the evidence package of a closed session is built from.
     ///
-    /// Stage 2 candidates come from the signed top-3 approval, which arrives
-    /// with M7.4; until then a stage 2 session is refused.
+    /// Stage 2 candidates come from the signed top-3 approval; a stage 2
+    /// session without one is refused.
     ///
     /// # Errors
     ///
     /// Fails if the session is unknown, open or voided, the election has no
-    /// key or no frozen roll, the position has no `R`, the session is stage 2,
-    /// or a read fails.
+    /// key or no frozen roll, the position has no `R`, the session is stage 2
+    /// without an approval, or a read fails.
     pub async fn evidence_facts(&self, session_id: i64) -> Result<EvidenceFacts, StoreError> {
         let bad = |what: &str| StoreError::InvalidReference(what.to_owned());
         // election id, election name, public key, position id, title, stage,
@@ -1068,9 +1110,7 @@ impl Store {
         if voided_at.is_some() {
             return Err(bad("the session was voided"));
         }
-        if stage != 1 {
-            return Err(bad("stage 2 evidence needs the top-3 approval (M7.4)"));
-        }
+        let stage = Stage::from_number(stage).ok_or_else(|| bad("bad stage"))?;
         let election_public_key =
             public_key.ok_or_else(|| bad("the election has no public key"))?;
         let roll_hash = roll_hash.ok_or_else(|| bad("the election roll is not frozen"))?;
@@ -1078,11 +1118,14 @@ impl Store {
             .and_then(|r| u64::try_from(r).ok())
             .ok_or_else(|| bad("the position has no registered count"))?;
         let candidates = self
-            .nominees(position_id)
+            .ballot_candidates(position_id, stage)
             .await?
             .into_iter()
             .map(|n| (n.id, n.display_name))
-            .collect();
+            .collect::<Vec<_>>();
+        if stage == Stage::Two && candidates.is_empty() {
+            return Err(bad("stage 2 evidence needs the signed top-3 approval"));
+        }
         let participation = u64::try_from(self.participation_count(session_id).await?)
             .map_err(|_| bad("negative participation count"))?;
         Ok(EvidenceFacts {
@@ -1093,7 +1136,7 @@ impl Store {
             position_id,
             position_title,
             session_id,
-            stage: Stage::One,
+            stage,
             roll_hash,
             registered_count,
             candidates,
@@ -1445,4 +1488,15 @@ async fn district_section_at_opening(
         }
     }
     (district_id, section_id)
+}
+
+
+/// Parses a stored `[1,2,3]` nominee list.
+fn parse_id_list(list: &str) -> Result<Vec<i64>, StoreError> {
+    list.trim_matches(['[', ']'])
+        .split(',')
+        .filter(|part| !part.trim().is_empty())
+        .map(|part| part.trim().parse::<i64>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StoreError::InvalidReference("the stored approval list is unreadable".into()))
 }
