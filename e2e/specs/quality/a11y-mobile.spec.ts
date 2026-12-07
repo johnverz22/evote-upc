@@ -1,5 +1,5 @@
 import { test, expect } from '../../fixtures/test.js';
-import { getCsrfToken, seedElection } from '../../fixtures/operator.js';
+import { getCsrfToken, openElectionNow, seedElection } from '../../fixtures/operator.js';
 import { VoterPage } from '../../pages/voter.page.js';
 import { assertAxeClean } from '../../helpers/a11y.js';
 import {
@@ -20,11 +20,6 @@ test.describe('Quality: Accessibility, Mobile & Elderly UX', () => {
       nomineeCount: 3,
       s1Seconds: 60,
     });
-    const csrf = await getCsrfToken(operatorPage);
-    await operatorPage.request.post(
-      `${server.baseUrl}/operator/elections/${seeded.electionId}/positions/${seeded.positionId}/start`,
-      { headers: { origin: server.baseUrl }, form: { seconds: '60', csrf }, maxRedirects: 0 }
-    );
 
     const phone = await createPhone();
     const voter = new VoterPage(phone.page, server.baseUrl);
@@ -51,6 +46,9 @@ test.describe('Quality: Accessibility, Mobile & Elderly UX', () => {
     // Done
     await voter.setPin('7391');
     await checkPage('enroll-done');
+
+    // Enrollment closes when voting opens, so open and start only now.
+    await openElectionNow(operatorPage, server, seeded.electionId);
 
     // Unlock
     await phone.page.goto(`${server.baseUrl}/vote/unlock`);

@@ -19,7 +19,7 @@ The spec covers the voting process, stage rules, data model, and the controls fo
 | Backend | Rust: `axum` and `sqlx` (section 12) |
 | Transport | Plain HTTP by default, with a switch to HTTPS when a domain is available (section 13) |
 | Voter login | Device credential plus a 4 digit PIN, after matching the roll with license number and birthdate |
-| Registration | The roll comes from the reception's Excel or CSV list or its form and is frozen when the election opens. Voters match against it, confirm their record and set a PIN. After opening, only phone re-enrollment and approved corrections continue |
+| Registration | The roll comes from the reception's Excel or CSV list or its form and is frozen when the election opens. Voters match against it, confirm their record and set a PIN. Enrollment closes when the election opens, and only enrolled voters count in `R`. After opening, only approved corrections continue |
 | Sessions | One position session open at a time; positions run in sequence |
 | Load control | Client jitter, push updates and submit back-pressure. No admission queue (section 15) |
 | Audit | Receipts and a per-session evidence package. A standalone verifier is an optional add-on |
@@ -42,7 +42,7 @@ One person, the Operator, holds every duty: setup, the roll, session control, ap
 
 ## 3. Election model
 
-An election moves through four states: **Draft** (setup), **Registration** (the roll is final and phones are credentialed), **Open** (sessions run), and **Closed**. Opening the election freezes the voter roll and records its hash, and fixes the registered-voter count of every position.
+An election moves through four states: **Draft** (setup), **Registration** (the roll is final and phones are credentialed), **Open** (sessions run), and **Closed**. Opening the election freezes the voter roll and records its hash, closes enrollment, and fixes the registered-voter count of every position. Only roll voters who enrolled a device are counted, and opening is refused while none is enrolled or any enrollment waits for approval.
 
 - **Event scope.** An event is national (all districts), district (all sections of one district) or section (one section).
 - **Positions.** An election has many positions. Each has a title (the department is typed into it, for example "Youth, President"), a scope, nominee rules and a duration for each stage. The Operator creates and edits positions before the event and may add them while it runs. Every position has exactly one seat; a second seat means a second position.
@@ -80,7 +80,7 @@ A position is created in Draft and becomes Ready when the Operator finalizes its
 
 **Stage 1 (nomination vote).** Voters inside the position's scope choose one nominee or abstain. Voters outside the scope cannot vote on the position. The session is timed.
 
-**Decision rule.** Let R be the number of registered voters in the position's scope, fixed when the election opens, and N the top nominee's votes. A nominee is elected at stage 1 when `3 × N ≥ 2 × R`, calculated with integers. Abstentions, invalid ballots and voters who did not vote all stay in R, so a stage 1 win needs high turnout: below 2/3 turnout no nominee can reach it. If the rule is not met, the position goes to top-3 review. If no nominee received a vote, the Operator voids and re-runs the session.
+**Decision rule.** Let R be the number of registered voters in the position's scope (roll voters with an enrolled device), fixed when the election opens, and N the top nominee's votes. A nominee is elected at stage 1 when `3 × N ≥ 2 × R`, calculated with integers. Abstentions, invalid ballots and voters who did not vote all stay in R, so a stage 1 win needs high turnout: below 2/3 turnout no nominee can reach it. If the rule is not met, the position goes to top-3 review. If no nominee received a vote, the Operator voids and re-runs the session.
 
 **Top-3 review (manual).** The system ranks the nominees and proposes the top 3.
 
@@ -385,7 +385,7 @@ The main controls are sealed ballots, a device-plus-PIN login, append-only recor
 
 ## 17. Operator functions
 
-- **Election control:** move the election from Draft to Registration to Open to Closed. The roll and each position's registered-voter count freeze at Open.
+- **Election control:** move the election from Draft to Registration to Open to Closed. The roll and each position's registered-voter count freeze at Open, and enrollment closes.
 - **Reference data:** districts, sections, license levels, each with its own management page.
 - **Position manager:** create, edit and order positions, and set scope and nominee rules.
 - **Nominee manager:** roll voters with their qualification reasons, outside people, and exceptions with a typed reason.

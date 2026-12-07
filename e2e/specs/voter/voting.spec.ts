@@ -1,5 +1,5 @@
 import { test, expect } from '../../fixtures/test.js';
-import { getCsrfToken, seedElection } from '../../fixtures/operator.js';
+import { getCsrfToken, openElectionNow, seedElection } from '../../fixtures/operator.js';
 import { VoterPage } from '../../pages/voter.page.js';
 
 test.describe('Voter ballot & live console', () => {
@@ -23,6 +23,7 @@ test.describe('Voter ballot & live console', () => {
       const phone = await createPhone();
       const voter = new VoterPage(phone.page, server.baseUrl);
       await voter.enroll(seeded.voters[0], '7391');
+      await openElectionNow(operatorPage, server, seeded.electionId);
 
       // Start session
       const csrf = await getCsrfToken(operatorPage);
@@ -104,6 +105,7 @@ test.describe('Voter ballot & live console', () => {
       const phone = await createPhone();
       const voter = new VoterPage(phone.page, server.baseUrl);
       await voter.enroll(seeded.voters[0], '7391');
+      await openElectionNow(operatorPage, server, seeded.electionId);
 
       const csrf = await getCsrfToken(operatorPage);
       await operatorPage.request.post(

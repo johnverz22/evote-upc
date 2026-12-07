@@ -1,15 +1,21 @@
 import { test, expect } from '../../fixtures/test.js';
-import { seedElection } from '../../fixtures/operator.js';
+import { openElectionNow, seedElection } from '../../fixtures/operator.js';
+import { VoterPage } from '../../pages/voter.page.js';
 import { assertAxeClean } from '../../helpers/a11y.js';
 import { assertNoHorizontalOverflow, assertNoInlineStyles } from '../../helpers/guards.js';
 
 test.describe('Display & Results TV screens', () => {
   test('Venue /display and /results render cleanly at 1920x1080', async ({
     operatorPage,
+    createPhone,
     page,
     server,
   }) => {
-    await seedElection(operatorPage, server, { voterCount: 10, nomineeCount: 3 });
+    const seeded = await seedElection(operatorPage, server, { voterCount: 10, nomineeCount: 3 });
+    // Opening needs one enrolled phone (R counts enrolled voters).
+    const phone = await createPhone();
+    await new VoterPage(phone.page, server.baseUrl).enroll(seeded.voters[0], '7391');
+    await openElectionNow(operatorPage, server, seeded.electionId);
 
     await page.goto(`${server.baseUrl}/display`);
     await assertAxeClean(page, 'display-tv');

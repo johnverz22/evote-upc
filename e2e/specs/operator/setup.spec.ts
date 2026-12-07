@@ -4,6 +4,7 @@ import { test, expect } from '../../fixtures/test.js';
 import { DEFAULT_OPERATOR, EvoteServer } from '../../fixtures/server.js';
 import { badRollCsv, generateRoll, rollToCsv } from '../../fixtures/roll.js';
 import { getCsrfToken } from '../../fixtures/operator.js';
+import { VoterPage } from '../../pages/voter.page.js';
 
 test.describe('Operator setup flows', () => {
   test('OP-06 & OP-08: Startup clock and settings', async ({
@@ -71,6 +72,7 @@ test.describe('Operator setup flows', () => {
 
   test('OP-10, OP-11, OP-13, OP-14, OP-15, OP-16, OP-17: Full UI election setup @p0', async ({
     operatorPage,
+    createPhone,
     server,
   }) => {
     // Confirm startup first
@@ -161,6 +163,11 @@ test.describe('Operator setup flows', () => {
     await operatorPage.getByRole('button', { name: 'Import signing key' }).click();
     await expect(operatorPage.locator('body')).toContainText('Signing public key imported');
     await operatorPage.getByRole('link', { name: 'Back' }).click();
+
+    // Opening needs one enrolled phone (R counts enrolled voters), so one voter enrolls first.
+    const phone = await createPhone();
+    await new VoterPage(phone.page, server.baseUrl).enroll(voters[0], '7391');
+    await operatorPage.goto(`${server.baseUrl}/operator/elections`);
 
     await operatorPage.locator(`form[action$="/open"] input[name="reason"]`).fill('Ready to open');
     await operatorPage.getByRole('button', { name: 'Open election' }).click();

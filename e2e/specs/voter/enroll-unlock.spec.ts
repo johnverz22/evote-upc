@@ -1,5 +1,5 @@
 import { test, expect } from '../../fixtures/test.js';
-import { getCsrfToken, seedElection } from '../../fixtures/operator.js';
+import { getCsrfToken, openElectionNow, seedElection } from '../../fixtures/operator.js';
 import { VoterPage } from '../../pages/voter.page.js';
 
 test.describe('Voter enrollment and unlock', () => {
@@ -156,7 +156,6 @@ test.describe('Voter enrollment and unlock', () => {
       const seeded = await seedElection(operatorPage, server, {
         voterCount: 10,
         approveEnrollments: true,
-        openElection: true,
       });
       const v0 = seeded.voters[0];
 
@@ -172,6 +171,10 @@ test.describe('Voter enrollment and unlock', () => {
       // Operator approves (OP-18)
       await operatorPage.goto(`${server.baseUrl}/operator/elections/${seeded.electionId}/enrollments`);
       await operatorPage.locator('form[action$="/approve"] button').first().click();
+
+      // Opening is refused while an enrollment waits, and enrollment closes at open,
+      // so the approval above comes first.
+      await openElectionNow(operatorPage, server, seeded.electionId);
 
       // Operator starts session so unlock is active
       const csrf = await getCsrfToken(operatorPage);

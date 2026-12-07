@@ -47,8 +47,8 @@ One signed-in person holds all duties. The app compensates for the missing separ
 
 - Fields: name, date, scope (`national`, `district` plus the district, or `section` plus the section), status.
 - Status: `draft` → `registration` → `open` → `closed`.
-- During `draft` and `registration` the roll can be changed freely and phones are credentialed. Opening the election freezes the roll and records its hash. After that the roll changes only through approved corrections (section 4.4), and phones can still be re-enrolled.
-- When the election opens, each position's **registered voters** are counted once and stored: the roll voters inside the position's scope. That count is `R` for the position.
+- During `draft` and `registration` the roll can be changed freely, and in `registration` phones are credentialed. Opening the election freezes the roll and records its hash. After that the roll changes only through approved corrections (section 4.4), and no new phone can enroll: enrollment closes at open, so a phone enrolled later could vote without being counted in `R`. Opening is refused when no voter has an active device or when any enrollment is still waiting for approval.
+- When the election opens, each position's **registered voters** are counted once and stored: the roll voters inside the position's scope who have enrolled an active device. Roll voters who never enrolled a phone are not counted. That count is `R` for the position. The roll hash still covers the whole roll.
 
 ### 3.3 Position and scope
 
@@ -153,7 +153,7 @@ The credential is a record of `(election_id, voter_id, device_key)`.
 ### 6.1 Stage 1 (nomination vote)
 
 - A voter in the position's scope chooses one nominee or abstains. Voters outside the scope see "not eligible for this position" and cannot submit.
-- `R` is the position's registered voters, including those who abstain or do not vote.
+- `R` is the position's registered voters, meaning enrolled roll voters in its scope, including those who abstain or do not vote.
 - A nominee is elected at stage 1 when `3 × N ≥ 2 × R`, with `N` the nominee's votes, in integer arithmetic.
 - Abstentions and invalid ballots appear in the result and stay in `R`.
 - **Consequence:** a stage 1 win needs high turnout. If turnout is below 2/3, no nominee can reach it, and the position goes to stage 2.

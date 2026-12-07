@@ -1,6 +1,6 @@
 import { test, expect } from '../../fixtures/test.js';
 import { DEFAULT_KEY_PASSPHRASE } from '../../fixtures/server.js';
-import { getCsrfToken, seedElection } from '../../fixtures/operator.js';
+import { getCsrfToken, openElectionNow, seedElection } from '../../fixtures/operator.js';
 import { VoterPage } from '../../pages/voter.page.js';
 
 test.describe('Live Watchable Demo', () => {
@@ -25,6 +25,19 @@ test.describe('Live Watchable Demo', () => {
       ballotDelayMaxSeconds: 0,
     });
 
+    // Voters enroll on their phones first: enrollment closes when voting opens
+    // and R counts enrolled voters.
+    const phones = [];
+    const voterPages: VoterPage[] = [];
+    for (let i = 0; i < voterCount; i++) {
+      const phone = await createPhone();
+      const voter = new VoterPage(phone.page, server.baseUrl);
+      await voter.enroll(seeded.voters[i], '7391');
+      phones.push(phone);
+      voterPages.push(voter);
+    }
+    await openElectionNow(operatorPage, server, seeded.electionId);
+
     // Operator starts the voting session and opens the live console
     const csrf = await getCsrfToken(operatorPage);
     await operatorPage.request.post(
@@ -35,12 +48,11 @@ test.describe('Live Watchable Demo', () => {
     await expect(operatorPage.locator('body')).toContainText(/open|turnout/i);
     await operatorPage.waitForTimeout(pauseMs);
 
-    // Voters enroll, unlock, and cast ballots on their phones
+    // Voters unlock and cast ballots on their phones
     for (let i = 0; i < voterCount; i++) {
       const choice = i < Math.ceil((voterCount * 2) / 3) ? 0 : i % 2 === 0 ? 1 : 2;
-      const phone = await createPhone();
-      const voter = new VoterPage(phone.page, server.baseUrl);
-      await voter.enroll(seeded.voters[i], '7391');
+      const phone = phones[i];
+      const voter = voterPages[i];
       await voter.unlock('7391');
       const receipt = await voter.castBallot(choice);
       expect(receipt.inclusionCode.length).toBeGreaterThan(4);

@@ -38,7 +38,7 @@ Read the relevant sections before changing behavior. If the documents are unclea
 - Participation, ballots and the audit log are append-only, enforced by triggers. The audit log is hash-chained.
 - Participation is unique per `(voter_id, position_session_id)`. Submit is idempotent by inclusion code.
 - Issue a receipt only after the spool entry and participation row are durable.
-- Stage 1 win: `3 * N >= 2 * R` in integer arithmetic, with `R` fixed at election opening.
+- Stage 1 win: `3 * N >= 2 * R` in integer arithmetic, with `R` fixed at election opening. `R` counts only roll voters in the position's scope who enrolled an active device; enrollment closes at open, and opening is refused with no enrolled voter or any enrollment pending approval.
 - Only one position session is open at a time. Deadlines use the server's monotonic clock.
 - Sensitive operator actions need a typed reason and an audit entry. Fresh TOTP is deferred (plan section 2): operators sign in with username and password only, and `require_reason` is the one place a step-up check would be added back.
 - The tally private key and signing key never live on the server or in this repository.
