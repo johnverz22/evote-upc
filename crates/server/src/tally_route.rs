@@ -279,6 +279,7 @@ mod tests {
             .import_signing_public_key(f.election, &fixture_pub("signing.pub"))
             .await
             .unwrap();
+        crate::test_fixtures::enroll_unenrolled(&f.store, f.election).await;
         f.store.open_election(f.election, "start").await.unwrap();
         f.pass_gate().await;
         let started = f

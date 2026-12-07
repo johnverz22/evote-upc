@@ -1,6 +1,6 @@
 import { test, expect } from '../../fixtures/test.js';
 import { DEFAULT_OPERATOR } from '../../fixtures/server.js';
-import { getCsrfToken, seedElection } from '../../fixtures/operator.js';
+import { getCsrfToken, openElectionNow, seedElection } from '../../fixtures/operator.js';
 import { VoterPage } from '../../pages/voter.page.js';
 
 test.describe('Journey J-04: Restart mid-session @p0', () => {
@@ -24,6 +24,15 @@ test.describe('Journey J-04: Restart mid-session @p0', () => {
       s1Seconds: 60,
     });
 
+    // Both phones enroll first: enrollment closes when voting opens.
+    const phone0 = await createPhone();
+    const voter0 = new VoterPage(phone0.page, server.baseUrl);
+    await voter0.enroll(seeded.voters[0], '7391');
+    const phone1 = await createPhone();
+    const voter1 = new VoterPage(phone1.page, server.baseUrl);
+    await voter1.enroll(seeded.voters[1], '7391');
+    await openElectionNow(operatorPage, server, seeded.electionId);
+
     const csrf = await getCsrfToken(operatorPage);
     await operatorPage.request.post(
       `${server.baseUrl}/operator/elections/${seeded.electionId}/positions/${seeded.positionId}/start`,
@@ -31,17 +40,11 @@ test.describe('Journey J-04: Restart mid-session @p0', () => {
     );
 
     // Voter 0 casts a ballot before restart
-    const phone0 = await createPhone();
-    const voter0 = new VoterPage(phone0.page, server.baseUrl);
-    await voter0.enroll(seeded.voters[0], '7391');
     await voter0.unlock('7391');
     const receipt0 = await voter0.castBallot(0);
     expect(receipt0.inclusionCode.length).toBeGreaterThan(4);
 
-    // Voter 1 enrolls and unlocks, sees open ballot link
-    const phone1 = await createPhone();
-    const voter1 = new VoterPage(phone1.page, server.baseUrl);
-    await voter1.enroll(seeded.voters[1], '7391');
+    // Voter 1 unlocks, sees open ballot link
     await voter1.unlock('7391');
     await expect(phone1.page.locator('a[href="/vote/ballot"]')).toBeVisible();
 

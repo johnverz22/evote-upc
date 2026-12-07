@@ -265,6 +265,7 @@ async fn open_position(store: &store::Store) -> (i64, i64) {
         .import_election_public_key(election, &[7; 32])
         .await
         .unwrap();
+    crate::test_fixtures::enroll_unenrolled(store, election).await;
     store.open_election(election, "start").await.unwrap();
     (election, position)
 }

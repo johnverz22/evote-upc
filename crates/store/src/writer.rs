@@ -2363,6 +2363,28 @@ async fn open_election(
             "the voter roll must not be empty before opening".into(),
         ));
     }
+    let (pending,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM devices WHERE election_id = ? AND status = 'pending_approval'",
+    )
+    .bind(election_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if pending > 0 {
+        return Err(StoreError::OpenRequirementsNotMet(format!(
+            "{pending} enrollment(s) are waiting for approval; approve or revoke them before opening"
+        )));
+    }
+    let (enrolled,): (i64,) = sqlx::query_as(
+        "SELECT count(DISTINCT voter_id) FROM devices WHERE election_id = ? AND status = 'active'",
+    )
+    .bind(election_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if enrolled == 0 {
+        return Err(StoreError::OpenRequirementsNotMet(
+            "at least one voter must be enrolled before opening".into(),
+        ));
+    }
     let voters: Vec<Voter> = rows
         .into_iter()
         .map(|row| Voter {
@@ -2380,6 +2402,7 @@ async fn open_election(
     let hash = roll::roll_hash(&voters);
 
     // M3.7: compute and store R (registered_count) once per position inside the opening transaction.
+    // R counts only roll voters who enrolled a device (decision 13); the roll hash covers the whole roll.
     let geography = load_geography(&mut tx).await?;
     #[derive(sqlx::FromRow)]
     struct AttrRow {
@@ -2394,7 +2417,8 @@ async fn open_election(
         "SELECT v.id, v.birth_date, v.sex, v.district_id, v.section_id, ll.rank AS license_rank
          FROM voters v
          LEFT JOIN license_levels ll ON ll.id = v.license_level_id
-         WHERE v.election_id = ?",
+         WHERE v.election_id = ?
+           AND EXISTS (SELECT 1 FROM devices dv WHERE dv.voter_id = v.id AND dv.status = 'active')",
     )
     .bind(election_id)
     .fetch_all(&mut *tx)
@@ -3744,10 +3768,7 @@ async fn enroll_device(
             .bind(election_id)
             .fetch_optional(&mut *tx)
             .await?;
-    if !matches!(
-        election_status.as_ref().map(|r| r.0.as_str()),
-        Some("registration" | "open")
-    ) {
+    if election_status.as_ref().map(|r| r.0.as_str()) != Some("registration") {
         return Err(StoreError::ElectionState);
     }
 

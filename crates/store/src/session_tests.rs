@@ -65,10 +65,30 @@ async fn open_election(store: &Store) -> (i64, [i64; 3]) {
         )
         .await
         .unwrap();
+    // Ben is on the roll but never enrolls a phone, so R counts Ana only and the
+    // R4 tests have a participant with no device (`unenrolled_voter`).
+    store
+        .add_roll_voter(
+            election,
+            roll::Voter {
+                first_name: "Ben".into(),
+                middle_name: None,
+                last_name: "Example".into(),
+                license_number: "L-2".into(),
+                birth_date: "1990-01-01".into(),
+                sex: "M".into(),
+                district: "North".into(),
+                section: "Alpha".into(),
+                license_level: None,
+            },
+        )
+        .await
+        .unwrap();
     store
         .import_election_public_key(election, &[7; 32])
         .await
         .unwrap();
+    crate::tests::enroll_voters(&store, election, &["L-1"]).await;
     store.open_election(election, "start").await.unwrap();
     (election, positions)
 }
@@ -704,6 +724,7 @@ mod submit {
             .import_election_public_key(election, &[7; 32])
             .await
             .unwrap();
+        crate::tests::enroll_everyone(&store, election).await;
         store.open_election(election, "start").await.unwrap();
         let ids: Vec<(i64,)> = sqlx::query_as("SELECT id FROM voters ORDER BY id")
             .fetch_all(&store.main_read)
@@ -2238,11 +2259,7 @@ async fn participation_for_reconcile_lists_participants_and_never_ballots() {
     use election_core::reconcile::{R4, R4Reason, check_r4};
     let dir = tempfile::tempdir().unwrap();
     let (store, session, _) = started_first_session(dir.path()).await;
-    let mut conn = raw(dir.path()).await;
-    let (voter,): (i64,) = sqlx::query_as("SELECT id FROM voters LIMIT 1")
-        .fetch_one(&mut conn)
-        .await
-        .unwrap();
+    let voter = unenrolled_voter(dir.path()).await;
     seed_session(dir.path(), &store, session, &[Choice::Abstain], &[voter]).await;
 
     let participants = store.participation_for_reconcile(session).await.unwrap();
@@ -2283,6 +2300,16 @@ async fn closed_sealed(
         .unwrap();
     store.seal_session_ballots(session).await.unwrap();
     (store, session)
+}
+
+/// The roll voter who never enrolled a device (Ben in `open_election`).
+async fn unenrolled_voter(dir: &Path) -> i64 {
+    let mut conn = raw(dir).await;
+    let (voter,): (i64,) = sqlx::query_as("SELECT id FROM voters WHERE license_number = 'L-2'")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    voter
 }
 
 async fn only_voter(dir: &Path) -> i64 {
@@ -2478,7 +2505,7 @@ async fn an_r4_flag_blocks_publish_until_acknowledged_but_not_the_tally() {
     use election_core::ballot::Choice;
     let dir = tempfile::tempdir().unwrap();
     let (store, session, _) = started_first_session(dir.path()).await;
-    let voter = only_voter(dir.path()).await;
+    let voter = unenrolled_voter(dir.path()).await;
     seed_session(dir.path(), &store, session, &[Choice::Abstain], &[voter]).await;
     store
         .close_session(session, CloseTrigger::Operator)
@@ -2604,7 +2631,7 @@ async fn evidence_facts_are_refused_for_an_open_or_unknown_session() {
 async fn closed_sealed_flagged(dir: &Path) -> (Store, i64) {
     use election_core::ballot::Choice;
     let (store, session, _) = started_first_session(dir).await;
-    let voter = only_voter(dir).await;
+    let voter = unenrolled_voter(dir).await;
     seed_session(dir, &store, session, &[Choice::Abstain], &[voter]).await;
     store
         .close_session(session, CloseTrigger::Operator)
@@ -2942,9 +2969,7 @@ async fn north_scoped_session(dir: &Path) -> (Store, i64) {
         .import_election_public_key(election, &[7; 32])
         .await
         .unwrap();
-    store.open_election(election, "start").await.unwrap();
-    let started = store.start_session(position, Stage::One, 60).await.unwrap();
-
+    // The voter's device exists before opening: enrollment closes at open.
     let mut conn = raw(dir).await;
     let (voter,): (i64,) = sqlx::query_as("SELECT id FROM voters LIMIT 1")
         .fetch_one(&mut conn)
@@ -2959,6 +2984,8 @@ async fn north_scoped_session(dir: &Path) -> (Store, i64) {
     .execute(&mut conn)
     .await
     .unwrap();
+    store.open_election(election, "start").await.unwrap();
+    let started = store.start_session(position, Stage::One, 60).await.unwrap();
 
     seed_session(
         dir,

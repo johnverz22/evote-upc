@@ -1,6 +1,6 @@
 import { test, expect } from '../../fixtures/test.js';
 import { DEFAULT_KEY_PASSPHRASE } from '../../fixtures/server.js';
-import { getCsrfToken, seedElection } from '../../fixtures/operator.js';
+import { getCsrfToken, openElectionNow, seedElection } from '../../fixtures/operator.js';
 import { VoterPage } from '../../pages/voter.page.js';
 import { assertSecrecyInvariants } from '../../helpers/secrecy.js';
 
@@ -24,6 +24,19 @@ test.describe('Golden journey J-01 @p0', () => {
       ballotDelayMaxSeconds: 0,
     });
 
+    // Enrollment closes when voting opens and R counts enrolled voters, so the
+    // 25 voters enroll first, then voting opens.
+    const voterPages: VoterPage[] = [];
+    const phones = [];
+    for (let i = 0; i < 25; i++) {
+      const phone = await createPhone();
+      const voter = new VoterPage(phone.page, server.baseUrl);
+      await voter.enroll(seeded.voters[i], '7391');
+      phones.push(phone);
+      voterPages.push(voter);
+    }
+    await openElectionNow(operatorPage, server, seeded.electionId);
+
     const csrf = await getCsrfToken(operatorPage);
     const startRes = await operatorPage.request.post(
       `${server.baseUrl}/operator/elections/${seeded.electionId}/positions/${seeded.positionId}/start`,
@@ -36,9 +49,8 @@ test.describe('Golden journey J-01 @p0', () => {
     const receipts: { inclusionCode: string; stamp: string }[] = [];
     for (let i = 0; i < 25; i++) {
       const choice = i < 17 ? 0 : i < 22 ? 1 : 2;
-      const phone = await createPhone();
-      const voter = new VoterPage(phone.page, server.baseUrl);
-      await voter.enroll(seeded.voters[i], '7391');
+      const phone = phones[i];
+      const voter = voterPages[i];
       await voter.unlock('7391');
       const receipt = await voter.castBallot(choice);
       expect(receipt.inclusionCode.length).toBeGreaterThan(4);

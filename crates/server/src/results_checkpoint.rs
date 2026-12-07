@@ -484,27 +484,8 @@ async fn election_with_keys() -> Election {
         .import_backup_recipient(election, &backup_identity.to_public().to_string())
         .await
         .unwrap();
-    harness
-        .store
-        .open_election(election, "start")
-        .await
-        .unwrap();
-    harness.controller.confirm_clock("admin").await.unwrap();
-
-    let mut nominees = BTreeMap::new();
-    for position in [national, section, vacancy] {
-        let ids = harness
-            .store
-            .nominees(position)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|nominee| nominee.id)
-            .collect();
-        nominees.insert(position, ids);
-    }
-
-    // Enrol every roll voter once; devices persist across sessions.
+    // Enrol every roll voter once, before voting opens (enrollment closes at open
+    // and `R` counts enrolled voters); devices persist across sessions.
     let mut voters = Vec::with_capacity(VOTERS);
     for i in 0..VOTERS {
         let spec = voter_spec(i);
@@ -524,6 +505,26 @@ async fn election_with_keys() -> Election {
             pin: PINS[i % PINS.len()],
             voter: spec,
         });
+    }
+
+    harness
+        .store
+        .open_election(election, "start")
+        .await
+        .unwrap();
+    harness.controller.confirm_clock("admin").await.unwrap();
+
+    let mut nominees = BTreeMap::new();
+    for position in [national, section, vacancy] {
+        let ids = harness
+            .store
+            .nominees(position)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|nominee| nominee.id)
+            .collect();
+        nominees.insert(position, ids);
     }
 
     Election {

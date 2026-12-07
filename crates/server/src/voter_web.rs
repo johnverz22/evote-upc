@@ -156,7 +156,8 @@ pub(crate) async fn enroll_match_page(State(state): State<AppState>) -> Response
         Ok(e) => e,
         Err(err) => return store_error_response(err, "/enroll"),
     };
-    let Some(election) = live else {
+    // Enrollment closes when voting opens (`R` counts enrolled voters).
+    let Some(election) = live.filter(|e| e.status == "registration") else {
         return web::page(
             "Voter Enrollment",
             "<h1>Voter Enrollment</h1><p>Enrollment is not open.</p>",
@@ -181,7 +182,8 @@ pub(crate) async fn enroll_match_submit(
         Ok(e) => e,
         Err(err) => return store_error_response(err, "/enroll"),
     };
-    let Some(election) = live else {
+    // Enrollment closes when voting opens (`R` counts enrolled voters).
+    let Some(election) = live.filter(|e| e.status == "registration") else {
         return (
             StatusCode::FORBIDDEN,
             web::page(
@@ -1424,6 +1426,7 @@ pub(crate) mod tests {
             .import_election_public_key(eid, &[7; 32])
             .await
             .unwrap();
+        crate::test_fixtures::enroll_unenrolled(store, eid).await;
         store.open_election(eid, "start").await.unwrap();
         position
     }
@@ -1925,6 +1928,99 @@ pub(crate) mod tests {
         assert_eq!(ana_after.last_name, "Santos");
         assert_eq!(ana_after.section, "Beta");
 
+        // Variant: approve_enrollments on -> new enrollment for Ben starts pending_approval, then operator approves.
+        // Enrollment closes when voting opens, and opening is refused while one waits, so this comes first.
+        store
+            .update_admin_settings(AdminSettings {
+                s1_default_seconds: 60,
+                s2_default_seconds: 60,
+                approve_enrollments: true,
+                ballot_delay_max_seconds: 20,
+            })
+            .await
+            .unwrap();
+        let m_ben = app
+            .clone()
+            .oneshot(
+                Request::post("/enroll")
+                    .header(header::COOKIE, &csrf_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&license_number=LIC-200&birth_date=1988-05-12"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let ben_enroll = cookie_pair(&m_ben, "evote_enroll").unwrap();
+        let ben_cookies = format!("{csrf_cookie}; {ben_enroll}");
+        app.clone()
+            .oneshot(
+                Request::post("/enroll/confirm")
+                    .header(header::COOKIE, &ben_cookies)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&first_name=Ben&middle_name=&last_name=Cruz&license_number=LIC-200&birth_date=1988-05-12&sex=M&district=North&section=Beta"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let ben_pin = app
+            .clone()
+            .oneshot(
+                Request::post("/enroll/pin")
+                    .header(header::COOKIE, &ben_cookies)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&pin=7391&pin_confirm=7391"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let ben_device = cookie_pair(&ben_pin, "evote_device").unwrap();
+
+        let done_pending = app
+            .clone()
+            .oneshot(
+                Request::get("/enroll/done")
+                    .header(header::COOKIE, format!("{csrf_cookie}; {ben_device}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            body_string(done_pending)
+                .await
+                .contains("waiting for operator approval")
+        );
+
+        let ben_dev_id = store
+            .list_enrollments(eid)
+            .await
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|r| r.status == "pending_approval")
+            .unwrap()
+            .device_id;
+        let approve_res = app
+            .clone()
+            .oneshot(
+                Request::post(format!(
+                    "/operator/elections/{eid}/enrollments/{ben_dev_id}/approve"
+                ))
+                .header(header::COOKIE, &op_cookies)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf={csrf_token}")))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approve_res.status(), StatusCode::SEE_OTHER);
+
         // With no session running the unlock is refused (M5 decision 15).
         let refused = app
             .clone()
@@ -2144,7 +2240,12 @@ pub(crate) mod tests {
 
         // Variant: operator revokes device -> live voter session stops immediately and voter can re-enroll.
         let enrollments = store.list_enrollments(eid).await.unwrap();
-        let ana_dev_id = enrollments.rows[0].device_id;
+        let ana_dev_id = enrollments
+            .rows
+            .iter()
+            .find(|r| r.voter_name.contains("Ana"))
+            .unwrap()
+            .device_id;
         let revoke_no_reason = app
             .clone()
             .oneshot(
@@ -2193,98 +2294,6 @@ pub(crate) mod tests {
             vote_after_revoke.headers().get(header::LOCATION).unwrap(),
             "/enroll"
         );
-
-        // Variant: approve_enrollments on -> new enrollment for Ben starts pending_approval, then operator approves.
-        store
-            .update_admin_settings(AdminSettings {
-                s1_default_seconds: 60,
-                s2_default_seconds: 60,
-                approve_enrollments: true,
-                ballot_delay_max_seconds: 20,
-            })
-            .await
-            .unwrap();
-        let m_ben = app
-            .clone()
-            .oneshot(
-                Request::post("/enroll")
-                    .header(header::COOKIE, &csrf_cookie)
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(format!(
-                        "csrf={csrf_token}&license_number=LIC-200&birth_date=1988-05-12"
-                    )))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let ben_enroll = cookie_pair(&m_ben, "evote_enroll").unwrap();
-        let ben_cookies = format!("{csrf_cookie}; {ben_enroll}");
-        app.clone()
-            .oneshot(
-                Request::post("/enroll/confirm")
-                    .header(header::COOKIE, &ben_cookies)
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(format!(
-                        "csrf={csrf_token}&first_name=Ben&middle_name=&last_name=Cruz&license_number=LIC-200&birth_date=1988-05-12&sex=M&district=North&section=Beta"
-                    )))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let ben_pin = app
-            .clone()
-            .oneshot(
-                Request::post("/enroll/pin")
-                    .header(header::COOKIE, &ben_cookies)
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(format!(
-                        "csrf={csrf_token}&pin=7391&pin_confirm=7391"
-                    )))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let ben_device = cookie_pair(&ben_pin, "evote_device").unwrap();
-
-        let done_pending = app
-            .clone()
-            .oneshot(
-                Request::get("/enroll/done")
-                    .header(header::COOKIE, format!("{csrf_cookie}; {ben_device}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            body_string(done_pending)
-                .await
-                .contains("waiting for operator approval")
-        );
-
-        let ben_dev_id = store
-            .list_enrollments(eid)
-            .await
-            .unwrap()
-            .rows
-            .into_iter()
-            .find(|r| r.status == "pending_approval")
-            .unwrap()
-            .device_id;
-        let approve_res = app
-            .clone()
-            .oneshot(
-                Request::post(format!(
-                    "/operator/elections/{eid}/enrollments/{ben_dev_id}/approve"
-                ))
-                .header(header::COOKIE, &op_cookies)
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!("csrf={csrf_token}")))
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(approve_res.status(), StatusCode::SEE_OTHER);
 
         // Close eid and start a second election: Ben's credential from closed eid is refused in the new live one.
         // The election was opened for the unlock above; end its running session first.

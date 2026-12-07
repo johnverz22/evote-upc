@@ -1070,7 +1070,17 @@ async fn open_and_close_enforce_transitions_compute_r_and_freeze_roll() {
         .await
         .unwrap();
 
-    // Open election: freezes roll, computes R = 3 (nat), 2 (North), 1 (Alpha), writes audit.
+    // Open refused while no voter has enrolled a device.
+    assert!(matches!(
+        store.open_election(eid, "Nobody enrolled").await,
+        Err(crate::StoreError::OpenRequirementsNotMet(_))
+    ));
+
+    // Enroll L1 (North/Alpha) and L3 (South/Beta); L2 stays on the roll without a phone.
+    enroll_voters(&store, eid, &["L1", "L3"]).await;
+
+    // Open election: freezes roll, computes R from enrolled voters only
+    // = 2 (nat), 1 (North), 1 (Alpha), and records the hash of the whole roll.
     let roll_hash = store.open_election(eid, "Ready to start").await.unwrap();
     assert_eq!(roll_hash.len(), 64);
 
@@ -1090,7 +1100,7 @@ async fn open_and_close_enforce_transitions_compute_r_and_freeze_roll() {
         .find(|p| p.id == p_sec)
         .unwrap()
         .registered_count;
-    assert_eq!((r_nat, r_dist, r_sec), (Some(3), Some(2), Some(1)));
+    assert_eq!((r_nat, r_dist, r_sec), (Some(2), Some(1), Some(1)));
 
     // Roll edits refused after open.
     let extra = roll::Voter {
@@ -1107,6 +1117,26 @@ async fn open_and_close_enforce_transitions_compute_r_and_freeze_roll() {
     assert!(matches!(
         store.add_roll_voter(eid, extra).await,
         Err(crate::StoreError::FrozenRoll)
+    ));
+
+    // Enrollment closed when voting opened: a late phone would vote without being counted in R.
+    let late = store
+        .find_voter_by_license(eid, "L2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        store
+            .enroll_device(
+                eid,
+                late.id,
+                "late-token",
+                "pin-hash",
+                "late phone",
+                Vec::new()
+            )
+            .await,
+        Err(crate::StoreError::ElectionState)
     ));
 
     // Close refused while a position session is open.
@@ -1140,6 +1170,106 @@ async fn open_and_close_enforce_transitions_compute_r_and_freeze_roll() {
         store.open_election(eid, "Reopen").await,
         Err(crate::StoreError::ElectionState)
     ));
+}
+
+/// Enrolls one device for each roll voter named by license number.
+pub(crate) async fn enroll_voters(store: &crate::Store, election: i64, licenses: &[&str]) {
+    for license in licenses {
+        let record = store
+            .find_voter_by_license(election, license)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .enroll_device(
+                election,
+                record.id,
+                &format!("test-token-{}", record.id),
+                "test-pin-hash",
+                "test phone",
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// Enrolls a device for every voter on the roll. Enrollment closes when voting
+/// opens and `R` counts enrolled voters, so fixtures call this before opening.
+pub(crate) async fn enroll_everyone(store: &crate::Store, election: i64) {
+    let licenses: Vec<String> = store
+        .roll_voters(election)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|voter| voter.license_number)
+        .collect();
+    let licenses: Vec<&str> = licenses.iter().map(String::as_str).collect();
+    enroll_voters(store, election, &licenses).await;
+}
+
+#[tokio::test]
+async fn opening_is_refused_while_an_enrollment_waits_for_approval() {
+    let (_dir, store) = open_temp().await;
+    store.create_district("North").await.unwrap();
+    store.create_section("North", "Alpha").await.unwrap();
+    let eid = store
+        .create_election("Approval", "2026-10-15", ElectionScope::National)
+        .await
+        .unwrap();
+    store.start_registration(eid).await.unwrap();
+    store
+        .create_position(
+            eid,
+            crate::PositionInput {
+                title: "Nat".into(),
+                scope: ElectionScope::National,
+                min_license_rank: None,
+                min_age: None,
+                max_age: None,
+                sex_rule: "any".into(),
+                s1_seconds: 60,
+                s2_seconds: 60,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .commit_roll(
+            eid,
+            vec![roll::Voter {
+                first_name: "A".into(),
+                middle_name: None,
+                last_name: "One".into(),
+                license_number: "L1".into(),
+                birth_date: "1990-01-01".into(),
+                sex: "M".into(),
+                district: "North".into(),
+                section: "Alpha".into(),
+                license_level: None,
+            }],
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    store
+        .import_election_public_key(eid, &[7u8; 32])
+        .await
+        .unwrap();
+    let mut settings = store.admin_settings().await.unwrap();
+    settings.approve_enrollments = true;
+    store.update_admin_settings(settings).await.unwrap();
+    enroll_voters(&store, eid, &["L1"]).await;
+
+    assert!(matches!(
+        store.open_election(eid, "Waiting").await,
+        Err(crate::StoreError::OpenRequirementsNotMet(_))
+    ));
+
+    let device_id = store.list_enrollments(eid).await.unwrap().rows[0].device_id;
+    store.approve_device(device_id).await.unwrap();
+    store.open_election(eid, "Approved").await.unwrap();
 }
 
 #[tokio::test]
@@ -1258,6 +1388,7 @@ async fn corrections_queue_high_risk_decisions_and_post_opening_r_invariant() {
         .import_election_public_key(eid, &[9u8; 32])
         .await
         .unwrap();
+    enroll_everyone(&store, eid).await;
     store.open_election(eid, "Open election").await.unwrap();
 
     // R for North is 1 at opening.

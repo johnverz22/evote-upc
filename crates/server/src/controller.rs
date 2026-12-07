@@ -1088,6 +1088,7 @@ mod tests {
             .import_election_public_key(election, &[7; 32])
             .await
             .unwrap();
+        crate::test_fixtures::enroll_unenrolled(store, election).await;
         store.open_election(election, "start").await.unwrap();
         positions
     }

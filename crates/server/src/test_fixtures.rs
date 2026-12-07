@@ -137,6 +137,34 @@ async fn open_fixture_position(store: &Store, eid: i64) -> (i64, Vec<i64>) {
     (position, nominee_ids)
 }
 
+/// Enrolls a device straight through the store for every roll voter who has no
+/// live one. Enrollment closes when voting opens and `R` counts enrolled voters
+/// only, so tests that open an election without going through the voter routes
+/// call this first.
+pub(crate) async fn enroll_unenrolled(store: &Store, election: i64) {
+    for voter in store.roll_voters(election).await.unwrap() {
+        let record = store
+            .find_voter_by_license(election, &voter.license_number)
+            .await
+            .unwrap()
+            .unwrap();
+        if store.has_live_device(record.id).await.unwrap() {
+            continue;
+        }
+        store
+            .enroll_device(
+                election,
+                record.id,
+                &format!("fixture-token-{}", record.id),
+                "fixture-pin-hash",
+                "fixture phone",
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+    }
+}
+
 /// A closed, tallied-inputs session: `choices.len()` voters each submitted one
 /// real ballot sealed to the fixture election key, the session was closed and
 /// the final batch committed. Nothing is tallied or published yet.
@@ -214,6 +242,26 @@ async fn voted_session(
             binary_hash: "b1".repeat(32),
         },
     );
+    // Enrollment closes when voting opens and `R` counts enrolled voters only,
+    // so every voter who votes enrolls first. The idle voter never enrolls: a
+    // revoked device would still count as "had a device" for R4.
+    let enrolled = count;
+    let mut devices = Vec::with_capacity(enrolled);
+    for spec in specs.iter().take(enrolled) {
+        devices.push(
+            harness
+                .enroll(
+                    &spec.voter.license_number,
+                    &spec.voter.birth_date,
+                    &spec.voter.first_name,
+                    &spec.voter.last_name,
+                    &spec.voter.sex,
+                    &spec.voter.section,
+                    spec.pin,
+                )
+                .await,
+        );
+    }
     let (position_id, nominee_ids) = open_fixture_position(&harness.store, eid).await;
     if let Some(identity) = &backup_identity {
         harness
@@ -240,17 +288,7 @@ async fn voted_session(
     let mut receipts = Vec::with_capacity(count);
     for (i, choice) in choices.iter().enumerate() {
         let spec = &specs[i];
-        let device = harness
-            .enroll(
-                &spec.voter.license_number,
-                &spec.voter.birth_date,
-                &spec.voter.first_name,
-                &spec.voter.last_name,
-                &spec.voter.sex,
-                &spec.voter.section,
-                spec.pin,
-            )
-            .await;
+        let device = devices[i].clone();
         let voter = harness.unlock(&device, spec.pin).await;
         let code = format!("{:032x}", i + 1);
         let session_u64 = u64::try_from(session_id).unwrap();

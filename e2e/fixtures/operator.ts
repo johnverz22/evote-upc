@@ -11,6 +11,7 @@ export interface SeedOptions {
   s2Seconds?: number;
   ballotDelayMaxSeconds?: number;
   approveEnrollments?: boolean;
+  /** Opens voting at the end of seeding. Off by default: enroll phones first, then call openElectionNow. */
   openElection?: boolean;
   confirmStartup?: boolean;
 }
@@ -44,6 +45,25 @@ async function postForm(
 }
 
 /**
+ * Opens voting through the operator route. Enrollment closes at open and the
+ * registered-voter count `R` counts enrolled voters only, so at least one phone
+ * must be enrolled (and none waiting for approval) before this call.
+ */
+export async function openElectionNow(
+  operatorPage: Page,
+  server: EvoteServer,
+  electionId: number
+): Promise<void> {
+  const baseUrl = server.baseUrl;
+  await operatorPage.goto(`${baseUrl}/operator/elections`);
+  const csrf = await getCsrfToken(operatorPage);
+  const openRes = await postForm(operatorPage, baseUrl, `/operator/elections/${electionId}/open`, csrf, {
+    reason: 'E2E test election opening',
+  });
+  expect([200, 302, 303]).toContain(openRes.status());
+}
+
+/**
  * Fast-path election setup through authenticated HTTP calls using the operator's
  * session cookie and CSRF token.
  */
@@ -59,7 +79,7 @@ export async function seedElection(
     s2Seconds = 10,
     ballotDelayMaxSeconds = 0,
     approveEnrollments = false,
-    openElection = true,
+    openElection = false,
     confirmStartup = true,
   } = opts;
 
