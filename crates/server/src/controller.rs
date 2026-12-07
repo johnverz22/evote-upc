@@ -12,6 +12,7 @@ use election_core::session::{self, Phase, SessionError, Stage};
 use store::{CloseTrigger, StartedSession, StartupReport, Store, StoreError};
 
 use crate::clock::Clocks;
+use crate::results::PublicResult;
 use crate::startup::{GateRefusal, StartupGate, StartupStatus};
 
 /// Wall and monotonic advances may differ by this much before it is a jump.
@@ -85,6 +86,9 @@ pub struct PublicInfo {
 pub struct LiveSnapshot {
     pub state: PublicState,
     pub info: Option<Arc<PublicInfo>>,
+    /// The latest published result (M7.5). Whether the public may see it now
+    /// is decided by `live::visible_result`.
+    pub result: Option<Arc<PublicResult>>,
 }
 
 /// Timer facts shared between the controller and the permits it hands out.
@@ -160,6 +164,8 @@ struct StateKey {
     stage: Option<Stage>,
     deadline: u64,
     delay: u32,
+    /// The session of the latest published result, so a publish bumps the version.
+    result: Option<i64>,
 }
 
 struct State {
@@ -168,6 +174,8 @@ struct State {
     version: u64,
     key: StateKey,
     delay: u32,
+    /// The latest published result, if any (M7.5).
+    result: Option<Arc<PublicResult>>,
     /// Carries the version to every subscriber (SSE streams) on each change.
     changed: watch::Sender<u64>,
 }
@@ -184,13 +192,16 @@ impl State {
                 stage: None,
                 deadline: 0,
                 delay: DEFAULT_BALLOT_DELAY_SECONDS,
+                result: None,
             },
             delay: DEFAULT_BALLOT_DELAY_SECONDS,
+            result: None,
             changed: watch::channel(0).0,
         }
     }
 
     fn refresh(&mut self, now_ms: u64) -> PublicState {
+        let result = self.result.as_ref().map(|r| r.session_id);
         let (key, remaining_ms) = match &self.active {
             None if self.last_closed.is_some() => {
                 let (position_id, stage, _) = self.last_closed.as_ref().expect("checked above");
@@ -201,6 +212,7 @@ impl State {
                         stage: Some(*stage),
                         deadline: 0,
                         delay: self.delay,
+                        result,
                     },
                     0,
                 )
@@ -212,6 +224,7 @@ impl State {
                     stage: None,
                     deadline: 0,
                     delay: self.delay,
+                    result,
                 },
                 0,
             ),
@@ -236,6 +249,7 @@ impl State {
                         stage: Some(active.stage),
                         deadline,
                         delay: self.delay,
+                        result,
                     },
                     remaining,
                 )
@@ -386,6 +400,7 @@ impl SessionController {
                 .as_ref()
                 .map(|active| active.info.clone())
                 .or_else(|| state.last_closed.as_ref().map(|(_, _, info)| info.clone())),
+            result: state.result.clone(),
         }
     }
 
@@ -394,6 +409,26 @@ impl SessionController {
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         lock(&self.inner.state).changed.subscribe()
+    }
+
+    /// Reads the latest published tally and puts it in the public state, so
+    /// the display and `GET /session/state` show it (M7.5). Call it after a
+    /// publish and at start-up. Only a published tally is ever read, and a
+    /// change of result bumps the version like any other public change.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error; the state then keeps its earlier result.
+    pub async fn refresh_result(&self) -> Result<(), StoreError> {
+        let latest = crate::results::load_all(&self.inner.store)
+            .await?
+            .pop()
+            .map(Arc::new);
+        let now = self.now_ms();
+        let mut state = lock(&self.inner.state);
+        state.result = latest;
+        state.refresh(now);
+        Ok(())
     }
 
     /// Reads `ballot_delay_max_seconds` and publishes it (decision 14). Call it
@@ -486,6 +521,7 @@ impl SessionController {
         detached(async move {
             let _guard = this.inner.transitions.lock().await;
             this.refresh_ballot_delay().await?;
+            this.refresh_result().await?;
             let newly_suspended = this.inner.store.suspend_all_sessions().await?;
             let record = this.inner.store.unfinished_session().await?;
             let waiting_session = match record {

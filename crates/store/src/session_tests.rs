@@ -4103,3 +4103,71 @@ async fn a_vacancy_needs_an_open_election() {
     assert_eq!(audit_len(&store).await, entries);
     assert_eq!(position_row(&store, facts.position_id).await.0, "elected");
 }
+
+// ---- M7.5 group 1: published results are the only public read ----------------
+
+#[tokio::test]
+async fn only_a_published_tally_is_a_published_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, facts) = tallied(dir.path()).await;
+    // Tallied but not published: nothing is public.
+    assert!(store.published_results().await.unwrap().is_empty());
+    let winner = facts.nominee_ids[0];
+    store
+        .publish_session(
+            session,
+            "counts match",
+            PublishDecision::Elected {
+                nominee_id: winner,
+                reason: "stage1_two_thirds",
+            },
+            SpoolState::EMPTY,
+        )
+        .await
+        .unwrap();
+    let results = store.published_results().await.unwrap();
+    assert_eq!(results.len(), 1);
+    let result = &results[0];
+    assert_eq!(result.session_id, session);
+    assert_eq!(result.position_id, facts.position_id);
+    assert_eq!(result.stage, Stage::One);
+    assert_eq!(result.counts_json, tally_write().counts_json);
+    assert_eq!(result.merkle_root, "ab".repeat(32));
+    assert_eq!(
+        result
+            .nominees
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>(),
+        facts.nominee_ids
+    );
+    let (id, name, rule) = result.winner.clone().expect("the session decided a winner");
+    assert_eq!(id, winner);
+    assert_eq!(rule, "stage1_two_thirds");
+    assert!(
+        result
+            .nominees
+            .iter()
+            .any(|(n, display)| *n == id && *display == name)
+    );
+    // The row carries counts and names only: no ballot, voter or key.
+    assert!(!format!("{result:?}").contains("signature"));
+}
+
+#[tokio::test]
+async fn a_stage_one_result_that_goes_to_review_has_no_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, _) = tallied(dir.path()).await;
+    store
+        .publish_session(
+            session,
+            "no two thirds",
+            PublishDecision::Top3Review,
+            SpoolState::EMPTY,
+        )
+        .await
+        .unwrap();
+    let results = store.published_results().await.unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].winner.is_none());
+}

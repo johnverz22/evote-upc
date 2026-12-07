@@ -234,7 +234,15 @@ pub(crate) async fn publish_submit(
         Err(response) => return response,
     };
     match publish(&state.store, session_id, reason).await {
-        Ok(()) => Redirect::to(&console).into_response(),
+        Ok(()) => {
+            // The result is public from this moment: tell the display and the
+            // polling endpoint. A failure here leaves the publish in place;
+            // the next start-up reads the result again.
+            if let Err(error) = state.controller.refresh_result().await {
+                tracing::warn!(%error, "published, but the public state could not be refreshed");
+            }
+            Redirect::to(&console).into_response()
+        }
         Err(PublishError::Blocked(_)) => {
             let here =
                 format!("/operator/elections/{election_id}/sessions/{session_id}/reconciliation");

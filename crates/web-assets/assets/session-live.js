@@ -13,6 +13,10 @@
   }
   var wantsBallot = root.getAttribute("data-ballot") === "1";
   var ballotLink = document.getElementById("ballot-link");
+  // Only the venue display has this block (M7.5). Its markup is rendered by the
+  // server, so a change of published result reloads the page instead of
+  // building markup here.
+  var resultBlock = document.getElementById("result-block");
 
   var MAX_DELAY_SECONDS = 20;
   var current = null;
@@ -91,6 +95,13 @@
     }
     current = state;
     receivedAt = performance.now();
+    if (resultBlock) {
+      var resultId = state.result ? String(state.result.id) : "";
+      if (resultId !== resultBlock.getAttribute("data-result-id")) {
+        window.location.reload();
+        return;
+      }
+    }
     var blocks = root.querySelectorAll("[data-phase]");
     for (var i = 0; i < blocks.length; i += 1) {
       blocks[i].hidden = blocks[i].getAttribute("data-phase") !== state.phase;

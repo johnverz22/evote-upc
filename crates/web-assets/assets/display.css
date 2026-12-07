@@ -6,3 +6,10 @@ body > main { max-width: none; margin: 0; padding: 2rem; }
 #session-live { font-size: clamp(1.8rem, 4vw, 4rem); }
 #session-live p { margin: .7em 0; }
 #session-live [data-field="countdown"] { font-variant-numeric: tabular-nums; }
+.result { margin: 1.5rem auto; max-width: 48rem; text-align: left; }
+.result h2 { margin: 0 0 .25rem; }
+.result-table { width: 100%; border-collapse: collapse; font-size: 1.1rem; }
+.result-table th, .result-table td { padding: .4rem .6rem; border-bottom: 1px solid #3a4756; text-align: left; }
+.result-table th:last-child, .result-table td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+.result-outcome { font-weight: bold; margin-top: .75rem; }
+.venue-display .result { font-size: clamp(1.2rem, 2.5vw, 2.4rem); }

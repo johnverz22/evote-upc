@@ -29,6 +29,7 @@ pub mod live;
 pub mod operator;
 mod publish;
 mod reconcile_route;
+pub mod results;
 #[cfg(test)]
 mod secrecy_tests;
 mod session;
@@ -333,6 +334,7 @@ fn router(state: AppState) -> Router {
 
     let voter_routes = Router::new()
         .route("/display", get(live::display_page))
+        .route("/results", get(results::results_page))
         .route("/session/events", get(live::events))
         .route("/session/state", get(live::state_json_response))
         .route("/", get(voter_web::voter_landing))

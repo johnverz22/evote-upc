@@ -25,6 +25,7 @@ use election_core::session::Stage;
 use crate::AppState;
 use crate::controller::{LiveSnapshot, PublicPhase};
 use crate::escape_html;
+use crate::results::{PublicResult, result_html, result_json};
 
 /// At most this many SSE streams at once; the next one gets 503 (decision 13).
 pub const MAX_SSE_STREAMS: usize = 1_500;
@@ -103,7 +104,7 @@ fn phase_name(phase: PublicPhase) -> &'static str {
     }
 }
 
-fn json_string(text: &str) -> String {
+pub(crate) fn json_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for c in text.chars() {
@@ -118,6 +119,27 @@ fn json_string(text: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// The published result the public may see right now (M7.5, decision 13):
+/// while no session is shown, or after a close, only the result of that very
+/// position and stage. Never a result for a session that is open or paused,
+/// and never one that is not published, because only published tallies reach
+/// the snapshot at all.
+#[must_use]
+pub fn visible_result(snapshot: &LiveSnapshot) -> Option<&PublicResult> {
+    let result = snapshot.result.as_deref()?;
+    let state = &snapshot.state;
+    match state.phase {
+        PublicPhase::Waiting => Some(result),
+        PublicPhase::Closed
+            if state.position_id == Some(result.position_id)
+                && state.stage == Some(result.stage) =>
+        {
+            Some(result)
+        }
+        _ => None,
+    }
 }
 
 /// The JSON that both the stream and the polling endpoint send. These are all
@@ -142,9 +164,11 @@ pub fn state_json(snapshot: &LiveSnapshot) -> String {
         (Some(info), phase) if phase != PublicPhase::Waiting => json_string(&info.election),
         _ => "null".to_owned(),
     };
+    let result = visible_result(snapshot).map_or_else(|| "null".to_owned(), result_json);
     format!(
         "{{\"version\":{},\"phase\":\"{}\",\"election\":{election},\"position_title\":{title},\"department\":{department},\
-         \"scope\":{scope},\"stage\":{stage},\"remaining_ms\":{},\"ballot_delay_max_seconds\":{}}}",
+         \"scope\":{scope},\"stage\":{stage},\"remaining_ms\":{},\"ballot_delay_max_seconds\":{},\
+         \"result\":{result}}}",
         state.version,
         phase_name(state.phase),
         state.remaining_ms,
@@ -177,8 +201,14 @@ pub(crate) async fn display_page(State(state): State<AppState>) -> Response {
         .as_ref()
         .map_or_else(String::new, |i| escape_html(&i.election));
     let live = live_block(&snapshot, false);
+    // Server-rendered; the script reloads the page when this id changes.
+    let (result_id, result) = visible_result(&snapshot).map_or_else(
+        || (String::new(), String::new()),
+        |r| (r.session_id.to_string(), result_html(r)),
+    );
     let body = format!(
-        "<link rel=\"stylesheet\" href=\"/assets/display.css\"><div class=\"venue-display\"><h1 data-field=\"election\">{election}</h1>{live}</div>"
+        "<link rel=\"stylesheet\" href=\"/assets/display.css\"><div class=\"venue-display\"><h1 data-field=\"election\">{election}</h1>{live}\
+         <div id=\"result-block\" data-result-id=\"{result_id}\">{result}</div></div>"
     );
     no_store(crate::web::page("Venue display", &body))
 }
@@ -352,7 +382,7 @@ mod tests {
         let mut stream = response.into_body().into_data_stream();
         let first = next_event(&mut stream).await;
         let waiting = "{\"version\":0,\"phase\":\"waiting\",\"election\":null,\"position_title\":null,\"department\":null,\
-                       \"scope\":null,\"stage\":null,\"remaining_ms\":0,\"ballot_delay_max_seconds\":20}";
+                       \"scope\":null,\"stage\":null,\"remaining_ms\":0,\"ballot_delay_max_seconds\":20,\"result\":null}";
         assert_eq!(first, waiting);
 
         let (status, polled) = fetch(&f, "/session/state").await;
@@ -373,7 +403,7 @@ mod tests {
         assert_eq!(pushed, polled);
         let open = "{\"version\":1,\"phase\":\"open\",\"election\":\"Test\",\"position_title\":\"Position 0\",\"department\":\"Board\",\
                     \"scope\":\"All registered voters\",\"stage\":1,\"remaining_ms\":59000,\
-                    \"ballot_delay_max_seconds\":20}";
+                    \"ballot_delay_max_seconds\":20,\"result\":null}";
         // The payload is an exact allow-list: nothing else (no R, turnout,
         // nominees or voter data) can be in it.
         assert_eq!(pushed, open);

@@ -100,6 +100,29 @@ pub struct StoredTally {
     pub published: bool,
 }
 
+/// One published tally with the names a results page needs (M7.5, decision
+/// 13). Only published, unvoided sessions appear. Counts, never a ballot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublishedResult {
+    pub session_id: i64,
+    pub position_id: i64,
+    pub election_id: i64,
+    pub election_name: String,
+    pub position_title: String,
+    pub department: String,
+    pub stage: Stage,
+    /// The stored counts: nominee id to votes, plus `abstain` and `invalid`.
+    pub counts_json: String,
+    /// The Merkle root of this session's sealed ballots.
+    pub merkle_root: String,
+    pub published_at: String,
+    /// The position's nominees in id order, as `(id, display name)`.
+    pub nominees: Vec<(i64, String)>,
+    /// The winner this session decided, if it did: stage 1 at two thirds or a
+    /// stage 2 plurality or tie decision. `(nominee id, name, rule)`.
+    pub winner: Option<(i64, String, String)>,
+}
+
 /// What the spool holds for a session at close. Until the batch writer and
 /// spool exist (M6.6) callers pass [`SpoolState::EMPTY`]; R2 then passes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1309,6 +1332,101 @@ impl Store {
                 published: published_at.is_some(),
             },
         ))
+    }
+
+    /// Every published tally, oldest first (publication time, then session id).
+    /// A tally that is not published, or whose session was voided, is never
+    /// listed: this is the only read behind the public results.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database cannot be read.
+    pub async fn published_results(&self) -> Result<Vec<PublishedResult>, StoreError> {
+        // session, position, election, stage, counts, root, published_at,
+        // position title, department, election name, elected nominee, reason
+        type Row = (
+            i64,
+            i64,
+            i64,
+            i64,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<i64>,
+            Option<String>,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT s.id, s.position_id, p.election_id, s.stage, t.counts, t.merkle_root,
+                    t.published_at, p.title, d.name, e.name, p.elected_nominee_id, p.elected_reason
+             FROM tallies t
+             JOIN position_sessions s ON s.id = t.position_session_id
+             JOIN positions p ON p.id = s.position_id
+             JOIN departments d ON d.id = p.department_id
+             JOIN elections e ON e.id = p.election_id
+             WHERE t.published_at IS NOT NULL AND s.voided_at IS NULL
+             ORDER BY t.published_at, s.id",
+        )
+        .fetch_all(&self.main_read)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (
+            session_id,
+            position_id,
+            election_id,
+            stage,
+            counts_json,
+            merkle_root,
+            published_at,
+            position_title,
+            department,
+            election_name,
+            elected,
+            reason,
+        ) in rows
+        {
+            let stage = Stage::from_number(stage).ok_or_else(|| StoreError::StartupCheck {
+                check: "published results",
+                detail: format!("session {session_id} has stage {stage}"),
+            })?;
+            let nominees: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT id, display_name FROM nominees WHERE position_id = ? ORDER BY id",
+            )
+            .bind(position_id)
+            .fetch_all(&self.main_read)
+            .await?;
+            // The position holds one winner. It belongs to this session only
+            // when the rule that recorded it is this stage's own.
+            let winner = match (elected, reason) {
+                (Some(id), Some(rule))
+                    if (stage == Stage::One && rule == "stage1_two_thirds")
+                        || (stage == Stage::Two && rule.starts_with("stage2_")) =>
+                {
+                    nominees
+                        .iter()
+                        .find(|(nominee, _)| *nominee == id)
+                        .map(|(_, name)| (id, name.clone(), rule))
+                }
+                _ => None,
+            };
+            out.push(PublishedResult {
+                session_id,
+                position_id,
+                election_id,
+                election_name,
+                position_title,
+                department,
+                stage,
+                counts_json,
+                merkle_root,
+                published_at,
+                nominees,
+                winner,
+            });
+        }
+        Ok(out)
     }
 
     /// Records participation for a group of submits in one transaction and
