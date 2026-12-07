@@ -76,7 +76,6 @@ pub struct PublicState {
 pub struct PublicInfo {
     pub election: String,
     pub title: String,
-    pub department: String,
     /// Who may vote, in words.
     pub scope: String,
 }
@@ -300,7 +299,6 @@ async fn load_info(store: &Store, election_id: i64, position_id: i64) -> Arc<Pub
             p.scope_section.as_deref(),
         ),
         title: p.title,
-        department: p.department_name,
     }))
 }
 
@@ -1038,7 +1036,6 @@ mod tests {
     async fn two_positions(store: &Store) -> [i64; 2] {
         store.create_district("North").await.unwrap();
         store.create_section("North", "Alpha").await.unwrap();
-        let department = store.create_department("Board").await.unwrap();
         let election = store
             .create_election("Test", "2026-12-06", ElectionScope::National)
             .await
@@ -1050,7 +1047,6 @@ mod tests {
                 .create_position(
                     election,
                     store::PositionInput {
-                        department_id: department,
                         title: format!("Position {index}"),
                         scope: ElectionScope::National,
                         min_license_rank: None,

@@ -111,7 +111,6 @@
         setText("election", state.election);
       }
       setText("title", state.position_title);
-      setText("department", state.department);
       setText("scope", state.scope);
       setText("stage", String(state.stage));
     }

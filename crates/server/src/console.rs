@@ -361,7 +361,6 @@ pub(crate) mod tests {
             .unwrap();
         store.create_district("North").await.unwrap();
         store.create_section("North", "Alpha").await.unwrap();
-        let department = store.create_department("Board").await.unwrap();
         let election = store
             .create_election("Test", "2026-12-06", ElectionScope::National)
             .await
@@ -373,7 +372,6 @@ pub(crate) mod tests {
                 .create_position(
                     election,
                     PositionInput {
-                        department_id: department,
                         title: format!("Position {index}"),
                         scope: ElectionScope::National,
                         min_license_rank: None,

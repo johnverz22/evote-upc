@@ -18,9 +18,6 @@ pub struct PositionId(pub u64);
 pub struct NomineeId(pub u64);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct DepartmentId(pub u64);
-
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ElectionId(pub u64);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -314,7 +311,6 @@ impl Nominee {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Position {
     pub id: PositionId,
-    pub department_id: DepartmentId,
     pub title: String,
     pub scope: Scope,
     pub election_date: CivilDate,

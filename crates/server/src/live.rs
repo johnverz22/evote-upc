@@ -147,13 +147,11 @@ pub fn visible_result(snapshot: &LiveSnapshot) -> Option<&PublicResult> {
 #[must_use]
 pub fn state_json(snapshot: &LiveSnapshot) -> String {
     let state = &snapshot.state;
-    let (title, department, scope) = match (&snapshot.info, state.phase) {
-        (Some(info), phase) if phase != PublicPhase::Waiting => (
-            json_string(&info.title),
-            json_string(&info.department),
-            json_string(&info.scope),
-        ),
-        _ => ("null".to_owned(), "null".to_owned(), "null".to_owned()),
+    let (title, scope) = match (&snapshot.info, state.phase) {
+        (Some(info), phase) if phase != PublicPhase::Waiting => {
+            (json_string(&info.title), json_string(&info.scope))
+        }
+        _ => ("null".to_owned(), "null".to_owned()),
     };
     let stage = match (state.stage, state.phase) {
         (Some(Stage::One), phase) if phase != PublicPhase::Waiting => "1",
@@ -166,7 +164,7 @@ pub fn state_json(snapshot: &LiveSnapshot) -> String {
     };
     let result = visible_result(snapshot).map_or_else(|| "null".to_owned(), result_json);
     format!(
-        "{{\"version\":{},\"phase\":\"{}\",\"election\":{election},\"position_title\":{title},\"department\":{department},\
+        "{{\"version\":{},\"phase\":\"{}\",\"election\":{election},\"position_title\":{title},\
          \"scope\":{scope},\"stage\":{stage},\"remaining_ms\":{},\"ballot_delay_max_seconds\":{},\
          \"result\":{result}}}",
         state.version,
@@ -250,15 +248,9 @@ pub(crate) async fn events(State(state): State<AppState>) -> Response {
 #[must_use]
 pub fn live_block(snapshot: &LiveSnapshot, ballot_link: bool) -> String {
     let phase = snapshot.state.phase;
-    let (title, department, scope) = snapshot.info.as_ref().map_or_else(
-        || (String::new(), String::new(), String::new()),
-        |info| {
-            (
-                escape_html(&info.title),
-                escape_html(&info.department),
-                escape_html(&info.scope),
-            )
-        },
+    let (title, scope) = snapshot.info.as_ref().map_or_else(
+        || (String::new(), String::new()),
+        |info| (escape_html(&info.title), escape_html(&info.scope)),
     );
     let stage = match snapshot.state.stage {
         Some(Stage::Two) => 2,
@@ -278,8 +270,7 @@ pub fn live_block(snapshot: &LiveSnapshot, ballot_link: bool) -> String {
         format!("<section data-phase=\"{name}\"{hidden}>{body}</section>")
     };
     let announcement = format!(
-        "<p><strong data-field=\"title\">{title}</strong> \
-         (<span data-field=\"department\">{department}</span>), stage \
+        "<p><strong data-field=\"title\">{title}</strong>, stage \
          <span data-field=\"stage\">{stage}</span></p>\
          <p>Who may vote: <span data-field=\"scope\">{scope}</span></p>"
     );
@@ -383,7 +374,7 @@ mod tests {
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let mut stream = response.into_body().into_data_stream();
         let first = next_event(&mut stream).await;
-        let waiting = "{\"version\":0,\"phase\":\"waiting\",\"election\":null,\"position_title\":null,\"department\":null,\
+        let waiting = "{\"version\":0,\"phase\":\"waiting\",\"election\":null,\"position_title\":null,\
                        \"scope\":null,\"stage\":null,\"remaining_ms\":0,\"ballot_delay_max_seconds\":20,\"result\":null}";
         assert_eq!(first, waiting);
 
@@ -403,7 +394,7 @@ mod tests {
         let pushed = next_event(&mut late).await;
         let (_, polled) = fetch(&f, "/session/state").await;
         assert_eq!(pushed, polled);
-        let open = "{\"version\":1,\"phase\":\"open\",\"election\":\"Test\",\"position_title\":\"Position 0\",\"department\":\"Board\",\
+        let open = "{\"version\":1,\"phase\":\"open\",\"election\":\"Test\",\"position_title\":\"Position 0\",\
                     \"scope\":\"All registered voters\",\"stage\":1,\"remaining_ms\":59000,\
                     \"ballot_delay_max_seconds\":20,\"result\":null}";
         // The payload is an exact allow-list: nothing else (no R, turnout,

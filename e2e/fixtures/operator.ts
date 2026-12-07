@@ -84,12 +84,6 @@ export async function seedElection(
   const sRes = await postForm(operatorPage, baseUrl, '/operator/settings', csrf, settingsForm);
   expect([200, 302, 303]).toContain(sRes.status());
 
-  // Create department
-  const dRes = await postForm(operatorPage, baseUrl, '/operator/departments', csrf, {
-    name: 'Board',
-  });
-  expect([200, 302, 303]).toContain(dRes.status());
-
   // Create election
   const eRes = await postForm(operatorPage, baseUrl, '/operator/elections', csrf, {
     name: 'Test General Election',
@@ -165,17 +159,12 @@ export async function seedElection(
 
   // Create position
   await operatorPage.goto(`${baseUrl}/operator/elections/${electionId}/positions`);
-  const deptValue = await operatorPage
-    .locator('select[name="department_id"] option')
-    .last()
-    .getAttribute('value');
   const pRes = await postForm(
     operatorPage,
     baseUrl,
     `/operator/elections/${electionId}/positions`,
     csrf,
     {
-      department_id: deptValue || '1',
       title: 'President',
       scope: 'national',
       district: '',

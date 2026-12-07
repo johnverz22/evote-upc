@@ -37,7 +37,6 @@ pub struct PrintStage {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PrintPosition {
     pub title: String,
-    pub department: String,
     /// Published stages, oldest first; empty means "not published".
     pub stages: Vec<PrintStage>,
     /// Vacancy lines, oldest first.
@@ -82,9 +81,8 @@ pub fn render_print(facts: &PrintFacts) -> String {
     );
     for position in &facts.positions {
         out.push_str(&format!(
-            "<section class=\"position\"><h2>{} ({})</h2>",
-            escape_html(&position.title),
-            escape_html(&position.department)
+            "<section class=\"position\"><h2>{}</h2>",
+            escape_html(&position.title)
         ));
         if position.stages.is_empty() {
             out.push_str("<p>Not published.</p>");
@@ -192,7 +190,6 @@ fn print_position(position: &PrintPositionFacts) -> PrintPosition {
         .collect();
     PrintPosition {
         title: position.title.clone(),
-        department: position.department.clone(),
         stages,
         vacancy_history: position
             .vacancies
@@ -271,7 +268,6 @@ mod tests {
             election_name: "Test election".to_owned(),
             positions: vec![PrintPosition {
                 title: "President".to_owned(),
-                department: "Board".to_owned(),
                 stages: vec![PrintStage {
                     stage: Stage::One,
                     rows: vec![("Ben".to_owned(), 5), ("Ana".to_owned(), 2)],

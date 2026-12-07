@@ -16,7 +16,6 @@ async fn raw(dir: &Path) -> SqliteConnection {
 async fn open_election(store: &Store) -> (i64, [i64; 3]) {
     store.create_district("North").await.unwrap();
     store.create_section("North", "Alpha").await.unwrap();
-    let department = store.create_department("Board").await.unwrap();
     let election = store
         .create_election("Test", "2026-12-06", ElectionScope::National)
         .await
@@ -28,7 +27,6 @@ async fn open_election(store: &Store) -> (i64, [i64; 3]) {
             .create_position(
                 election,
                 PositionInput {
-                    department_id: department,
                     title: format!("Position {index}"),
                     scope: ElectionScope::National,
                     min_license_rank: None,
@@ -655,7 +653,6 @@ mod submit {
     async fn election_with_voters(store: &Store, voters: usize) -> (i64, Vec<i64>) {
         store.create_district("North").await.unwrap();
         store.create_section("North", "Alpha").await.unwrap();
-        let department = store.create_department("Board").await.unwrap();
         let election = store
             .create_election("Test", "2026-12-06", ElectionScope::National)
             .await
@@ -665,7 +662,6 @@ mod submit {
             .create_position(
                 election,
                 PositionInput {
-                    department_id: department,
                     title: "President".into(),
                     scope: ElectionScope::National,
                     min_license_rank: None,
@@ -2897,7 +2893,6 @@ async fn north_scoped_session(dir: &Path) -> (Store, i64) {
     store.create_section("North", "Alpha").await.unwrap();
     store.create_district("South").await.unwrap();
     store.create_section("South", "Alpha").await.unwrap();
-    let department = store.create_department("Board").await.unwrap();
     let election = store
         .create_election("Test", "2026-12-06", ElectionScope::National)
         .await
@@ -2907,7 +2902,6 @@ async fn north_scoped_session(dir: &Path) -> (Store, i64) {
         .create_position(
             election,
             PositionInput {
-                department_id: department,
                 title: "North seat".into(),
                 scope: ElectionScope::District("North".into()),
                 min_license_rank: None,
@@ -3919,7 +3913,6 @@ async fn a_vacancy_vacates_the_seat_and_opens_a_linked_round_without_the_holder(
     let new_row = after.iter().find(|p| p.id == replacement).unwrap();
     assert_eq!(new_row.state, "ready");
     assert_eq!(new_row.title, format!("{}, round 2", original_row.title));
-    assert_eq!(new_row.department_id, original_row.department_id);
     assert_eq!(new_row.scope_kind, original_row.scope_kind);
     assert_eq!(new_row.s1_seconds, original_row.s1_seconds);
     assert_eq!(new_row.s2_seconds, original_row.s2_seconds);
@@ -4174,12 +4167,11 @@ async fn a_stage_one_result_that_goes_to_review_has_no_winner() {
 
 // ---- M7.5 group 1: the operator results overview ---------------------------
 
-async fn extra_position(store: &Store, election: i64, department: i64, title: &str) -> i64 {
+async fn extra_position(store: &Store, election: i64, title: &str) -> i64 {
     let id = store
         .create_position(
             election,
             PositionInput {
-                department_id: department,
                 title: title.into(),
                 scope: ElectionScope::National,
                 min_license_rank: None,
@@ -4209,8 +4201,7 @@ async fn the_results_overview_marks_every_session_state() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     let (election, [first, second, _]) = open_election(&store).await;
-    let department = store.create_department("Extra").await.unwrap();
-    let voided_pos = extra_position(&store, election, department, "Voided").await;
+    let voided_pos = extra_position(&store, election, "Voided").await;
 
     // Voided while open: the position is finished, so the next start is legal.
     let voided = store

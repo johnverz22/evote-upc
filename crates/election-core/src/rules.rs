@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use thiserror::Error;
 
 use crate::domain::{
-    CivilDate, DepartmentId, NomineeId, NomineeRules, Position, PositionId, Scope, VoterAttributes,
+    CivilDate, NomineeId, NomineeRules, Position, PositionId, Scope, VoterAttributes,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -804,7 +804,6 @@ pub fn create_vacancy(
         .unwrap_or(&position.title);
     let replacement = Position {
         id: replacement_id,
-        department_id: position.department_id,
         title: format!("{base_title}, round {round}"),
         scope: position.scope,
         election_date: position.election_date,
@@ -840,7 +839,6 @@ pub fn eligible_to_vote(
 
 pub fn replacement_position(
     id: PositionId,
-    department_id: DepartmentId,
     title: String,
     scope: Scope,
     nominee_rules: NomineeRules,
@@ -848,7 +846,6 @@ pub fn replacement_position(
 ) -> Position {
     Position {
         id,
-        department_id,
         title,
         scope,
         election_date,
@@ -981,7 +978,7 @@ impl EventFlow<EventOpen> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{CivilDate, DepartmentId, DistrictId, NomineeId, PositionId};
+    use crate::domain::{CivilDate, DistrictId, NomineeId, PositionId};
     use proptest::prelude::*;
 
     fn id(raw: u64) -> NomineeId {
@@ -991,7 +988,6 @@ mod tests {
     fn position() -> Position {
         Position {
             id: PositionId(1),
-            department_id: DepartmentId(7),
             title: "President".into(),
             scope: Scope::District(DistrictId(3)),
             election_date: CivilDate::new(2026, 12, 4).unwrap(),

@@ -1,9 +1,7 @@
 //! Position session transitions. Each command is one transaction with its
 //! state change and its audit entry.
 
-use election_core::domain::{
-    CivilDate, DepartmentId, NomineeRules, Position as CorePosition, PositionId,
-};
+use election_core::domain::{CivilDate, NomineeRules, Position as CorePosition, PositionId};
 use election_core::rules::{PositionAction, PositionState, VacancyError, create_vacancy};
 use election_core::session::{self, Stage};
 use sqlx::{Connection, SqliteConnection};
@@ -949,7 +947,6 @@ struct VacatedRow {
     election_id: i64,
     election_status: String,
     election_date: String,
-    department_id: i64,
     title: String,
     scope_kind: String,
     scope_district_id: Option<i64>,
@@ -994,7 +991,7 @@ async fn vacate(
     let mut tx = conn.begin().await?;
     let row: Option<VacatedRow> = sqlx::query_as(
         "SELECT p.election_id, e.status AS election_status, e.date AS election_date,
-                p.department_id, p.title, p.scope_kind, p.scope_district_id,
+                p.title, p.scope_kind, p.scope_district_id,
                 p.scope_section_id, p.state, p.round, p.sort_order, p.elected_nominee_id
          FROM positions p JOIN elections e ON e.id = p.election_id
          WHERE p.id = ?",
@@ -1019,7 +1016,6 @@ async fn vacate(
     };
     let original = CorePosition {
         id: PositionId(id_of(position_id)?),
-        department_id: DepartmentId(id_of(row.department_id)?),
         title: row.title.clone(),
         scope: super::to_core_scope(&row.scope_kind, row.scope_district_id, row.scope_section_id)?,
         election_date: civil_date(&row.election_date)?,
@@ -1069,13 +1065,13 @@ async fn vacate(
     .await?;
     let (replacement_id,): (i64,) = sqlx::query_as(
         "INSERT INTO positions (
-            election_id, department_id, title, sort_order,
+            election_id, title, sort_order,
             scope_kind, scope_district_id, scope_section_id,
             min_license_rank, min_age, max_age, sex_rule,
             s1_seconds, s2_seconds, state, registered_count,
             vacated_from_id, round
          )
-         SELECT election_id, department_id, ?, ?,
+         SELECT election_id, ?, ?,
                 scope_kind, scope_district_id, scope_section_id,
                 min_license_rank, min_age, max_age, sex_rule,
                 s1_seconds, s2_seconds, ?, registered_count,

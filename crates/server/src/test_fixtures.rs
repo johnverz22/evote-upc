@@ -95,12 +95,10 @@ async fn seed_fixture_store(voters: usize) -> (tempfile::TempDir, Store, i64, Ve
 /// with two outside nominees. Mirrors `open_with_position`, but seals to the
 /// fixture election key so the fixture passphrase can count the ballots.
 async fn open_fixture_position(store: &Store, eid: i64) -> (i64, Vec<i64>) {
-    let department = store.create_department("Fixture board").await.unwrap();
     let position = store
         .create_position(
             eid,
             PositionInput {
-                department_id: department,
                 title: "Fixture position".into(),
                 scope: ElectionScope::National,
                 min_license_rank: None,

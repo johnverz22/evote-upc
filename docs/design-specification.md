@@ -36,7 +36,7 @@ One person, the Operator, holds every duty: setup, the roll, session control, ap
 
 | Role | Count | Can | Cannot |
 | --- | --- | --- | --- |
-| Operator | 1 | Set up the election, departments, positions and nominees; keep the license levels; load and edit the roll before opening, from an Excel or CSV file or the reception form; approve voter corrections; open the election; start, close, extend and void sessions; approve the top 3; break ties; vacate a position; publish and print results; run the server, network and backups | See choices before the tally (ballots are sealed); edit records after close; change the roll after opening except through approved corrections |
+| Operator | 1 | Set up the election, positions and nominees; keep the license levels; load and edit the roll before opening, from an Excel or CSV file or the reception form; approve voter corrections; open the election; start, close, extend and void sessions; approve the top 3; break ties; vacate a position; publish and print results; run the server, network and backups | See choices before the tally (ballots are sealed); edit records after close; change the roll after opening except through approved corrections |
 | Voter | Many | Match the roll, confirm or correct their record, set a PIN, vote in open sessions for positions in their scope, get a receipt, check inclusion | See other votes or results before publication; revoke or re-enroll their own phone |
 | Observer | 0 or more, usually none | Read-only audit view | Change anything |
 
@@ -45,13 +45,12 @@ One person, the Operator, holds every duty: setup, the roll, session control, ap
 An election moves through four states: **Draft** (setup), **Registration** (the roll is final and phones are credentialed), **Open** (sessions run), and **Closed**. Opening the election freezes the voter roll and records its hash, and fixes the registered-voter count of every position.
 
 - **Event scope.** An event is national (all districts), district (all sections of one district) or section (one section).
-- **Departments.** Positions are grouped into departments (Youth, Men's, Women's and so on), which the Operator sets up. A department is not a voter attribute.
-- **Positions.** An election has many positions. Each belongs to a department and has a title, a scope, nominee rules and a duration for each stage. The Operator creates and edits positions before the event and may add them while it runs. Every position has exactly one seat; a second seat means a second position.
+- **Positions.** An election has many positions. Each has a title (the department is typed into it, for example "Youth, President"), a scope, nominee rules and a duration for each stage. The Operator creates and edits positions before the event and may add them while it runs. Every position has exactly one seat; a second seat means a second position.
 - **Position scope.** A position is national, district or section, inside the event's scope. Only roll voters inside the position's scope vote on it: for "Section 4 Presbyter" the voters must come from Section 4. The registered-voter count R of a position is exactly those voters.
 - **Nominee rules.** All optional and advisory: a minimum license level from a managed list (empty means a license is not required), a minimum and maximum age as of the election date, and a sex rule (any, female only or male only).
-- **Nominees.** A nominee is a roll voter or an outside person entered by name, for example a non-licensed minister standing for a department office. The Operator can nominate anyone, and types a reason when a roll voter does not meet the rules or the nominee is an outside person. Outside nominees never vote.
+- **Nominees.** A nominee is a roll voter or an outside person entered by name, for example a non-licensed minister standing for a ministry office. The Operator can nominate anyone, and types a reason when a roll voter does not meet the rules or the nominee is an outside person. Outside nominees never vote.
 - **Order.** Positions run in any order, one position session at a time.
-- **Vacancy.** During an open election the Operator can vacate an elected position. The original result is kept and marked vacated, and a new linked position with the same department, scope and rules is created for another vote. The previous holder is excluded by default.
+- **Vacancy.** During an open election the Operator can vacate an elected position. The original result is kept and marked vacated, and a new linked position with the same scope and rules is created for another vote. The previous holder is excluded by default.
 - **Unopposed.** If exactly one nominee stands, that nominee wins by default. No session runs, and the audit log records the result with the reason.
 - **No nominee.** The position cannot run until a nominee is added.
 
@@ -94,7 +93,7 @@ A position is created in Draft and becomes Ready when the Operator finalizes its
 
 **Timed sessions.** The Operator starts a session with a duration, pre-filled from the position's default for that stage and editable at the start. The server's monotonic clock is authoritative (the deadline rule is in section 15). The session closes by itself at the deadline, or sooner when the Operator closes it. The Operator may extend a running session, which is logged and visible to voters. A closed session cannot be reopened. A flawed session can only be voided and re-run, and the position returns to Ready; a voided session's records are kept and flagged.
 
-**Vacancy.** During an open election the Operator can vacate an elected position, with a reason and a fresh TOTP code. The original result is kept and marked vacated. A new position linked to it is created in Ready with the same department, scope and rules, and is voted on like any other. The previous holder is excluded from its nominees unless the Operator allows them. A position can be vacated more than once.
+**Vacancy.** During an open election the Operator can vacate an elected position, with a reason and a fresh TOTP code. The original result is kept and marked vacated. A new position linked to it is created in Ready with the same scope and rules, and is voted on like any other. The previous holder is excluded from its nominees unless the Operator allows them. A position can be vacated more than once.
 
 **Results.** Choices stay hidden during voting, and the Operator sees turnout only. When a session closes and passes reconciliation (section 10), the Operator reviews and publishes the tally. It then shows live on the Operator screen and the venue display page, and is printed after the event.
 
@@ -215,11 +214,10 @@ Eighteen tables live in `main.db` and one in `ballots.db`. A durable spool file 
 | `districts` | main | id, name |
 | `sections` | main | id, district\_id, name |
 | `license_levels` | main | id, name, rank |
-| `departments` | main | id, name, sort\_order |
 | `elections` | main | id, name, date, public\_key, status, scope\_kind, scope\_district\_id, scope\_section\_id, roll\_hash |
 | `voters` | main | id, election\_id, first\_name, middle\_name, last\_name, license\_number (unique per election), birth\_date, sex, district\_id, section\_id, license\_level\_id (nullable) |
 | `voter_corrections` | main | id, voter\_id, field, old\_value, new\_value, status, decided\_at. Append-only |
-| `positions` | main | id, election\_id, department\_id, title, sort\_order, scope\_kind, scope\_district\_id, scope\_section\_id, min\_license\_rank (nullable), min\_age, max\_age, sex\_rule, s1\_seconds, s2\_seconds, state, registered\_count (R), vacated\_from\_id, round |
+| `positions` | main | id, election\_id, title, sort\_order, scope\_kind, scope\_district\_id, scope\_section\_id, min\_license\_rank (nullable), min\_age, max\_age, sex\_rule, s1\_seconds, s2\_seconds, state, registered\_count (R), vacated\_from\_id, round |
 | `vacancies` | main | id, position\_id, holder\_nominee\_id, reason, created\_at |
 | `nominees` | main | id, position\_id, voter\_id (nullable), display\_name, outside\_person, qualified, qualification\_reason, exception\_reason |
 | `devices` | main | id, election\_id, voter\_id, token\_hash, pin\_hash, failed\_attempts, locked\_at, enrolled\_at, status (active, pending\_approval, revoked), revoked\_reason |
@@ -388,7 +386,7 @@ The main controls are sealed ballots, a device-plus-PIN login, append-only recor
 ## 17. Operator functions
 
 - **Election control:** move the election from Draft to Registration to Open to Closed. The roll and each position's registered-voter count freeze at Open.
-- **Reference data:** districts, sections, license levels and departments, each with its own management page.
+- **Reference data:** districts, sections, license levels, each with its own management page.
 - **Position manager:** create, edit and order positions, and set scope and nominee rules.
 - **Nominee manager:** roll voters with their qualification reasons, outside people, and exceptions with a typed reason.
 - **Voter roll:** Excel or CSV import with validation, duplicate rejection and a preview, the reception form, and export.
@@ -454,7 +452,7 @@ The software build order, with a test checkpoint per milestone, is in the separa
 - [ ] Prepare the reception: the roll file or form entries, and the people who help voters enroll phones at the busiest time.
 - [ ] Decide the server-on hours, since the reception and re-enrollment run only while the server is on.
 - [ ] If HTTPS is wanted: get a domain or free subdomain and a certificate inside the 90-day window.
-- [ ] Set up license levels, districts, sections and departments, and load the roll.
+- [ ] Set up license levels, districts and sections, and load the roll.
 
 **Deferred beyond this release**
 

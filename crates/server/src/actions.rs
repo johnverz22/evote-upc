@@ -380,7 +380,7 @@ pub(crate) async fn vacate_page(
             "<h1>Vacate {}</h1>\
              <p>The seat is declared empty. This position keeps its result and is marked \
              vacated. A new round of the same position is created for stage 1, \
-             with the same department, scope, rules and number of registered voters. The \
+             with the same title, scope, rules and number of registered voters. The \
              nominees are copied, except the previous holder.</p>\
              <p>This needs a reason and is recorded.</p>\
              <form method=post action=\"{here}\">\

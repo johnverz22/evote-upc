@@ -74,8 +74,8 @@ Order of work: M3.1 (sign-in, then step-up), M3.4, M3.5, M3.3 with M3.7 together
 - [x] M3.3b Admin settings page: default stage durations (initially 60 s) and "approve enrollments"
   - [x] Page reading and writing the `settings` rows; durations are whole seconds between 10 and 3600; each change audited; no step-up needed
 - [x] M3.4 Departments and positions with scope, rules, durations and order
-  - [x] Departments page: create, rename, reorder; a department with positions cannot be removed
-  - [x] Positions page: title, department, scope, nominee rules (minimum license level, age range, sex rule), stage durations pre-filled from the admin defaults, order
+  - [x] Departments page: create, rename, reorder; a department with positions cannot be removed (removed again in migration 0008; see docs/ui-revision-plan.md)
+  - [x] Positions page: title (department typed into it), scope, nominee rules (minimum license level, age range, sex rule), stage durations pre-filled from the admin defaults, order
   - [x] Scope validated inside the event scope with `position_is_in_event_scope`; minimum age above maximum refused
   - [x] Positions start `draft` and become `ready` when nominees are final; while open, positions can be added and reordered but not edited once a session has started
   - [x] Tests: scope validation, bad rules, reordering, a section position inside a national event

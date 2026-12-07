@@ -31,8 +31,6 @@ pub enum StoreError {
     InvalidReference(String),
     #[error("license level is in use")]
     LicenseLevelInUse,
-    #[error("department has positions and cannot be removed")]
-    DepartmentInUse,
     #[error("position scope lies outside the event scope")]
     PositionOutOfScope,
     #[error("invalid position rule: {0}")]

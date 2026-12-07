@@ -7,9 +7,8 @@ pub(crate) use sessions::SessionCommand;
 
 use election_core::audit::{self, AuditRecord, GENESIS_HASH};
 use election_core::domain::{
-    CivilDate, DepartmentId, DistrictId, Geography, NomineeRules, Position as CorePosition,
-    PositionId, Scope as CoreScope, Section as CoreSection, SectionId, VoterAttributes,
-    registered_voter_count,
+    CivilDate, DistrictId, Geography, NomineeRules, Position as CorePosition, PositionId,
+    Scope as CoreScope, Section as CoreSection, SectionId, VoterAttributes, registered_voter_count,
 };
 use election_core::rules::{EventAction, EventStatus, position_is_in_event_scope};
 use roll::{ReferenceData, Voter, normalize_license, validate_voter};
@@ -104,23 +103,6 @@ enum Command {
     },
     ReorderLicenseLevels {
         names: Vec<String>,
-        reply: oneshot::Sender<Result<(), StoreError>>,
-    },
-    CreateDepartment {
-        name: String,
-        reply: oneshot::Sender<Result<i64, StoreError>>,
-    },
-    RenameDepartment {
-        id: i64,
-        new_name: String,
-        reply: oneshot::Sender<Result<(), StoreError>>,
-    },
-    ReorderDepartments {
-        ids: Vec<i64>,
-        reply: oneshot::Sender<Result<(), StoreError>>,
-    },
-    RemoveDepartment {
-        id: i64,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
     CreatePosition {
@@ -493,36 +475,6 @@ impl WriterHandle {
         names: Vec<String>,
     ) -> Result<(), StoreError> {
         self.reference_command(|reply| Command::ReorderLicenseLevels { names, reply })
-            .await
-    }
-    pub(crate) async fn create_department(&self, name: &str) -> Result<i64, StoreError> {
-        let (reply, response) = oneshot::channel();
-        self.tx
-            .try_send(Command::CreateDepartment {
-                name: name.to_owned(),
-                reply,
-            })
-            .map_err(map_send_error)?;
-        response.await.map_err(|_| StoreError::WriterStopped)?
-    }
-    pub(crate) async fn rename_department(
-        &self,
-        id: i64,
-        new_name: &str,
-    ) -> Result<(), StoreError> {
-        self.reference_command(|reply| Command::RenameDepartment {
-            id,
-            new_name: new_name.to_owned(),
-            reply,
-        })
-        .await
-    }
-    pub(crate) async fn reorder_departments(&self, ids: Vec<i64>) -> Result<(), StoreError> {
-        self.reference_command(|reply| Command::ReorderDepartments { ids, reply })
-            .await
-    }
-    pub(crate) async fn remove_department(&self, id: i64) -> Result<(), StoreError> {
-        self.reference_command(|reply| Command::RemoveDepartment { id, reply })
             .await
     }
     pub(crate) async fn create_position(
@@ -921,26 +873,6 @@ async fn run(mut conn: SqliteConnection, mut side: BallotSide, mut rx: mpsc::Rec
             }
             Command::ReorderLicenseLevels { names, reply } => {
                 let result = reorder_license_levels(&mut conn, &names).await;
-                let _ = reply.send(result);
-            }
-            Command::CreateDepartment { name, reply } => {
-                let result = create_department(&mut conn, &name).await;
-                let _ = reply.send(result);
-            }
-            Command::RenameDepartment {
-                id,
-                new_name,
-                reply,
-            } => {
-                let result = rename_department(&mut conn, id, &new_name).await;
-                let _ = reply.send(result);
-            }
-            Command::ReorderDepartments { ids, reply } => {
-                let result = reorder_departments(&mut conn, &ids).await;
-                let _ = reply.send(result);
-            }
-            Command::RemoveDepartment { id, reply } => {
-                let result = remove_department(&mut conn, id).await;
                 let _ = reply.send(result);
             }
             Command::CreatePosition {
@@ -1826,153 +1758,6 @@ pub(crate) async fn load_geography(tx: &mut SqliteConnection) -> Result<Geograph
         .map_err(|_| StoreError::InvalidReference("duplicate section in geography".into()))
 }
 
-async fn create_department(conn: &mut SqliteConnection, name: &str) -> Result<i64, StoreError> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err(StoreError::InvalidReference(
-            "enter a department name".into(),
-        ));
-    }
-    let mut tx = conn.begin().await?;
-    let existing: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM departments WHERE name = ? COLLATE NOCASE")
-            .bind(trimmed)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if existing.is_some() {
-        return Err(StoreError::InvalidReference(
-            "department already exists".into(),
-        ));
-    }
-    let (next_order,): (i64,) =
-        sqlx::query_as("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM departments")
-            .fetch_one(&mut *tx)
-            .await?;
-    let (id,): (i64,) =
-        sqlx::query_as("INSERT INTO departments (name, sort_order) VALUES (?, ?) RETURNING id")
-            .bind(trimmed)
-            .bind(next_order)
-            .fetch_one(&mut *tx)
-            .await?;
-    append_audit_in_tx(
-        &mut tx,
-        "operator",
-        "department_created",
-        &format!("department_id={id}; name={trimmed}"),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(id)
-}
-
-async fn rename_department(
-    conn: &mut SqliteConnection,
-    id: i64,
-    new_name: &str,
-) -> Result<(), StoreError> {
-    let trimmed = new_name.trim();
-    if trimmed.is_empty() {
-        return Err(StoreError::InvalidReference(
-            "enter a department name".into(),
-        ));
-    }
-    let mut tx = conn.begin().await?;
-    let exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM departments WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if exists.is_none() {
-        return Err(StoreError::InvalidReference("department not found".into()));
-    }
-    let duplicate: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM departments WHERE name = ? COLLATE NOCASE AND id != ?")
-            .bind(trimmed)
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if duplicate.is_some() {
-        return Err(StoreError::InvalidReference(
-            "department already exists".into(),
-        ));
-    }
-    sqlx::query("UPDATE departments SET name = ? WHERE id = ?")
-        .bind(trimmed)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    append_audit_in_tx(
-        &mut tx,
-        "operator",
-        "department_renamed",
-        &format!("department_id={id}; name={trimmed}"),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-async fn reorder_departments(conn: &mut SqliteConnection, ids: &[i64]) -> Result<(), StoreError> {
-    let mut tx = conn.begin().await?;
-    let existing: Vec<(i64,)> =
-        sqlx::query_as("SELECT id FROM departments ORDER BY sort_order, id")
-            .fetch_all(&mut *tx)
-            .await?;
-    if ids.len() != existing.len()
-        || existing
-            .iter()
-            .any(|(eid,)| ids.iter().filter(|id| *id == eid).count() != 1)
-    {
-        return Err(StoreError::InvalidReference(
-            "reorder must list every department exactly once".into(),
-        ));
-    }
-    for (index, id) in ids.iter().enumerate() {
-        let sort_order = i64::try_from(index + 1)
-            .map_err(|_| StoreError::InvalidReference("too many departments".into()))?;
-        sqlx::query("UPDATE departments SET sort_order = ? WHERE id = ?")
-            .bind(sort_order)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-    }
-    append_audit_in_tx(
-        &mut tx,
-        "operator",
-        "departments_reordered",
-        &format!("count={}", ids.len()),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-async fn remove_department(conn: &mut SqliteConnection, id: i64) -> Result<(), StoreError> {
-    let mut tx = conn.begin().await?;
-    let (pos_count,): (i64,) =
-        sqlx::query_as("SELECT count(*) FROM positions WHERE department_id = ?")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
-    if pos_count > 0 {
-        return Err(StoreError::DepartmentInUse);
-    }
-    let result = sqlx::query("DELETE FROM departments WHERE id = ?")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    if result.rows_affected() > 0 {
-        append_audit_in_tx(
-            &mut tx,
-            "operator",
-            "department_removed",
-            &format!("department_id={id}"),
-        )
-        .await?;
-    }
-    tx.commit().await?;
-    Ok(())
-}
-
 async fn validate_and_resolve_position(
     tx: &mut SqliteConnection,
     election_id: i64,
@@ -2015,15 +1800,6 @@ async fn validate_and_resolve_position(
             "minimum age cannot exceed maximum age".into(),
         ));
     }
-    let dep_exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM departments WHERE id = ?")
-        .bind(input.department_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if dep_exists.is_none() {
-        return Err(StoreError::InvalidPositionRule(
-            "select an existing department".into(),
-        ));
-    }
     if let Some(rank) = input.min_license_rank {
         let level_exists: Option<(i64,)> =
             sqlx::query_as("SELECT id FROM license_levels WHERE rank = ?")
@@ -2043,7 +1819,6 @@ async fn validate_and_resolve_position(
     let pos_scope = to_core_scope(pos_kind, pos_district_id, pos_section_id)?;
     let core_pos = CorePosition {
         id: PositionId(0),
-        department_id: DepartmentId(u64::try_from(input.department_id).unwrap_or(0)),
         title: input.title.trim().to_owned(),
         scope: pos_scope,
         election_date: CivilDate::new(2000, 1, 1).expect("valid date"),
@@ -2075,14 +1850,13 @@ async fn create_position(
     let title = input.title.trim();
     let (id,): (i64,) = sqlx::query_as(
         "INSERT INTO positions (
-            election_id, department_id, title, sort_order,
+            election_id, title, sort_order,
             scope_kind, scope_district_id, scope_section_id,
             min_license_rank, min_age, max_age, sex_rule,
             s1_seconds, s2_seconds, state
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft') RETURNING id",
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft') RETURNING id",
     )
     .bind(election_id)
-    .bind(input.department_id)
     .bind(title)
     .bind(next_order)
     .bind(pos_kind)
@@ -2133,13 +1907,12 @@ async fn update_position(
     let title = input.title.trim();
     sqlx::query(
         "UPDATE positions
-         SET department_id = ?, title = ?,
+         SET title = ?,
              scope_kind = ?, scope_district_id = ?, scope_section_id = ?,
              min_license_rank = ?, min_age = ?, max_age = ?, sex_rule = ?,
              s1_seconds = ?, s2_seconds = ?
          WHERE id = ?",
     )
-    .bind(input.department_id)
     .bind(title)
     .bind(pos_kind)
     .bind(pos_district_id)

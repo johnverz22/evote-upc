@@ -216,7 +216,6 @@ async fn a_publish_and_a_vacancy_each_write_one_more_backup() {
 async fn open_position(store: &store::Store) -> (i64, i64) {
     store.create_district("North").await.unwrap();
     store.create_section("North", "Alpha").await.unwrap();
-    let department = store.create_department("Board").await.unwrap();
     let election = store
         .create_election("Backup Gate", "2026-12-06", store::ElectionScope::National)
         .await
@@ -226,7 +225,6 @@ async fn open_position(store: &store::Store) -> (i64, i64) {
         .create_position(
             election,
             store::PositionInput {
-                department_id: department,
                 title: "Seat".into(),
                 scope: store::ElectionScope::National,
                 min_license_rank: None,

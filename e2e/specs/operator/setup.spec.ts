@@ -6,7 +6,7 @@ import { badRollCsv, generateRoll, rollToCsv } from '../../fixtures/roll.js';
 import { getCsrfToken } from '../../fixtures/operator.js';
 
 test.describe('Operator setup flows', () => {
-  test('OP-06 & OP-08 & OP-09: Startup clock, settings, and departments', async ({
+  test('OP-06 & OP-08: Startup clock and settings', async ({
     operatorPage,
     server,
   }) => {
@@ -28,13 +28,7 @@ test.describe('Operator setup flows', () => {
     await expect(operatorPage.locator('input[name="ballot_delay_max_seconds"]')).toHaveValue('2');
     await expect(operatorPage.locator('input[name="approve_enrollments"]')).toBeChecked();
 
-    // OP-09: Departments create and rename
-    await operatorPage.goto(`${server.baseUrl}/operator/departments`);
-    await operatorPage.locator('form[action="/operator/departments"] input[name="name"]').fill('Executive');
-    await operatorPage.getByRole('button', { name: /create|add/i }).first().click();
-    await expect(operatorPage.locator('body')).toContainText('Executive');
-
-    // Audit log reflects settings & department changes
+    // Audit log reflects settings changes
     await operatorPage.goto(`${server.baseUrl}/operator/audit`);
     await expect(operatorPage.locator('body')).toContainText(/chain/i);
   });
@@ -82,11 +76,6 @@ test.describe('Operator setup flows', () => {
     // Confirm startup first
     await operatorPage.goto(`${server.baseUrl}/operator/startup`);
     await operatorPage.getByRole('button', { name: 'Time is correct' }).click();
-
-    // Department
-    await operatorPage.goto(`${server.baseUrl}/operator/departments`);
-    await operatorPage.locator('form[action="/operator/departments"] input[name="name"]').fill('Council');
-    await operatorPage.getByRole('button', { name: /create|add/i }).first().click();
 
     // OP-10: Create election
     await operatorPage.goto(`${server.baseUrl}/operator/elections`);

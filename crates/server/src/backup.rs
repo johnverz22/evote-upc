@@ -688,7 +688,6 @@ mod tests {
         let store = Store::open(dir.path()).await.unwrap();
         store.create_district("North").await.unwrap();
         store.create_section("North", "Alpha").await.unwrap();
-        let department = store.create_department("Board").await.unwrap();
         let election = store
             .create_election("Backup Test", "2026-12-06", store::ElectionScope::National)
             .await
@@ -697,7 +696,6 @@ mod tests {
             .create_position(
                 election,
                 store::PositionInput {
-                    department_id: department,
                     title: "Seat".into(),
                     scope: store::ElectionScope::National,
                     min_license_rank: None,

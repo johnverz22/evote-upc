@@ -249,18 +249,9 @@ pub struct CorrectionRecord {
     pub post_opening_r_warning: bool,
 }
 
-/// A department for grouping positions.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DepartmentRecord {
-    pub id: i64,
-    pub name: String,
-    pub sort_order: i64,
-}
-
 /// Input for creating or editing a position.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PositionInput {
-    pub department_id: i64,
     pub title: String,
     pub scope: ElectionScope,
     pub min_license_rank: Option<i64>,
@@ -276,8 +267,6 @@ pub struct PositionInput {
 pub struct PositionRecord {
     pub id: i64,
     pub election_id: i64,
-    pub department_id: i64,
-    pub department_name: String,
     pub title: String,
     pub sort_order: i64,
     pub scope_kind: String,
@@ -857,37 +846,6 @@ impl Store {
         self.writer.reorder_license_levels(names).await
     }
 
-    pub async fn departments(&self) -> Result<Vec<DepartmentRecord>, StoreError> {
-        let rows: Vec<(i64, String, i64)> =
-            sqlx::query_as("SELECT id, name, sort_order FROM departments ORDER BY sort_order, id")
-                .fetch_all(&self.main_read)
-                .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, name, sort_order)| DepartmentRecord {
-                id,
-                name,
-                sort_order,
-            })
-            .collect())
-    }
-
-    pub async fn create_department(&self, name: &str) -> Result<i64, StoreError> {
-        self.writer.create_department(name).await
-    }
-
-    pub async fn rename_department(&self, id: i64, new_name: &str) -> Result<(), StoreError> {
-        self.writer.rename_department(id, new_name).await
-    }
-
-    pub async fn reorder_departments(&self, ids: Vec<i64>) -> Result<(), StoreError> {
-        self.writer.reorder_departments(ids).await
-    }
-
-    pub async fn remove_department(&self, id: i64) -> Result<(), StoreError> {
-        self.writer.remove_department(id).await
-    }
-
     pub async fn default_stage_durations(&self) -> Result<(i64, i64), StoreError> {
         let s = self.admin_settings().await?;
         Ok((s.s1_default_seconds, s.s2_default_seconds))
@@ -945,8 +903,6 @@ impl Store {
         struct PositionRow {
             id: i64,
             election_id: i64,
-            department_id: i64,
-            department_name: String,
             title: String,
             sort_order: i64,
             scope_kind: String,
@@ -965,7 +921,7 @@ impl Store {
         }
 
         let rows: Vec<PositionRow> = sqlx::query_as(
-            "SELECT p.id, p.election_id, p.department_id, dep.name AS department_name,
+            "SELECT p.id, p.election_id,
                     p.title, p.sort_order, p.scope_kind,
                     d.name AS scope_district, s.name AS scope_section,
                     p.min_license_rank, p.min_age, p.max_age, p.sex_rule,
@@ -973,7 +929,6 @@ impl Store {
                     EXISTS(SELECT 1 FROM position_sessions ps WHERE ps.position_id = p.id) AS has_session,
                     (SELECT count(*) FROM nominees n WHERE n.position_id = p.id) AS nominee_count
              FROM positions p
-             JOIN departments dep ON dep.id = p.department_id
              LEFT JOIN districts d ON d.id = p.scope_district_id
              LEFT JOIN sections s ON s.id = p.scope_section_id
              WHERE p.election_id = ?
@@ -999,8 +954,6 @@ impl Store {
                 PositionRecord {
                     id: r.id,
                     election_id: r.election_id,
-                    department_id: r.department_id,
-                    department_name: r.department_name,
                     title: r.title,
                     sort_order: r.sort_order,
                     scope_kind: r.scope_kind,

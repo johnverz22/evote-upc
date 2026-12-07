@@ -69,7 +69,9 @@ Rules carried over:
 
 Each phase ends with `./scripts/in-rust-container.sh ./scripts/check.sh` green and the Playwright suite passing.
 
-### Phase 1: remove departments
+### Phase 1: remove departments (done)
+
+Done 2026-12-07: migration `0008_drop_departments.sql` (a `-- no-transaction` table rebuild with foreign keys off, because a deferred check fails once rows reference `positions`; covered by a migration test that seeds a position and nominee), department code removed from `election-core`, `store` and `server`, public `/session/state` and results JSON no longer carry `department`, e2e specs and docs updated. `cargo test --workspace` passes (the Playwright suite was not run here).
 
 1. Update `docs/software-plan.md`, `docs/design-specification.md` and `docs/implementation-tasks.md` first (about 30 mentions).
 2. New migration `0008_drop_departments.sql`: rebuild `positions` without `department_id` (SQLite cannot drop a column that has a foreign key) and drop `departments`. Titles are not rewritten (decision 4). Forward only, as the migration README requires. Check that no trigger, index or audit payload refers to the column.

@@ -28,7 +28,6 @@ pub struct PublicResult {
     pub position_id: i64,
     pub election: String,
     pub title: String,
-    pub department: String,
     pub stage: Stage,
     /// Candidate name and votes, most votes first, ties in nominee id order.
     pub rows: Vec<(String, u64)>,
@@ -61,7 +60,6 @@ impl PublicResult {
             position_id: published.position_id,
             election: published.election_name.clone(),
             title: published.position_title.clone(),
-            department: published.department.clone(),
             stage: published.stage,
             rows,
             abstain: counts.abstain,
@@ -122,11 +120,10 @@ pub fn result_json(result: &PublicResult) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\"id\":{},\"position_title\":{},\"department\":{},\"stage\":{},\"winner\":{winner},\
+        "{{\"id\":{},\"position_title\":{},\"stage\":{},\"winner\":{winner},\
          \"candidates\":[{rows}],\"abstain\":{},\"invalid\":{}}}",
         result.session_id,
         json_string(&result.title),
-        json_string(&result.department),
         result.stage_number(),
         result.abstain,
         result.invalid,
@@ -137,10 +134,9 @@ pub fn result_json(result: &PublicResult) -> String {
 #[must_use]
 pub fn result_html(result: &PublicResult) -> String {
     let mut out = format!(
-        "<article class=\"result\"><h2>{} ({})</h2><p>Stage {}</p><table class=\"result-table\">\
+        "<article class=\"result\"><h2>{}</h2><p>Stage {}</p><table class=\"result-table\">\
          <thead><tr><th>Candidate</th><th>Votes</th></tr></thead><tbody>",
         escape_html(&result.title),
-        escape_html(&result.department),
         result.stage_number(),
     );
     for (name, votes) in &result.rows {
@@ -448,7 +444,6 @@ mod tests {
             election_id: 1,
             election_name: "Test".to_owned(),
             position_title: "President".to_owned(),
-            department: "Board".to_owned(),
             stage,
             counts_json: counts.to_owned(),
             merkle_root: "ab".repeat(32),
@@ -501,7 +496,7 @@ mod tests {
         let r = PublicResult::from_published(&p).unwrap();
         assert_eq!(
             result_json(&r),
-            "{\"id\":7,\"position_title\":\"President\",\"department\":\"Board\",\"stage\":1,\
+            "{\"id\":7,\"position_title\":\"President\",\"stage\":1,\
              \"winner\":\"A\\\"<b>\",\"candidates\":[{\"name\":\"A\\\"<b>\",\"votes\":2},\
              {\"name\":\"Ben\",\"votes\":1}],\"abstain\":0,\"invalid\":0}"
         );
@@ -826,12 +821,10 @@ mod tests {
             .await
             .unwrap();
         store.start_registration(election2).await.unwrap();
-        let department = store.create_department("Other dept").await.unwrap();
         let position2 = store
             .create_position(
                 election2,
                 PositionInput {
-                    department_id: department,
                     title: "Other position".into(),
                     scope: ElectionScope::National,
                     min_license_rank: None,

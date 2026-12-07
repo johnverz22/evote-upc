@@ -120,7 +120,6 @@ pub struct PublishedResult {
     pub election_id: i64,
     pub election_name: String,
     pub position_title: String,
-    pub department: String,
     pub stage: Stage,
     /// The stored counts: nominee id to votes, plus `abstain` and `invalid`.
     pub counts_json: String,
@@ -151,7 +150,6 @@ pub struct PrintVacancy {
 pub struct PrintPositionFacts {
     pub position_id: i64,
     pub title: String,
-    pub department: String,
     /// Published, unvoided tallies of this position, oldest first.
     pub results: Vec<PublishedResult>,
     /// `(session_id, ballot count)` for each entry of `results`, same order.
@@ -1529,7 +1527,7 @@ impl Store {
     /// Fails if the database cannot be read.
     pub async fn published_results(&self) -> Result<Vec<PublishedResult>, StoreError> {
         // session, position, election, stage, counts, root, published_at,
-        // position title, department, election name, elected nominee, reason
+        // position title, election name, elected nominee, reason
         type Row = (
             i64,
             i64,
@@ -1540,17 +1538,15 @@ impl Store {
             String,
             String,
             String,
-            String,
             Option<i64>,
             Option<String>,
         );
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT s.id, s.position_id, p.election_id, s.stage, t.counts, t.merkle_root,
-                    t.published_at, p.title, d.name, e.name, p.elected_nominee_id, p.elected_reason
+                    t.published_at, p.title, e.name, p.elected_nominee_id, p.elected_reason
              FROM tallies t
              JOIN position_sessions s ON s.id = t.position_session_id
              JOIN positions p ON p.id = s.position_id
-             JOIN departments d ON d.id = p.department_id
              JOIN elections e ON e.id = p.election_id
              WHERE t.published_at IS NOT NULL AND s.voided_at IS NULL
              ORDER BY t.published_at, s.id",
@@ -1567,7 +1563,6 @@ impl Store {
             merkle_root,
             published_at,
             position_title,
-            department,
             election_name,
             elected,
             reason,
@@ -1603,7 +1598,6 @@ impl Store {
                 election_id,
                 election_name,
                 position_title,
-                department,
                 stage,
                 counts_json,
                 merkle_root,
@@ -1689,7 +1683,6 @@ impl Store {
             out.push(PrintPositionFacts {
                 position_id: position.id,
                 title: position.title.clone(),
-                department: position.department_name.clone(),
                 results,
                 ballot_counts,
                 vacancies: vacancy_lines,
@@ -1955,7 +1948,7 @@ impl Store {
     /// Vacates an elected position and creates its linked next round, in one
     /// transaction with one `position_vacated` audit entry (M7.4, decision
     /// 12). The original becomes `vacated` and keeps its result; the new
-    /// position has the same department, scope, rules, stage lengths and
+    /// position has the same title, scope, rules, stage lengths and
     /// `registered_count` (never recomputed), a round number in its title and
     /// the nominee list copied in id order without the previous holder unless
     /// `allow_previous_holder`. It is `ready`, or `draft` when no nominee is

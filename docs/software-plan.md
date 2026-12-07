@@ -15,7 +15,6 @@ Sub-plan of the Portable Election System design specification. It covers only th
 | Voter fields | First name, middle name (optional), last name, license number, birthdate, sex, district, section, license level (optional) |
 | Voter registration | Voters do not self-register. They match against the roll, confirm their record, set a PIN, and receive a phone credential |
 | Credential | Bound to one voter and one election event. Valid for all sessions of that event and useless for any other |
-| Departments | Groups of positions only (Youth, Men's, Women's and so on). They are not a voter attribute |
 | Nominees | A roll voter or an outside person entered by name. The operator may nominate anyone, with a typed reason when rules are not met |
 | Stage 1 rule | Elected when the top nominee has 2/3 of all registered voters in the position's scope. Abstentions and non-voters stay in the base |
 | Vacancy | A vacated position becomes a new position that is voted on again |
@@ -43,7 +42,6 @@ One signed-in person holds all duties. The app compensates for the missing separ
 
 - **Districts** and **sections** (a section belongs to one district). They come from the roll import or are added by hand.
 - **License levels**: an ordered list (lowest to highest) kept on a management page. The operator adds, renames, reorders and removes levels. A level in use by a voter or position cannot be removed.
-- **Departments**: named groups of positions, kept on their own page.
 
 ### 3.2 Election event
 
@@ -54,14 +52,14 @@ One signed-in person holds all duties. The app compensates for the missing separ
 
 ### 3.3 Position and scope
 
-- Belongs to a department. Fields: title, scope, order, default duration for each stage, and nominee rules.
+- Fields: title (the department is part of the title, for example "Youth, President"), scope, order, default duration for each stage, and nominee rules.
 - **Scope** is `national`, `district` plus a district, or `section` plus a section. It must lie inside the event's scope. A section position such as "Section 4 Presbyter" is voted on only by roll voters whose section is Section 4, and `R` counts only them. A district position is voted on by that district's voters.
 - **Nominee rules** (all optional, advisory): minimum license level (empty means a license is not required), minimum and maximum age as of the election date, and sex (any, female only or male only). A position may be for ladies only, for example.
 - One seat. A second seat is a second position.
 
 ### 3.4 Nominees
 
-- A nominee is either a **roll voter** or an **outside person** entered by name, for example a non-licensed minister standing for a department office. Outside nominees have a name, an optional note and no roll record.
+- A nominee is either a **roll voter** or an **outside person** entered by name, for example a non-licensed minister standing for a ministry office. Outside nominees have a name, an optional note and no roll record.
 - For a roll voter, the app computes qualification from the rules and shows the reason. For an outside person, the rules are not computed.
 - The operator can nominate anyone. If a roll voter does not meet the rules, or the nominee is an outside person, the operator types a reason and the app stores it as an exception in the audit log.
 - Nominees do not have to belong to the position's scope.
@@ -72,7 +70,7 @@ One signed-in person holds all duties. The app compensates for the missing separ
 During an open election the operator can vacate an elected position.
 
 - The original keeps its result, marked `vacated`, with who held it, the date and the reason.
-- The app creates a **new position** linked to the original: same department, scope and rules, title with a round number ("Youth President, round 2"), status `ready`.
+- The app creates a **new position** linked to the original: same scope and rules, title with a round number ("Youth President, round 2"), status `ready`.
 - The previous holder is excluded from the new nominee list by default, and the operator can allow them.
 - The new position runs like any other and uses `R` from the frozen roll.
 - A position can be vacated more than once. Each round is a new linked position.
@@ -223,7 +221,7 @@ If the server restarts mid-session, then before it accepts connections it replay
 
 ### 7.7 Live state
 
-One public state value with a version number (phase, position title, department, scope in words, stage, remaining time, ballot delay maximum) drives the voter notice, the venue display and the console. It carries no `R`, turnout, nominee or voter data, so it needs no login. `GET /session/events` streams it over SSE (at most 1,500 streams; beyond that, 503 with `Retry-After`) and `GET /session/state` returns the same body for polling. Phones that lose the stream poll every 5 to 15 seconds at random. A voter can unlock only while a session is open, and the unlock works only for that session: when it closes, is voided or is suspended, the voter unlocks again at the next one.
+One public state value with a version number (phase, position title, scope in words, stage, remaining time, ballot delay maximum) drives the voter notice, the venue display and the console. It carries no `R`, turnout, nominee or voter data, so it needs no login. `GET /session/events` streams it over SSE (at most 1,500 streams; beyond that, 503 with `Retry-After`) and `GET /session/state` returns the same body for polling. Phones that lose the stream poll every 5 to 15 seconds at random. A voter can unlock only while a session is open, and the unlock works only for that session: when it closes, is voided or is suspended, the voter unlocks again at the next one.
 
 ## 8. Voting and secrecy
 
@@ -249,11 +247,10 @@ SQLite, in `main.db` unless noted.
 | `districts` | id, name |
 | `sections` | id, district_id, name |
 | `license_levels` | id, name, rank |
-| `departments` | id, name, sort_order |
 | `elections` | id, name, date, public_key, status, scope_kind, scope_district_id, scope_section_id, roll_hash |
 | `voters` | id, election_id, first_name, middle_name, last_name, license_number (unique per election), birth_date, sex, district_id, section_id, license_level_id (nullable) |
 | `voter_corrections` | id, voter_id, field, old_value, new_value, status, decided_at. Append-only |
-| `positions` | id, election_id, department_id, title, sort_order, scope_kind, scope_district_id, scope_section_id, min_license_rank (nullable), min_age, max_age, sex_rule, s1_seconds, s2_seconds, state, registered_count (R), vacated_from_id, round |
+| `positions` | id, election_id, title, sort_order, scope_kind, scope_district_id, scope_section_id, min_license_rank (nullable), min_age, max_age, sex_rule, s1_seconds, s2_seconds, state, registered_count (R), vacated_from_id, round |
 | `vacancies` | id, position_id, holder_nominee_id, reason, created_at |
 | `nominees` | id, position_id, voter_id (nullable), display_name, outside_person, qualified, qualification_reason, exception_reason |
 | `devices` | id, election_id, voter_id, token_hash, pin_hash, failed_attempts, locked_at, enrolled_at, status (`active`, `pending_approval`, `revoked`), revoked_reason |
@@ -324,7 +321,7 @@ The spool is written before participation commits, so replay after a crash must 
 
 ### 10.2 Main routes
 
-- **Operator** (password sign-in): election setup, districts and sections, license levels page, departments page, positions (scope and rules), nominees (roll voters and outside people), roll (import, reception form, export), corrections queue, enrollments list, console (start, close, extend, void, vacate), top-3 review, results and printing, audit log.
+- **Operator** (password sign-in): election setup, districts and sections, license levels page, positions (scope and rules), nominees (roll voters and outside people), roll (import, reception form, export), corrections queue, enrollments list, console (start, close, extend, void, vacate), top-3 review, results and printing, audit log.
 - **Voter**: match and confirm, PIN, session unlock, ballot, submit and receipt, published results and receipt check.
 - **System**: SSE stream, connectivity probes, health.
 
@@ -376,7 +373,7 @@ A closed binary is harder for others to audit. To keep the election checkable:
 | M0 Foundation | Workspace, migrations, CI, release profile, audit log and hash chain | A release build produces a stripped binary with embedded assets, and the audit chain verifies |
 | M1 Rules | `election-core`: stage machine, decision rule with `R`, scope filtering, qualification, top-3, ties, vacancy | Property tests pass for the 2/3 boundary with abstainers in `R`, section and district scope, ties and vacancy chains |
 | M2 Roll | Districts, sections, license-level page, Excel template, import preview and commit, reception form, export, freeze at open | A 1,000-row file imports atomically, bad rows show clear reasons, and a frozen roll rejects edits |
-| M3 Setup | Event scope, departments page, positions with scope and rules, nominees including outside people, corrections queue, operator sign-in | National, district and section events, and a section position inside a national event, each compute the right `R` and nominee list |
+| M3 Setup | Event scope, positions with scope and rules, nominees including outside people, corrections queue, operator sign-in | National, district and section events, and a section position inside a national event, each compute the right `R` and nominee list |
 | M4 Enrollment | Match, confirm, edit-as-correction, PIN, device record, credential, lockouts, revoke and re-enroll | A voter with a stale record enrolls, the correction waits for approval, and a credential from another election is refused |
 | M5 Sessions | Console, timer, push, sequential rule, void, extend, suspend and resume, start-up checks, venue display | Two positions cannot be open at once, a session closes by itself at zero, and a killed server resumes cleanly |
 | M6 Voting | Browser sealing, spool, participation, receipts, idempotent submit, scope check | Out-of-scope voters are refused, repeated submits yield one ballot, and no voter-to-ballot link is found in files or logs |

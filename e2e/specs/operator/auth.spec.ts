@@ -73,7 +73,6 @@ test.describe('Operator authentication & security @p0', () => {
     const routes = [
       '/operator/elections',
       '/operator/settings',
-      '/operator/departments',
       '/operator/audit',
       '/operator/audit/chain.json',
       '/operator/elections/1/roll.csv',

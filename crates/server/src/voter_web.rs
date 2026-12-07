@@ -1044,7 +1044,7 @@ pub(crate) async fn vote_ballot_page(
     let key = hex::encode(info.election_public_key);
     let body = format!(
         "<div id=\"ballot\" data-session=\"{}\" data-public-key=\"{key}\" data-csrf=\"{{{{csrf}}}}\">\
-         <p class=\"eyebrow\">Stage {} ballot</p><h1>{}</h1><p class=\"lede\">{}</p>{}<div id=\"ballot-content\">\
+         <p class=\"eyebrow\">Stage {} ballot</p><h1>{}</h1>{}<div id=\"ballot-content\">\
          <form id=\"ballot-choice\"><fieldset><legend>Choose one, then press the button below.</legend>{choices}</fieldset><button type=\"submit\">Review my choice</button></form>\
          <section id=\"ballot-review\" hidden><h2 id=\"review-heading\" tabindex=\"-1\">Check your choice</h2><p>You chose:</p><p class=\"choice-text\"><strong id=\"choice-text\"></strong></p>\
          <p class=\"notice\">After you submit, you cannot change your vote.</p>\
@@ -1060,7 +1060,6 @@ pub(crate) async fn vote_ballot_page(
         current.id,
         stage.number(),
         escape_html(&info.position.title),
-        escape_html(&info.position.department_name),
         live::live_block(&state.controller.live_snapshot(), false)
     );
     web::page("Ballot", &body).into_response()
@@ -1366,15 +1365,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn open_with_position(store: &Store, eid: i64) -> i64 {
-        let department = store
-            .create_department("Unlock rehearsal board")
-            .await
-            .unwrap();
         let position = store
             .create_position(
                 eid,
                 store::PositionInput {
-                    department_id: department,
                     title: "President".into(),
                     scope: ElectionScope::National,
                     min_license_rank: None,
@@ -1400,7 +1394,6 @@ pub(crate) mod tests {
             .create_position(
                 eid,
                 store::PositionInput {
-                    department_id: department,
                     title: ALPHA_POSITION_TITLE.into(),
                     scope: ElectionScope::Section {
                         district: "North".into(),
@@ -1980,7 +1973,6 @@ pub(crate) mod tests {
         assert!(vote_body.contains("<section data-phase=\"open\">"));
         assert!(vote_body.contains("<section data-phase=\"waiting\" hidden>"));
         assert!(vote_body.contains("President"));
-        assert!(vote_body.contains("Unlock rehearsal board"));
         assert!(vote_body.contains("All registered voters"));
         assert!(vote_body.contains("id=\"ballot-link\" hidden"));
         assert!(vote_body.contains("<script src=\"/assets/session-live.js\" defer></script>"));

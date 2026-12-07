@@ -238,13 +238,6 @@ fn router(state: AppState) -> Router {
             get(settings_page).post(update_settings),
         )
         .route(
-            "/operator/departments",
-            get(departments_page).post(create_department),
-        )
-        .route("/operator/departments/{id}/rename", post(rename_department))
-        .route("/operator/departments/{id}/remove", post(remove_department))
-        .route("/operator/departments/reorder", post(reorder_departments))
-        .route(
             "/operator/elections/{id}/positions",
             get(positions_page).post(create_position),
         )
@@ -663,7 +656,7 @@ async fn election_page(State(store): State<Store>) -> Response {
             escape_html(&e.name), escape_html(&e.date), escape_html(&e.scope), escape_html(&e.status), e.id, e.id
         )
     }).collect::<String>();
-    web::page("Election setup", &format!("<h1>Election setup</h1><p><a href=\"/operator/departments\">Departments</a> | <a href=\"/operator/settings\">Settings</a> | <a href=\"/operator/startup\">Start-up checks</a></p><ul>{rows}</ul><h2>Create event</h2><form method=post>
+    web::page("Election setup", &format!("<h1>Election setup</h1><p><a href=\"/operator/settings\">Settings</a> | <a href=\"/operator/startup\">Start-up checks</a></p><ul>{rows}</ul><h2>Create event</h2><form method=post>
         <label>Name <input name=name required></label><label>Date <input name=date type=date required></label>
         <label>Scope <select name=scope><option value=national>National</option><option value=district>District</option><option value=section>Section</option></select></label>
         <label>District <input name=district></label><label>Section <input name=section></label><button>Create draft event</button></form>")).into_response()
@@ -1021,18 +1014,12 @@ async fn start_registration(State(store): State<Store>, Path(id): Path<i64>) -> 
 }
 
 #[derive(Deserialize)]
-struct DepartmentNameForm {
-    name: String,
-}
-
-#[derive(Deserialize)]
 struct OrderForm {
     order: String,
 }
 
 #[derive(Deserialize)]
 struct PositionForm {
-    department_id: i64,
     title: String,
     scope: String,
     district: Option<String>,
@@ -1048,8 +1035,7 @@ struct PositionForm {
 pub(crate) fn store_error_response(error: StoreError, back_href: &str) -> Response {
     let status = match error {
         StoreError::Busy => StatusCode::SERVICE_UNAVAILABLE,
-        StoreError::DepartmentInUse
-        | StoreError::PositionSessionStarted
+        StoreError::PositionSessionStarted
         | StoreError::ElectionState
         | StoreError::AnotherElectionLive
         | StoreError::OpenRequirementsNotMet(_)
@@ -1082,85 +1068,6 @@ pub(crate) fn store_error_response(error: StoreError, back_href: &str) -> Respon
         )),
     )
         .into_response()
-}
-
-async fn departments_page(State(store): State<Store>) -> Response {
-    let departments = match store.departments().await {
-        Ok(rows) => rows,
-        Err(error) => return store_error_response(error, "/operator/elections"),
-    };
-    let order_value = departments
-        .iter()
-        .map(|d| d.id.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    let rows = departments
-        .iter()
-        .map(|d| {
-            format!(
-                "<li>#{} {} \
-                 <form method=post action=\"/operator/departments/{}/rename\">\
-                 <input name=name value=\"{}\" required><button>Rename</button></form>\
-                 <form method=post action=\"/operator/departments/{}/remove\">\
-                 <button>Remove</button></form></li>",
-                d.id,
-                escape_html(&d.name),
-                d.id,
-                escape_html(&d.name),
-                d.id,
-            )
-        })
-        .collect::<String>();
-    let body = format!(
-        "<h1>Departments</h1><p><a href=\"/operator/elections\">Elections</a></p>\
-         <ul>{rows}</ul>\
-         <h2>Add department</h2>\
-         <form method=post action=\"/operator/departments\">\
-         <label>Name <input name=name required></label><button>Add department</button></form>\
-         <h2>Reorder departments</h2>\
-         <form method=post action=\"/operator/departments/reorder\">\
-         <label>Order (IDs) <input name=order value=\"{order_value}\" required></label>\
-         <button>Save order</button></form>"
-    );
-    web::page("Departments", &body).into_response()
-}
-
-async fn create_department(
-    State(store): State<Store>,
-    Form(form): Form<DepartmentNameForm>,
-) -> Response {
-    match store.create_department(&form.name).await {
-        Ok(_) => Redirect::to("/operator/departments").into_response(),
-        Err(error) => store_error_response(error, "/operator/departments"),
-    }
-}
-
-async fn rename_department(
-    State(store): State<Store>,
-    Path(id): Path<i64>,
-    Form(form): Form<DepartmentNameForm>,
-) -> Response {
-    match store.rename_department(id, &form.name).await {
-        Ok(()) => Redirect::to("/operator/departments").into_response(),
-        Err(error) => store_error_response(error, "/operator/departments"),
-    }
-}
-
-async fn remove_department(State(store): State<Store>, Path(id): Path<i64>) -> Response {
-    match store.remove_department(id).await {
-        Ok(()) => Redirect::to("/operator/departments").into_response(),
-        Err(error) => store_error_response(error, "/operator/departments"),
-    }
-}
-
-async fn reorder_departments(State(store): State<Store>, Form(form): Form<OrderForm>) -> Response {
-    let Ok(ids) = parse_id_list(&form.order) else {
-        return (StatusCode::BAD_REQUEST, "Invalid department ID list").into_response();
-    };
-    match store.reorder_departments(ids).await {
-        Ok(()) => Redirect::to("/operator/departments").into_response(),
-        Err(error) => store_error_response(error, "/operator/departments"),
-    }
 }
 
 fn parse_id_list(raw: &str) -> Result<Vec<i64>, ()> {
@@ -1199,7 +1106,6 @@ fn position_input_from_form(form: PositionForm) -> Result<PositionInput, &'stati
         _ => return Err("Invalid position scope"),
     };
     Ok(PositionInput {
-        department_id: form.department_id,
         title: form.title,
         scope,
         min_license_rank: parse_optional_i64(form.min_license_rank.as_deref())?,
@@ -1217,10 +1123,6 @@ async fn positions_page(State(store): State<Store>, Path(election_id): Path<i64>
         Ok(rows) => rows,
         Err(error) => return store_error_response(error, back),
     };
-    let departments = match store.departments().await {
-        Ok(rows) => rows,
-        Err(error) => return store_error_response(error, back),
-    };
     let refs = match store.roll_reference_data().await {
         Ok(r) => r,
         Err(error) => return store_error_response(error, back),
@@ -1230,16 +1132,6 @@ async fn positions_page(State(store): State<Store>, Path(election_id): Path<i64>
         Err(error) => return store_error_response(error, back),
     };
 
-    let dept_options = departments
-        .iter()
-        .map(|d| {
-            format!(
-                "<option value=\"{}\">{}</option>",
-                d.id,
-                escape_html(&d.name)
-            )
-        })
-        .collect::<String>();
     let license_options = refs
         .license_levels
         .iter()
@@ -1264,17 +1156,6 @@ async fn positions_page(State(store): State<Store>, Path(election_id): Path<i64>
             let edit_block = if p.has_session {
                 "<em>Session started; editing locked</em>".to_owned()
             } else {
-                let dept_opts = departments
-                    .iter()
-                    .map(|d| {
-                        let sel = if d.id == p.department_id { " selected" } else { "" };
-                        format!(
-                            "<option value=\"{}\"{sel}>{}</option>",
-                            d.id,
-                            escape_html(&d.name)
-                        )
-                    })
-                    .collect::<String>();
                 let nat_sel = if p.scope_kind == "national" { " selected" } else { "" };
                 let dist_sel = if p.scope_kind == "district" { " selected" } else { "" };
                 let sec_sel = if p.scope_kind == "section" { " selected" } else { "" };
@@ -1283,7 +1164,6 @@ async fn positions_page(State(store): State<Store>, Path(election_id): Path<i64>
                 let f_sel = if p.sex_rule == "F" { " selected" } else { "" };
                 format!(
                     "<form method=post action=\"/operator/elections/{election_id}/positions/{}\">\
-                     <label>Department <select name=department_id>{dept_opts}</select></label>\
                      <label>Title <input name=title value=\"{}\" required></label>\
                      <label>Scope <select name=scope>\
                      <option value=national{nat_sel}>National</option>\
@@ -1318,12 +1198,11 @@ async fn positions_page(State(store): State<Store>, Path(election_id): Path<i64>
                 ""
             };
             format!(
-                "<li>#{} <strong>{}</strong> ({}) — {} — {}{} — S1 {}s / S2 {}s \
+                "<li>#{} <strong>{}</strong> — {} — {}{} — S1 {}s / S2 {}s \
                  <a href=\"/operator/elections/{election_id}/positions/{}/nominees\">Nominees ({})</a> \
                  {edit_block}</li>",
                 p.id,
                 escape_html(&p.title),
-                escape_html(&p.department_name),
                 escape_html(&p.scope_label),
                 escape_html(&p.state),
                 unopposed,
@@ -1336,13 +1215,12 @@ async fn positions_page(State(store): State<Store>, Path(election_id): Path<i64>
         .collect::<String>();
 
     let body = format!(
-        "<h1>Positions</h1><p><a href=\"/operator/elections\">Elections</a> | \
-         <a href=\"/operator/departments\">Departments</a></p>\
+        "<h1>Positions</h1><p><a href=\"/operator/elections\">Elections</a></p>\
          <ul>{rows}</ul>\
          <h2>Add position</h2>\
          <form method=post action=\"/operator/elections/{election_id}/positions\">\
-         <label>Department <select name=department_id required>{dept_options}</select></label>\
-         <label>Title <input name=title required></label>\
+         <label>Position title <input name=title required>\
+         <span class=hint>Include the department, for example Treasurer, Finance.</span></label>\
          <label>Scope <select name=scope>\
          <option value=national>National</option>\
          <option value=district>District</option>\
@@ -2473,7 +2351,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn departments_and_positions_routes_work_end_to_end() {
+    async fn positions_routes_work_end_to_end() {
         let dir = tempfile::tempdir().unwrap();
         let store = store::Store::open(dir.path()).await.unwrap();
         let hash = crate::operator::hash_password("correct-horse-battery-staple").unwrap();
@@ -2505,20 +2383,6 @@ mod tests {
         let session_cookie = cookie_pair(&login_res, "evote_session").unwrap();
         let cookies = format!("{csrf_cookie}; {session_cookie}");
 
-        // Create a department via POST /operator/departments.
-        let dep_res = app
-            .clone()
-            .oneshot(
-                Request::post("/operator/departments")
-                    .header(header::COOKIE, &cookies)
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(format!("csrf={csrf_token}&name=Executive")))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(dep_res.status(), StatusCode::SEE_OTHER);
-
         // Create an election and load its positions page (checking pre-filled 60s defaults).
         let eid = store
             .create_election("National", "2026-10-01", store::ElectionScope::National)
@@ -2539,11 +2403,9 @@ mod tests {
             .await
             .unwrap();
         let body_str = String::from_utf8(body_bytes.to_vec()).unwrap();
-        assert!(body_str.contains("Executive"));
         assert!(body_str.contains("value=\"60\""));
 
         // Invalid age range returns 400.
-        let dep_id = store.departments().await.unwrap()[0].id;
         let bad_pos = app
             .clone()
             .oneshot(
@@ -2551,7 +2413,7 @@ mod tests {
                     .header(header::COOKIE, &cookies)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(format!(
-                        "csrf={csrf_token}&department_id={dep_id}&title=Chair&scope=national&min_age=50&max_age=20&sex_rule=any&s1_seconds=60&s2_seconds=60"
+                        "csrf={csrf_token}&title=Chair&scope=national&min_age=50&max_age=20&sex_rule=any&s1_seconds=60&s2_seconds=60"
                     )))
                     .unwrap(),
             )
@@ -2566,7 +2428,7 @@ mod tests {
                     .header(header::COOKIE, &cookies)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(format!(
-                        "csrf={csrf_token}&department_id={dep_id}&title=Chair&scope=national&min_age=25&max_age=65&sex_rule=any&s1_seconds=60&s2_seconds=60"
+                        "csrf={csrf_token}&title=Chair&scope=national&min_age=25&max_age=65&sex_rule=any&s1_seconds=60&s2_seconds=60"
                     )))
                     .unwrap(),
             )

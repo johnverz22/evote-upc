@@ -117,10 +117,9 @@ Use a normal Chrome window (not Incognito) for the operator.
 1. **Sign in:** Open `http://127.0.0.1:8080/operator/login` and sign in with the credentials from Section 3.1.
 2. **Confirm UTC clock:** Go to `/operator/startup`, verify the displayed UTC time, and click **Time is correct** (required once per server process before any voting session can start).
 3. **Settings (optional):** Go to `/operator/settings` to adjust Stage 1/2 default durations (`10–3600` s), `ballot_delay_max_seconds` (`0–20` s), or **Require operator approval for enrollments**.
-4. **Departments:** Go to `/operator/departments` and create at least one department (e.g., `Board`).
-5. **License levels (if your roll uses them):** Go to `/operator/roll/references` and add levels (e.g., `Student`, `Professional`).
-6. **Create election:** Go to `/operator/elections`, fill in **Name**, **Date**, **Scope** (`National`, `District`, or `Section`), and click **Create draft event**.
-7. **Import voter roll:** Open `/operator/elections/{id}/roll` and paste a CSV with the 9-column header:
+4. **License levels (if your roll uses them):** Go to `/operator/roll/references` and add levels (e.g., `Student`, `Professional`).
+5. **Create election:** Go to `/operator/elections`, fill in **Name**, **Date**, **Scope** (`National`, `District`, or `Section`), and click **Create draft event**.
+6. **Import voter roll:** Open `/operator/elections/{id}/roll` and paste a CSV with the 9-column header:
 
    ```csv
    first_name,middle_name,last_name,license_number,birth_date,sex,district,section,license_level
@@ -133,8 +132,8 @@ Use a normal Chrome window (not Incognito) for the operator.
 
    Roll rules enforced at preview: `first_name`, `last_name`, `license_number` are required; `birth_date` must be `YYYY-MM-DD`; `sex` must be exactly `M` or `F`; `middle_name` may be blank; `license_level` may be blank but must match a managed level if present; `district`/`section` must exist (or be confirmed as new) and the section must belong to its district; license numbers must be unique.
 
-8. **Positions & nominees:** Open `/operator/elections/{id}/positions`, create a position (set Stage 1 / Stage 2 durations, e.g., `60` s), then open **Nominees**, add at least 2 nominees, and click **Mark position ready**.
-9. **Registration, keys & open:** Return to `/operator/elections`:
+7. **Positions & nominees:** Open `/operator/elections/{id}/positions`, create a position (set Stage 1 / Stage 2 durations, e.g., `60` s), then open **Nominees**, add at least 2 nominees, and click **Mark position ready**.
+8. **Registration, keys & open:** Return to `/operator/elections`:
    - Click **Start registration**.
    - Paste the contents of `/tmp/evote-manual/keys/election.pub` (and optionally `election.fingerprint`) and click **Import public key**.
    - Paste `signing.pub` and click **Import signing key**, then click **Back**.

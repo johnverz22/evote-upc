@@ -399,7 +399,6 @@ async fn main_db_has_every_planned_table() {
         [
             "approvals",
             "audit_log",
-            "departments",
             "devices",
             "districts",
             "elections",
@@ -538,57 +537,6 @@ async fn first_operator_is_created_once_with_an_audit_entry() {
 }
 
 #[tokio::test]
-async fn departments_create_rename_reorder_and_refuse_remove_when_in_use() {
-    let (_dir, store) = open_temp().await;
-    let d1 = store.create_department("Executive").await.unwrap();
-    let d2 = store.create_department("Youth").await.unwrap();
-    store
-        .rename_department(d2, "Youth & Young Adults")
-        .await
-        .unwrap();
-    store.reorder_departments(vec![d2, d1]).await.unwrap();
-
-    let list = store.departments().await.unwrap();
-    assert_eq!(
-        list.iter()
-            .map(|d| (d.id, d.name.as_str(), d.sort_order))
-            .collect::<Vec<_>>(),
-        vec![(d2, "Youth & Young Adults", 1), (d1, "Executive", 2)]
-    );
-
-    // An unused department can be removed.
-    let d3 = store.create_department("Temp").await.unwrap();
-    store.remove_department(d3).await.unwrap();
-    assert_eq!(store.departments().await.unwrap().len(), 2);
-
-    // Create a national election and a position in d1; removing d1 must be refused.
-    let eid = store
-        .create_election("General", "2026-08-01", ElectionScope::National)
-        .await
-        .unwrap();
-    store
-        .create_position(
-            eid,
-            crate::PositionInput {
-                department_id: d1,
-                title: "Chair".into(),
-                scope: ElectionScope::National,
-                min_license_rank: None,
-                min_age: None,
-                max_age: None,
-                sex_rule: "any".into(),
-                s1_seconds: 60,
-                s2_seconds: 60,
-            },
-        )
-        .await
-        .unwrap();
-
-    let err = store.remove_department(d1).await.unwrap_err();
-    assert!(matches!(err, crate::StoreError::DepartmentInUse));
-}
-
-#[tokio::test]
 async fn positions_validate_scope_rules_reorder_and_session_lock() {
     let (dir, store) = open_temp().await;
     store.create_district("North").await.unwrap();
@@ -596,7 +544,6 @@ async fn positions_validate_scope_rules_reorder_and_session_lock() {
     store.create_section("North", "Alpha").await.unwrap();
     store.create_section("South", "Beta").await.unwrap();
     store.create_license_level("Local").await.unwrap();
-    let dep = store.create_department("Board").await.unwrap();
 
     let nat_id = store
         .create_election("National Assembly", "2026-09-01", ElectionScope::National)
@@ -616,7 +563,6 @@ async fn positions_validate_scope_rules_reorder_and_session_lock() {
         .create_position(
             nat_id,
             crate::PositionInput {
-                department_id: dep,
                 title: "Alpha Rep".into(),
                 scope: ElectionScope::Section {
                     district: "North".into(),
@@ -638,7 +584,6 @@ async fn positions_validate_scope_rules_reorder_and_session_lock() {
         .create_position(
             nat_id,
             crate::PositionInput {
-                department_id: dep,
                 title: "Invalid Age".into(),
                 scope: ElectionScope::National,
                 min_license_rank: None,
@@ -658,7 +603,6 @@ async fn positions_validate_scope_rules_reorder_and_session_lock() {
         .create_position(
             north_id,
             crate::PositionInput {
-                department_id: dep,
                 title: "Beta Rep".into(),
                 scope: ElectionScope::Section {
                     district: "South".into(),
@@ -684,7 +628,6 @@ async fn positions_validate_scope_rules_reorder_and_session_lock() {
         .create_position(
             north_id,
             crate::PositionInput {
-                department_id: dep,
                 title: "National Rep".into(),
                 scope: ElectionScope::National,
                 min_license_rank: None,
@@ -704,7 +647,6 @@ async fn positions_validate_scope_rules_reorder_and_session_lock() {
         .create_position(
             nat_id,
             crate::PositionInput {
-                department_id: dep,
                 title: "President".into(),
                 scope: ElectionScope::National,
                 min_license_rank: None,
@@ -742,7 +684,6 @@ async fn positions_validate_scope_rules_reorder_and_session_lock() {
         .update_position(
             p1,
             crate::PositionInput {
-                department_id: dep,
                 title: "Edited After Session".into(),
                 scope: ElectionScope::National,
                 min_license_rank: None,
@@ -767,7 +708,6 @@ async fn nominees_rules_exceptions_outside_duplicates_and_section_in_national() 
     store.create_section("South", "Beta").await.unwrap();
     store.create_license_level("Local").await.unwrap();
     store.create_license_level("General").await.unwrap();
-    let dep = store.create_department("Ministry").await.unwrap();
 
     let eid = store
         .create_election("National", "2026-10-01", ElectionScope::National)
@@ -844,7 +784,6 @@ async fn nominees_rules_exceptions_outside_duplicates_and_section_in_national() 
         .create_position(
             eid,
             crate::PositionInput {
-                department_id: dep,
                 title: "Alpha Women Lead".into(),
                 scope: ElectionScope::Section {
                     district: "North".into(),
@@ -998,7 +937,6 @@ async fn open_and_close_enforce_transitions_compute_r_and_freeze_roll() {
     store.create_section("North", "Alpha").await.unwrap();
     store.create_section("North", "Gamma").await.unwrap();
     store.create_section("South", "Beta").await.unwrap();
-    let dep = store.create_department("Board").await.unwrap();
 
     let eid = store
         .create_election("National", "2026-10-15", ElectionScope::National)
@@ -1030,7 +968,6 @@ async fn open_and_close_enforce_transitions_compute_r_and_freeze_roll() {
         .create_position(
             eid,
             crate::PositionInput {
-                department_id: dep,
                 title: "Nat".into(),
                 scope: ElectionScope::National,
                 min_license_rank: None,
@@ -1047,7 +984,6 @@ async fn open_and_close_enforce_transitions_compute_r_and_freeze_roll() {
         .create_position(
             eid,
             crate::PositionInput {
-                department_id: dep,
                 title: "North".into(),
                 scope: ElectionScope::District("North".into()),
                 min_license_rank: None,
@@ -1064,7 +1000,6 @@ async fn open_and_close_enforce_transitions_compute_r_and_freeze_roll() {
         .create_position(
             eid,
             crate::PositionInput {
-                department_id: dep,
                 title: "Alpha".into(),
                 scope: ElectionScope::Section {
                     district: "North".into(),
@@ -1284,7 +1219,6 @@ async fn corrections_queue_high_risk_decisions_and_post_opening_r_invariant() {
     store.create_district("South").await.unwrap();
     store.create_section("North", "Alpha").await.unwrap();
     store.create_section("South", "Beta").await.unwrap();
-    let dep = store.create_department("Board").await.unwrap();
 
     let eid = store
         .create_election("National", "2026-10-15", ElectionScope::National)
@@ -1295,7 +1229,6 @@ async fn corrections_queue_high_risk_decisions_and_post_opening_r_invariant() {
         .create_position(
             eid,
             crate::PositionInput {
-                department_id: dep,
                 title: "North Rep".into(),
                 scope: ElectionScope::District("North".into()),
                 min_license_rank: None,
@@ -1731,4 +1664,142 @@ async fn record_export_writes_one_entry_and_the_chain_still_verifies() {
     assert_eq!(store.verify_audit_chain().await.unwrap(), entries.len());
     // Only the two export kinds are accepted.
     assert!(store.record_export("operator", "other", "x").await.is_err());
+}
+
+#[tokio::test]
+async fn migration_0008_drops_departments_and_keeps_positions_nominees_and_triggers() {
+    use sqlx::Connection;
+    use sqlx::sqlite::SqliteConnectOptions;
+
+    let dir = tempfile::tempdir().unwrap();
+    let main_path = dir.path().join(crate::MAIN_DB);
+    let ballots_path = dir.path().join(crate::BALLOTS_DB);
+
+    // A 0007 database holding one department, one position and one nominee.
+    {
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&main_path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        let mig_dir = tempfile::tempdir().unwrap();
+        for (name, sql) in [
+            (
+                "0001_audit_log.sql",
+                include_str!("../migrations/main/0001_audit_log.sql"),
+            ),
+            (
+                "0002_schema.sql",
+                include_str!("../migrations/main/0002_schema.sql"),
+            ),
+            (
+                "0003_enrollment.sql",
+                include_str!("../migrations/main/0003_enrollment.sql"),
+            ),
+            (
+                "0004_sessions.sql",
+                include_str!("../migrations/main/0004_sessions.sql"),
+            ),
+            (
+                "0005_drop_totp.sql",
+                include_str!("../migrations/main/0005_drop_totp.sql"),
+            ),
+            (
+                "0006_voting.sql",
+                include_str!("../migrations/main/0006_voting.sql"),
+            ),
+            (
+                "0007_results.sql",
+                include_str!("../migrations/main/0007_results.sql"),
+            ),
+        ] {
+            std::fs::write(mig_dir.path().join(name), sql).unwrap();
+        }
+        let migrator = sqlx::migrate::Migrator::new(mig_dir.path()).await.unwrap();
+        migrator.run(&mut conn).await.unwrap();
+        sqlx::query("INSERT INTO departments (id, name, sort_order) VALUES (1, 'Board', 1)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO elections (id, name, date, scope_kind) VALUES (1, 'E', '2026-10-15', 'national')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO positions (id, election_id, department_id, title, sort_order, scope_kind, s1_seconds, s2_seconds)
+             VALUES (1, 1, 1, 'Chair', 1, 'national', 60, 60)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO nominees (id, position_id, display_name, outside_person) VALUES (1, 1, 'Ana', 1)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+    {
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&ballots_path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        let mig_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            mig_dir.path().join("0001_ballots.sql"),
+            include_str!("../migrations/ballots/0001_ballots.sql"),
+        )
+        .unwrap();
+        let migrator = sqlx::migrate::Migrator::new(mig_dir.path()).await.unwrap();
+        migrator.run(&mut conn).await.unwrap();
+        conn.close().await.unwrap();
+    }
+
+    // Store::open applies 0008 on top.
+    let store = Store::open(dir.path()).await.unwrap();
+    let positions = store.positions(1).await.unwrap();
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].title, "Chair");
+    assert_eq!(store.nominees(1).await.unwrap().len(), 1);
+
+    let mut conn = SqliteConnectOptions::new()
+        .filename(&main_path)
+        .connect()
+        .await
+        .unwrap();
+    let departments: Option<(String,)> =
+        sqlx::query_as("SELECT name FROM sqlite_master WHERE name = 'departments'")
+            .fetch_optional(&mut conn)
+            .await
+            .unwrap();
+    assert!(departments.is_none(), "the departments table is dropped");
+    let violations = sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    assert!(violations.is_empty(), "no dangling foreign keys");
+    let triggers: Vec<(String,)> = sqlx::query_as(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'positions' ORDER BY name",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        triggers.into_iter().map(|(n,)| n).collect::<Vec<_>>(),
+        [
+            "positions_state_valid_insert",
+            "positions_state_valid_update",
+            "positions_winner_write_once"
+        ]
+    );
+    let bad_state = sqlx::query("UPDATE positions SET state = 'nonsense' WHERE id = 1")
+        .execute(&mut conn)
+        .await;
+    assert!(bad_state.is_err(), "the state trigger still fires");
 }

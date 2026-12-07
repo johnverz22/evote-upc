@@ -413,11 +413,6 @@ async fn election_with_keys() -> Election {
     );
 
     // Positions and their outside nominees, all ready before the opening.
-    let department = harness
-        .store
-        .create_department("Checkpoint board")
-        .await
-        .unwrap();
     let make = |title: &str, scope: ElectionScope, names: &[&str]| {
         let store = harness.store.clone();
         let title = title.to_owned();
@@ -427,7 +422,6 @@ async fn election_with_keys() -> Election {
                 .create_position(
                     election,
                     PositionInput {
-                        department_id: department,
                         title,
                         scope,
                         min_license_rank: None,

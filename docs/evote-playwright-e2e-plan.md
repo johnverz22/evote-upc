@@ -140,7 +140,7 @@ Priority: **P0** blocks release, **P1** important, **P2** nice to have.
 | OP-06 | P1 | Start-up gate: confirm displayed UTC time | Start is blocked until confirmed; confirmed once per process |
 | OP-07 | P1 | Backup media missing | Start blocked; override needs a typed reason; audit entry appears; override ends on restart |
 | OP-08 | P1 | Admin settings | durations accept 10-3600 and reject outside; `ballot_delay_max_seconds` 0-20; "approve enrollments" toggle persists; each change appears in audit |
-| OP-09 | P1 | Departments | create, rename, reorder; cannot remove a department that has positions |
+| OP-09 | n/a | Retired | Departments no longer exist; the department is typed into the position title |
 | OP-10 | P0 | Create election (national, district, section) | scope validation; draft to registration |
 | OP-11 | P0 | Roll import by CSV: preview then commit | counts of new/changed/unchanged/rejected correct; rejected rows show reasons; commit is atomic |
 | OP-12 | P1 | Roll import by Excel (`.xlsx` from the template) | same assertions as OP-11 |
