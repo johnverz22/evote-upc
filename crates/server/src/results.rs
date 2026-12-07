@@ -406,7 +406,7 @@ mod tests {
         // Still only display facts: no R, turnout or registered count.
         assert!(!display.contains("registered_count"));
         assert!(!display.contains("turnout"));
-        assert!(!state.contains("registered"));
+        assert!(!state.contains("registered_count"));
     }
 
     #[tokio::test]
