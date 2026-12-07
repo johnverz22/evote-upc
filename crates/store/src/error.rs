@@ -1,5 +1,6 @@
 use election_core::audit::ChainError;
 use election_core::session::SessionError;
+use election_core::setup::StageNameError;
 
 /// Errors from the store.
 #[derive(Debug, thiserror::Error)]
@@ -96,6 +97,12 @@ pub enum StoreError {
     SpoolFailed(String),
     #[error("a different key is already imported for this election")]
     KeyAlreadyImported,
+    /// A stage name failed validation (empty, too long, or a control character).
+    #[error("{0}")]
+    InvalidStageName(StageNameError),
+    /// Stage names are display labels fixed once voting opens.
+    #[error("stage names are locked once voting has opened")]
+    StageNamesLocked,
     /// A backup snapshot was refused before it started (M7.7-B).
     #[error("backup refused: {0}")]
     BackupRefused(&'static str),

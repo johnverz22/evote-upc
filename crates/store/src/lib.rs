@@ -898,6 +898,44 @@ impl Store {
         self.writer.update_admin_settings(settings).await
     }
 
+    /// The two stage display names of an election, or `None` when it does not
+    /// exist. They are labels only: stage numbers stay the identity everywhere
+    /// that is signed, stored or counted.
+    pub async fn stage_names(
+        &self,
+        election_id: i64,
+    ) -> Result<Option<election_core::setup::StageNames>, StoreError> {
+        let row: Option<(String, String)> =
+            sqlx::query_as("SELECT stage1_name, stage2_name FROM elections WHERE id = ?")
+                .bind(election_id)
+                .fetch_optional(&self.main_read)
+                .await?;
+        row.map(|(stage1, stage2)| {
+            election_core::setup::StageNames::new(&stage1, &stage2)
+                .map_err(StoreError::InvalidStageName)
+        })
+        .transpose()
+    }
+
+    /// Changes the two stage display names. Allowed in `draft` and `registration`;
+    /// locked once voting opens. Each change is audited with old and new values.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidStageName`] for an empty, over-long or control-character
+    /// name, [`StoreError::StageNamesLocked`] once voting has opened, and
+    /// [`StoreError::ElectionState`] when the election does not exist.
+    pub async fn set_stage_names(
+        &self,
+        election_id: i64,
+        stage1: &str,
+        stage2: &str,
+    ) -> Result<(), StoreError> {
+        self.writer
+            .set_stage_names(election_id, stage1, stage2)
+            .await
+    }
+
     pub async fn positions(&self, election_id: i64) -> Result<Vec<PositionRecord>, StoreError> {
         #[derive(sqlx::FromRow)]
         struct PositionRow {

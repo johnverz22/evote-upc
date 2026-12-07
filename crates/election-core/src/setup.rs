@@ -1,0 +1,556 @@
+//! Pure rules for the guided setup flow (`docs/ui-revision-plan.md`, section 4).
+//!
+//! The common positions offered in step 2, the two editable stage names, the
+//! readiness list shown on the launch step, and the session plan. Nothing here
+//! touches I/O. The server and the store call these functions so the setup
+//! pages and the console cannot disagree.
+
+use thiserror::Error;
+
+use crate::domain::{Geography, PositionId, Scope, VoterAttributes, registered_voter_count};
+
+/// Titles offered as tick boxes in setup step 2, in display order. A ticked title
+/// is copied into an ordinary position that the operator can rename, so changing
+/// this list later affects no existing election.
+pub const COMMON_POSITIONS: [&str; 4] = [
+    "Presbyter",
+    "Secretary",
+    "Apostolic Men's Department President",
+    "Apostolic Men's Secretary",
+];
+
+/// How an election's scope is named when a common title is prefilled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScopeLabel<'a> {
+    National,
+    District(&'a str),
+    Section(&'a str),
+}
+
+/// The title prefilled for a ticked common position. A district or section event
+/// puts the scope in front ("Section Alpha Presbyter"). The operator can edit the
+/// text before saving, so this is a suggestion and never a rule.
+#[must_use]
+pub fn suggested_title(scope: ScopeLabel<'_>, common_title: &str) -> String {
+    let (prefix, name) = match scope {
+        ScopeLabel::National => return common_title.to_owned(),
+        ScopeLabel::District(name) => ("District", name.trim()),
+        ScopeLabel::Section(name) => ("Section", name.trim()),
+    };
+    if name.is_empty() {
+        return common_title.to_owned();
+    }
+    format!("{prefix} {name} {common_title}")
+}
+
+/// Longest stage name, in characters. The error text in [`StageNameError`] repeats
+/// this number, and a test keeps the two together.
+pub const STAGE_NAME_MAX_CHARS: usize = 40;
+/// Default label for stage 1, the nomination vote.
+pub const DEFAULT_STAGE1_NAME: &str = "Nomination";
+/// Default label for stage 2, the election among the top three.
+pub const DEFAULT_STAGE2_NAME: &str = "Election";
+
+/// Why a stage name was refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum StageNameError {
+    #[error("a stage name must not be empty")]
+    Empty,
+    #[error("a stage name must be at most 40 characters")]
+    TooLong,
+    #[error("a stage name must not contain control characters")]
+    ControlCharacter,
+}
+
+/// Validates one stage name and returns it trimmed.
+///
+/// # Errors
+///
+/// [`StageNameError`] when the trimmed name is empty, longer than
+/// [`STAGE_NAME_MAX_CHARS`] characters, or contains a control character
+/// (including a line break).
+pub fn validate_stage_name(raw: &str) -> Result<String, StageNameError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(StageNameError::Empty);
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(StageNameError::ControlCharacter);
+    }
+    if trimmed.chars().count() > STAGE_NAME_MAX_CHARS {
+        return Err(StageNameError::TooLong);
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// The two display labels of an election. Stage numbers 1 and 2 stay the identity
+/// everywhere that is signed, stored or counted; these names change presentation
+/// only.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StageNames {
+    stage1: String,
+    stage2: String,
+}
+
+impl StageNames {
+    /// Builds a validated pair.
+    ///
+    /// # Errors
+    ///
+    /// The first [`StageNameError`] found, checking stage 1 before stage 2.
+    pub fn new(stage1: &str, stage2: &str) -> Result<Self, StageNameError> {
+        Ok(Self {
+            stage1: validate_stage_name(stage1)?,
+            stage2: validate_stage_name(stage2)?,
+        })
+    }
+
+    /// "Nomination" and "Election".
+    #[must_use]
+    pub fn defaults() -> Self {
+        Self {
+            stage1: DEFAULT_STAGE1_NAME.to_owned(),
+            stage2: DEFAULT_STAGE2_NAME.to_owned(),
+        }
+    }
+
+    #[must_use]
+    pub fn stage1(&self) -> &str {
+        &self.stage1
+    }
+
+    #[must_use]
+    pub fn stage2(&self) -> &str {
+        &self.stage2
+    }
+
+    /// The name shown with its number, for example "Stage 1: Nomination". A
+    /// stage other than 1 or 2 has no label.
+    #[must_use]
+    pub fn label(&self, stage: u8) -> Option<String> {
+        match stage {
+            1 => Some(format!("Stage 1: {}", self.stage1)),
+            2 => Some(format!("Stage 2: {}", self.stage2)),
+            _ => None,
+        }
+    }
+}
+
+/// Shortest stage duration the setup accepts, in seconds. [`PlanError`] repeats
+/// both bounds in its message, and a test keeps them together.
+pub const MIN_STAGE_SECONDS: u32 = 10;
+/// Longest stage duration the setup accepts, in seconds.
+pub const MAX_STAGE_SECONDS: u32 = 3600;
+
+/// One uniform duration applies to both stages of every position.
+///
+/// # Errors
+///
+/// [`PlanError::DurationOutOfRange`] outside `MIN_STAGE_SECONDS..=MAX_STAGE_SECONDS`.
+pub fn validate_stage_seconds(seconds: u32) -> Result<u32, PlanError> {
+    if (MIN_STAGE_SECONDS..=MAX_STAGE_SECONDS).contains(&seconds) {
+        Ok(seconds)
+    } else {
+        Err(PlanError::DurationOutOfRange)
+    }
+}
+
+/// Why a session plan could not be built.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum PlanError {
+    #[error("the stage duration must be between 10 and 3600 seconds")]
+    DurationOutOfRange,
+}
+
+/// A position as the session plan needs it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlanPosition {
+    pub id: PositionId,
+    pub title: String,
+    pub scope: Scope,
+    pub sort_order: i64,
+}
+
+/// One row of the launch step's session plan.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlannedSession {
+    pub position_id: PositionId,
+    pub title: String,
+    pub scope: Scope,
+    /// Registered voters in the position's scope: those with an active device.
+    /// Counted from the voters passed in, so before opening it is the count so
+    /// far and at opening it is frozen as `R`.
+    pub registered: u64,
+    pub stage1_seconds: u32,
+    pub stage2_seconds: u32,
+}
+
+/// The running order of position sessions, one after the other. Positions are
+/// ordered by `sort_order`, then by id. Both stages of every position get the same
+/// duration. `registered_voters` holds only voters with an active device.
+///
+/// # Errors
+///
+/// [`PlanError::DurationOutOfRange`] when `stage_seconds` is outside the accepted
+/// range.
+pub fn plan_sessions(
+    positions: &[PlanPosition],
+    registered_voters: &[VoterAttributes],
+    geography: &Geography,
+    stage_seconds: u32,
+) -> Result<Vec<PlannedSession>, PlanError> {
+    let seconds = validate_stage_seconds(stage_seconds)?;
+    let mut ordered: Vec<&PlanPosition> = positions.iter().collect();
+    ordered.sort_by_key(|position| (position.sort_order, position.id));
+    Ok(ordered
+        .into_iter()
+        .map(|position| PlannedSession {
+            position_id: position.id,
+            title: position.title.clone(),
+            scope: position.scope,
+            registered: registered_voter_count(position.scope, registered_voters, geography),
+            stage1_seconds: seconds,
+            stage2_seconds: seconds,
+        })
+        .collect())
+}
+
+/// What the launch step needs to know about an election.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReadinessInput {
+    pub position_count: u64,
+    pub roll_voters: u64,
+    /// Voters with an active device.
+    pub enrolled_voters: u64,
+    /// Devices waiting for operator approval. They do not count as registered.
+    pub pending_approvals: u64,
+    pub has_public_key: bool,
+    pub has_signing_key: bool,
+    pub has_backup_recipient: bool,
+    pub startup_checks_ok: bool,
+}
+
+/// One thing that stops voting from opening. The server maps each to the page
+/// that fixes it.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum MissingItem {
+    NoPositions,
+    EmptyRoll,
+    NoEnrolledVoters,
+    PendingApprovals,
+    NoPublicKey,
+    NoSigningKey,
+    NoBackupRecipient,
+    StartupChecksFailing,
+}
+
+impl MissingItem {
+    /// A stable code for tests and logs.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoPositions => "no_positions",
+            Self::EmptyRoll => "empty_roll",
+            Self::NoEnrolledVoters => "no_enrolled_voters",
+            Self::PendingApprovals => "pending_approvals",
+            Self::NoPublicKey => "no_public_key",
+            Self::NoSigningKey => "no_signing_key",
+            Self::NoBackupRecipient => "no_backup_recipient",
+            Self::StartupChecksFailing => "startup_checks_failing",
+        }
+    }
+
+    /// The line shown in the readiness checklist.
+    #[must_use]
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::NoPositions => "Add at least one position.",
+            Self::EmptyRoll => "Add voters to the roll.",
+            Self::NoEnrolledVoters => "At least one voter must enroll a phone.",
+            Self::PendingApprovals => "Approve or revoke the enrollments that are waiting.",
+            Self::NoPublicKey => "Import the tally public key.",
+            Self::NoSigningKey => "Import the signing key.",
+            Self::NoBackupRecipient => "Set the backup recipient.",
+            Self::StartupChecksFailing => "Fix the failing start-up checks.",
+        }
+    }
+}
+
+/// The items that still block opening, in checklist order. Empty means ready.
+/// Nominees are not listed: they are confirmed on the console before each
+/// position starts.
+#[must_use]
+pub fn missing_items(input: &ReadinessInput) -> Vec<MissingItem> {
+    let mut missing = Vec::new();
+    if input.position_count == 0 {
+        missing.push(MissingItem::NoPositions);
+    }
+    if input.roll_voters == 0 {
+        missing.push(MissingItem::EmptyRoll);
+    } else if input.enrolled_voters == 0 {
+        missing.push(MissingItem::NoEnrolledVoters);
+    }
+    if input.pending_approvals > 0 {
+        missing.push(MissingItem::PendingApprovals);
+    }
+    if !input.has_public_key {
+        missing.push(MissingItem::NoPublicKey);
+    }
+    if !input.has_signing_key {
+        missing.push(MissingItem::NoSigningKey);
+    }
+    if !input.has_backup_recipient {
+        missing.push(MissingItem::NoBackupRecipient);
+    }
+    if !input.startup_checks_ok {
+        missing.push(MissingItem::StartupChecksFailing);
+    }
+    missing
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::domain::{CivilDate, DistrictId, Section, SectionId, Sex, VoterId};
+
+    #[test]
+    fn common_positions_are_unique_and_not_empty() {
+        let mut seen = BTreeSet::new();
+        for title in COMMON_POSITIONS {
+            assert!(!title.trim().is_empty());
+            assert_eq!(title, title.trim());
+            assert!(seen.insert(title.to_lowercase()), "duplicate {title}");
+        }
+        assert_eq!(seen.len(), COMMON_POSITIONS.len());
+    }
+
+    #[test]
+    fn suggested_title_puts_the_scope_name_in_front() {
+        assert_eq!(
+            suggested_title(ScopeLabel::National, "Presbyter"),
+            "Presbyter"
+        );
+        assert_eq!(
+            suggested_title(ScopeLabel::District(" North "), "Secretary"),
+            "District North Secretary"
+        );
+        assert_eq!(
+            suggested_title(ScopeLabel::Section("Alpha"), "Presbyter"),
+            "Section Alpha Presbyter"
+        );
+        assert_eq!(
+            suggested_title(ScopeLabel::Section("  "), "Presbyter"),
+            "Presbyter"
+        );
+    }
+
+    #[test]
+    fn stage_names_are_trimmed_and_bounded() {
+        assert_eq!(validate_stage_name("  Nomination "), Ok("Nomination".into()));
+        assert_eq!(validate_stage_name("   "), Err(StageNameError::Empty));
+        assert_eq!(validate_stage_name(""), Err(StageNameError::Empty));
+        assert_eq!(
+            validate_stage_name("line\nbreak"),
+            Err(StageNameError::ControlCharacter)
+        );
+        assert_eq!(
+            validate_stage_name("tab\there"),
+            Err(StageNameError::ControlCharacter)
+        );
+        let longest = "a".repeat(STAGE_NAME_MAX_CHARS);
+        assert_eq!(validate_stage_name(&longest), Ok(longest));
+        let too_long = "a".repeat(STAGE_NAME_MAX_CHARS + 1);
+        assert_eq!(validate_stage_name(&too_long), Err(StageNameError::TooLong));
+    }
+
+    #[test]
+    fn error_messages_repeat_the_limits() {
+        assert!(
+            StageNameError::TooLong
+                .to_string()
+                .contains(&STAGE_NAME_MAX_CHARS.to_string())
+        );
+        let message = PlanError::DurationOutOfRange.to_string();
+        assert!(message.contains(&MIN_STAGE_SECONDS.to_string()));
+        assert!(message.contains(&MAX_STAGE_SECONDS.to_string()));
+    }
+
+    #[test]
+    fn stage_name_length_counts_characters_not_bytes() {
+        let name = "é".repeat(STAGE_NAME_MAX_CHARS);
+        assert!(name.len() > STAGE_NAME_MAX_CHARS);
+        assert_eq!(validate_stage_name(&name), Ok(name));
+    }
+
+    #[test]
+    fn stage_names_default_and_label_with_the_number() {
+        let defaults = StageNames::defaults();
+        assert_eq!(defaults.stage1(), "Nomination");
+        assert_eq!(defaults.stage2(), "Election");
+        assert_eq!(defaults.label(1).as_deref(), Some("Stage 1: Nomination"));
+        assert_eq!(defaults.label(2).as_deref(), Some("Stage 2: Election"));
+        assert_eq!(defaults.label(3), None);
+        let custom = StageNames::new(" Nominate ", "Final vote").unwrap();
+        assert_eq!(custom.label(1).as_deref(), Some("Stage 1: Nominate"));
+        assert_eq!(custom.label(2).as_deref(), Some("Stage 2: Final vote"));
+        assert_eq!(StageNames::new("", "x"), Err(StageNameError::Empty));
+        assert_eq!(StageNames::new("x", "  "), Err(StageNameError::Empty));
+    }
+
+    fn geography() -> Geography {
+        Geography::new([
+            Section {
+                id: SectionId(10),
+                district_id: DistrictId(1),
+            },
+            Section {
+                id: SectionId(20),
+                district_id: DistrictId(2),
+            },
+        ])
+        .unwrap()
+    }
+
+    fn voter(id: u64, section: u64, district: u64) -> VoterAttributes {
+        VoterAttributes {
+            id: VoterId(id),
+            birth_date: CivilDate::new(1990, 1, 1).unwrap(),
+            sex: Sex::Male,
+            district_id: DistrictId(district),
+            section_id: SectionId(section),
+            license_rank: None,
+        }
+    }
+
+    fn position(id: u64, title: &str, scope: Scope, sort_order: i64) -> PlanPosition {
+        PlanPosition {
+            id: PositionId(id),
+            title: title.to_owned(),
+            scope,
+            sort_order,
+        }
+    }
+
+    #[test]
+    fn plan_orders_positions_counts_registered_voters_and_uses_one_duration() {
+        let voters = [voter(1, 10, 1), voter(2, 20, 2), voter(3, 10, 1)];
+        let positions = [
+            position(3, "Third", Scope::Section(SectionId(20)), 2),
+            position(2, "Second", Scope::District(DistrictId(1)), 1),
+            position(1, "First", Scope::National, 1),
+        ];
+        let plan = plan_sessions(&positions, &voters, &geography(), 90).unwrap();
+        let titles: Vec<&str> = plan.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(titles, ["First", "Second", "Third"]);
+        let registered: Vec<u64> = plan.iter().map(|row| row.registered).collect();
+        assert_eq!(registered, [3, 2, 1]);
+        assert!(
+            plan.iter()
+                .all(|row| row.stage1_seconds == 90 && row.stage2_seconds == 90)
+        );
+    }
+
+    #[test]
+    fn plan_with_no_registered_voters_counts_zero() {
+        let positions = [position(1, "Only", Scope::National, 0)];
+        let plan = plan_sessions(&positions, &[], &geography(), 60).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].registered, 0);
+    }
+
+    #[test]
+    fn plan_refuses_a_duration_outside_the_range() {
+        let positions = [position(1, "Only", Scope::National, 0)];
+        for bad in [0, MIN_STAGE_SECONDS - 1, MAX_STAGE_SECONDS + 1] {
+            assert_eq!(
+                plan_sessions(&positions, &[], &geography(), bad),
+                Err(PlanError::DurationOutOfRange)
+            );
+        }
+        for good in [MIN_STAGE_SECONDS, MAX_STAGE_SECONDS] {
+            assert!(plan_sessions(&positions, &[], &geography(), good).is_ok());
+        }
+    }
+
+    fn ready_input() -> ReadinessInput {
+        ReadinessInput {
+            position_count: 2,
+            roll_voters: 100,
+            enrolled_voters: 80,
+            pending_approvals: 0,
+            has_public_key: true,
+            has_signing_key: true,
+            has_backup_recipient: true,
+            startup_checks_ok: true,
+        }
+    }
+
+    #[test]
+    fn a_complete_election_has_nothing_missing() {
+        assert!(missing_items(&ready_input()).is_empty());
+    }
+
+    #[test]
+    fn each_gap_is_reported_once_in_checklist_order() {
+        let nothing = ReadinessInput {
+            position_count: 0,
+            roll_voters: 0,
+            enrolled_voters: 0,
+            pending_approvals: 0,
+            has_public_key: false,
+            has_signing_key: false,
+            has_backup_recipient: false,
+            startup_checks_ok: false,
+        };
+        assert_eq!(
+            missing_items(&nothing),
+            [
+                MissingItem::NoPositions,
+                MissingItem::EmptyRoll,
+                MissingItem::NoPublicKey,
+                MissingItem::NoSigningKey,
+                MissingItem::NoBackupRecipient,
+                MissingItem::StartupChecksFailing,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_roll_without_enrollments_asks_for_enrollments() {
+        let input = ReadinessInput {
+            enrolled_voters: 0,
+            ..ready_input()
+        };
+        assert_eq!(missing_items(&input), [MissingItem::NoEnrolledVoters]);
+    }
+
+    #[test]
+    fn waiting_approvals_block_opening() {
+        let input = ReadinessInput {
+            pending_approvals: 3,
+            ..ready_input()
+        };
+        assert_eq!(missing_items(&input), [MissingItem::PendingApprovals]);
+    }
+
+    #[test]
+    fn missing_item_codes_and_descriptions_are_unique_and_not_empty() {
+        let all = [
+            MissingItem::NoPositions,
+            MissingItem::EmptyRoll,
+            MissingItem::NoEnrolledVoters,
+            MissingItem::PendingApprovals,
+            MissingItem::NoPublicKey,
+            MissingItem::NoSigningKey,
+            MissingItem::NoBackupRecipient,
+            MissingItem::StartupChecksFailing,
+        ];
+        let codes: BTreeSet<&str> = all.iter().map(|item| item.as_str()).collect();
+        let texts: BTreeSet<&str> = all.iter().map(|item| item.description()).collect();
+        assert_eq!(codes.len(), all.len());
+        assert_eq!(texts.len(), all.len());
+        assert!(texts.iter().all(|text| !text.is_empty()));
+    }
+}

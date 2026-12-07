@@ -1803,3 +1803,116 @@ async fn migration_0008_drops_departments_and_keeps_positions_nominees_and_trigg
         .await;
     assert!(bad_state.is_err(), "the state trigger still fires");
 }
+
+#[tokio::test]
+async fn stage_names_default_then_change_with_an_audit_entry() {
+    use election_core::setup::{StageNameError, StageNames};
+
+    let (dir, store) = open_temp().await;
+    let election_id = draft_election(dir.path()).await;
+
+    // The columns default to the names election-core defines.
+    assert_eq!(
+        store.stage_names(election_id).await.unwrap(),
+        Some(StageNames::defaults())
+    );
+    assert_eq!(store.stage_names(99).await.unwrap(), None);
+
+    store
+        .set_stage_names(election_id, "  Nominate ", "Final vote")
+        .await
+        .unwrap();
+    let names = store.stage_names(election_id).await.unwrap().unwrap();
+    assert_eq!(names.stage1(), "Nominate");
+    assert_eq!(names.stage2(), "Final vote");
+    let actions = store.audit_actions().await.unwrap();
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|action| action.as_str() == "stage_names_changed")
+            .count(),
+        1
+    );
+    let entries = store.audit_entries().await.unwrap();
+    let change = entries
+        .iter()
+        .find(|entry| entry.action == "stage_names_changed")
+        .unwrap();
+    assert!(change.detail.contains("old_stage1=Nomination"));
+    assert!(change.detail.contains("new_stage1=Nominate"));
+    assert!(change.detail.contains("new_stage2=Final vote"));
+
+    // Saving the same names again changes nothing and writes no audit entry.
+    store
+        .set_stage_names(election_id, "Nominate", "Final vote")
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .audit_actions()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|action| action.as_str() == "stage_names_changed")
+            .count(),
+        1
+    );
+
+    // Invalid names are refused and leave the stored names alone.
+    assert!(matches!(
+        store.set_stage_names(election_id, "  ", "x").await,
+        Err(StoreError::InvalidStageName(StageNameError::Empty))
+    ));
+    assert!(matches!(
+        store
+            .set_stage_names(election_id, &"a".repeat(41), "x")
+            .await,
+        Err(StoreError::InvalidStageName(StageNameError::TooLong))
+    ));
+    assert!(matches!(
+        store.set_stage_names(election_id, "a\nb", "x").await,
+        Err(StoreError::InvalidStageName(
+            StageNameError::ControlCharacter
+        ))
+    ));
+    assert_eq!(
+        store.stage_names(election_id).await.unwrap().unwrap(),
+        names
+    );
+    assert!(matches!(
+        store.set_stage_names(99, "a", "b").await,
+        Err(StoreError::ElectionState)
+    ));
+    store.verify_audit_chain().await.unwrap();
+}
+
+#[tokio::test]
+async fn stage_names_lock_when_voting_opens() {
+    let (dir, store) = open_temp().await;
+    let election_id = draft_election(dir.path()).await;
+    let mut conn = raw(dir.path(), MAIN_DB).await;
+
+    // Registration still allows a change.
+    conn.execute("UPDATE elections SET status = 'registration' WHERE id = 1")
+        .await
+        .unwrap();
+    store
+        .set_stage_names(election_id, "One", "Two")
+        .await
+        .unwrap();
+
+    for status in ["open", "closed", "archived"] {
+        conn.execute(format!("UPDATE elections SET status = '{status}' WHERE id = 1").as_str())
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                store.set_stage_names(election_id, "Three", "Four").await,
+                Err(StoreError::StageNamesLocked)
+            ),
+            "{status} locks the names"
+        );
+    }
+    let names = store.stage_names(election_id).await.unwrap().unwrap();
+    assert_eq!((names.stage1(), names.stage2()), ("One", "Two"));
+}

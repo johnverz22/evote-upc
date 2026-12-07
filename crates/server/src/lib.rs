@@ -1049,8 +1049,10 @@ pub(crate) fn store_error_response(error: StoreError, back_href: &str) -> Respon
         | StoreError::SessionSuspended
         | StoreError::SessionNotSuspended
         | StoreError::DuplicateNominee
+        | StoreError::StageNamesLocked
         | StoreError::KeyAlreadyImported => StatusCode::CONFLICT,
         StoreError::PositionOutOfScope
+        | StoreError::InvalidStageName(_)
         | StoreError::InvalidPositionRule(_)
         | StoreError::InvalidReference(_)
         | StoreError::ExceptionReasonRequired

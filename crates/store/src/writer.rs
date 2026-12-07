@@ -155,6 +155,12 @@ enum Command {
         settings: AdminSettings,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
+    SetStageNames {
+        election_id: i64,
+        stage1: String,
+        stage2: String,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
     FinishBallots {
         position_session_id: i64,
         reply: oneshot::Sender<Result<BallotTotals, StoreError>>,
@@ -594,6 +600,20 @@ impl WriterHandle {
         self.reference_command(|reply| Command::UpdateAdminSettings { settings, reply })
             .await
     }
+    pub(crate) async fn set_stage_names(
+        &self,
+        election_id: i64,
+        stage1: &str,
+        stage2: &str,
+    ) -> Result<(), StoreError> {
+        self.reference_command(|reply| Command::SetStageNames {
+            election_id,
+            stage1: stage1.to_owned(),
+            stage2: stage2.to_owned(),
+            reply,
+        })
+        .await
+    }
     pub(crate) async fn record_participation(
         &self,
         entries: Vec<ParticipationEntry>,
@@ -957,6 +977,15 @@ async fn run(mut conn: SqliteConnection, mut side: BallotSide, mut rx: mpsc::Rec
             }
             Command::UpdateAdminSettings { settings, reply } => {
                 let result = update_admin_settings(&mut conn, settings).await;
+                let _ = reply.send(result);
+            }
+            Command::SetStageNames {
+                election_id,
+                stage1,
+                stage2,
+                reply,
+            } => {
+                let result = set_stage_names(&mut conn, election_id, &stage1, &stage2).await;
                 let _ = reply.send(result);
             }
             Command::RecordParticipation { entries, reply } => {
@@ -3280,6 +3309,55 @@ async fn update_admin_settings(
             settings.s2_default_seconds,
             settings.approve_enrollments,
             settings.ballot_delay_max_seconds
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Changes an election's two stage display names. Allowed while the election is a
+/// `draft` or in `registration`; once voting opens the names are fixed, which is
+/// before any position session can start. A change that leaves both names as they
+/// are writes nothing. Each real change writes a `stage_names_changed` audit entry
+/// with the old and new values in the same transaction.
+async fn set_stage_names(
+    conn: &mut SqliteConnection,
+    election_id: i64,
+    stage1: &str,
+    stage2: &str,
+) -> Result<(), StoreError> {
+    let names = election_core::setup::StageNames::new(stage1, stage2)
+        .map_err(StoreError::InvalidStageName)?;
+    let mut tx = conn.begin().await?;
+    let current: Option<(String, String, String)> =
+        sqlx::query_as("SELECT status, stage1_name, stage2_name FROM elections WHERE id = ?")
+            .bind(election_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((status, old1, old2)) = current else {
+        return Err(StoreError::ElectionState);
+    };
+    if !matches!(status.as_str(), "draft" | "registration") {
+        return Err(StoreError::StageNamesLocked);
+    }
+    if old1 == names.stage1() && old2 == names.stage2() {
+        return Ok(());
+    }
+    sqlx::query("UPDATE elections SET stage1_name = ?, stage2_name = ? WHERE id = ?")
+        .bind(names.stage1())
+        .bind(names.stage2())
+        .bind(election_id)
+        .execute(&mut *tx)
+        .await?;
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "stage_names_changed",
+        &format!(
+            "election_id={election_id}; old_stage1={old1}; old_stage2={old2}; new_stage1={}; new_stage2={}",
+            names.stage1(),
+            names.stage2()
         ),
     )
     .await?;

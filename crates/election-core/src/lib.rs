@@ -11,5 +11,6 @@ pub mod pin;
 pub mod reconcile;
 pub mod rules;
 pub mod session;
+pub mod setup;
 pub mod spool;
 pub mod utc;

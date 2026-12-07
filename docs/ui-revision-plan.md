@@ -1,6 +1,6 @@
 # UI revision plan
 
-Status: decisions confirmed 2026-12-07 (section 2); setup-flow decisions 7 to 10 added 2026-12-07 and awaiting confirmation (section 7); phases 1 and 2 done, phase 3 next.
+Status: all decisions confirmed 2026-12-07 (section 2); the answers to the earlier open questions are recorded in section 7; phases 1, 2 and 3A done, phase 3B next.
 
 This plan covers four requested changes and a new color palette:
 
@@ -8,7 +8,7 @@ This plan covers four requested changes and a new color palette:
 2. Fix the operator UI. It currently reuses the enlarged mobile styles, the menus are plain link rows, and the select chevron sits in the wrong place.
 3. Build the operator pages from reusable components so they look and behave the same. Use Tailwind, and decide between React, Vue or no client framework.
 4. Replace the color palette, taking only what is needed from the supplied civic design-system note.
-5. Replace the scattered setup pages with a guided, stepped setup when an election is first created (section 4): event details, positions, requirements per position, voter roll, then launch with two editable stage names.
+5. Replace the scattered setup pages with a guided, stepped setup when an election is first created (section 4): event details, positions, requirements per position, voter roll, voter enrollment through one QR code, then launch with two editable stage names and one stage duration.
 
 Where this plan conflicts with `docs/software-plan.md` or `docs/design-specification.md` (both still describe departments), this plan wins for these changes and those two documents are updated as part of phase 1.
 
@@ -25,7 +25,7 @@ Where this plan conflicts with `docs/software-plan.md` or `docs/design-specifica
 | Constraints | The binary is one Rust executable. `AGENTS.md` requires embedded assets only (no CDN, no external fonts), works offline, and the CSP is `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:`. No inline styles are allowed. Rules stay out of JavaScript. |
 | Departments | A `departments` table, `positions.department_id`, `DepartmentId` in `election-core`, store functions (create, rename, remove, reorder, `DepartmentInUse`), five operator routes, a department `<select>` on the positions form, and `department` in the live session JSON, the venue display, the ballot, printed results, results pages and `session-live.js`. The e2e specs in `e2e/specs/operator/setup.spec.ts` and `e2e/fixtures/operator.ts` also create departments. |
 
-## 2. Decisions (1 to 6 confirmed; 7 to 10 added with the setup flow, to confirm)
+## 2. Decisions (all confirmed 2026-12-07)
 
 | # | Decision | Consequence |
 | --- | --- | --- |
@@ -37,8 +37,13 @@ Where this plan conflicts with `docs/software-plan.md` or `docs/design-specifica
 | 6 | System font stack. No bundled font. | Nothing to license or vendor. Codes use the system monospace with `tabular-nums slashed-zero`. |
 | 7 | The setup wizard is server-rendered, one URL per step, and every step saves when it is submitted. | The election exists as a `draft` from step 1, so a closed tab or a reload loses nothing and the operator resumes where they stopped. No client state, no new JSON endpoints. |
 | 8 | Step completion is derived from the data, never stored. | No new "wizard progress" column. A step is done when its data is valid, so editing a position later cannot leave a stale checkmark. |
-| 9 | The two stage names are display labels only. Stage numbers 1 and 2 stay the identity everywhere that is signed, stored or counted. | The rules in section 6 of `docs/software-plan.md` do not change. Names live on the election (migration 0009), default to "Nomination" and "Election", and always appear with the number, for example "Stage 1: Nomination". |
-| 10 | The common positions are a hard-coded list in `election-core`. The operator ticks the ones wanted and adds others by typing a title. | No catalog table and no catalog screen. A chosen title is copied into an ordinary position that can be renamed, so changing the list later affects no existing election. |
+| 9 | The two stage names are display labels only. Stage numbers 1 and 2 stay the identity everywhere that is signed, stored or counted. Names lock when voting opens. | The rules in section 6 of `docs/software-plan.md` do not change. Names live on the election (migration 0009), default to "Nomination" and "Election", and always appear with the number, for example "Stage 1: Nomination". They can change in `draft` and `registration`, which is before any session can start; every change is audited. |
+| 10 | The common positions are a hard-coded list of four in `election-core`: Presbyter, Secretary, Apostolic Men's Department President, Apostolic Men's Secretary. The operator edits titles freely. | No catalog table and no catalog screen. A ticked title is copied into an ordinary position. When the event scope is a district or a section, the title box is prefilled with the scope name in front (for example "Section Alpha Presbyter"), as a suggestion the operator can edit. |
+| 11 | Nominees are not a setup step. They are confirmed on the console just before each position starts. | The pool is the roll voters inside the position's scope, and a new nominee (roll voter or outside person) can be added on the fly. Names can be added before each session and never after it starts. Nominees are not required before voting opens, so the launch checklist does not list them. |
+| 12 | Enrollment is its own setup step (step 5), between the roll and launch. The operator shows one universal QR code for the whole event. A voter enrolls with license number and birth date typed without dashes. | The server strips dashes and spaces from both inputs before matching (stored values are unchanged) and accepts the birth date as `YYYYMMDD` or `YYYY-MM-DD`. The PIN and device steps do not change. The step starts registration, so there is no one-button launch that skips phones. |
+| 13 | `R` is the number of voters inside a position's scope who hold an active enrolled device when voting opens, fixed at that moment. It is no longer the roll count. | A voter who did not enroll cannot vote and is not in `R`. Opening needs at least one active device and no enrollment waiting for approval. The roll hash is still recorded at opening. This changes `open_election`, the documents (section 4 lists them) and the test fixtures, so it is phase 3B. |
+| 14 | One stage duration for both stages of every position, chosen at the launch step. | Stored in the existing per-position `s1_seconds` and `s2_seconds`, both set to the same value, so no schema change. It is prefilled from the settings default and bounded to 10 to 3600 seconds. The Positions page can still edit one position afterwards. |
+| 15 | The QR code is drawn server-side as inline SVG with the `qrcode` crate. | New dependency (pure Rust, no image decoder), added to `[workspace.dependencies]` and checked by `cargo-deny` when phase 4 builds step 5. Nothing is fetched at run time, and the CSP is unchanged. |
 
 ## 3. Palette
 
@@ -73,57 +78,72 @@ Rules carried over:
 
 ## 4. Guided setup flow
 
-A stepper for an election in `draft` (and `registration`, so a late change is still possible). It replaces the single create form and links the existing pages in the order they are needed. Those pages stay as the normal management pages after setup.
+A stepper for an election in `draft` and `registration` (so a late change is still possible). It replaces the single create form and links the existing pages in the order they are needed. Those pages stay as the normal management pages after setup.
 
-URLs: `GET /operator/elections/new` (step 1, creates nothing until submitted) and `GET|POST /operator/elections/{id}/setup/{step}` with `step` one of `details`, `positions`, `requirements`, `voters`, `launch`. A submit saves, then redirects to the next step. Back and the stepper links never discard saved data. A step that is not reachable yet redirects to the first incomplete step. Once the election is `open`, the setup URLs redirect to the console.
+URLs: `GET /operator/elections/new` (step 1, creates nothing until submitted) and `GET|POST /operator/elections/{id}/setup/{step}` with `step` one of `details`, `positions`, `requirements`, `voters`, `enrollment`, `launch`. A submit saves, then redirects to the next step. Back and the stepper links never discard saved data. A step that is not reachable yet redirects to the first incomplete step. Once the election is `open`, the setup URLs redirect to the console.
 
 | # | Step | What the operator does | Done when (derived) |
 | --- | --- | --- | --- |
 | 1 | Event | Name, date, scope (national, district plus district, section plus section). Submitting creates the draft election and goes to step 2. | The election exists. |
-| 2 | Positions | Tick from the common positions (below), or type a title and press Add for one that is not listed. Selected positions appear in an ordered list that can be reordered and removed. Scope defaults to the event's scope. | At least one position. |
+| 2 | Positions | Tick from the common positions (below), or type a title and press Add for one that is not listed. Each selected position shows its title in an editable box, prefilled with the scope name in front when the event is a district or a section. Selected positions appear in an ordered list that can be reordered and removed. Scope defaults to the event's scope. | At least one position. |
 | 3 | Requirements | One card per position: scope (inside the event's scope), minimum license level, minimum and maximum age as of the election date, sex (any, female only, male only). All are optional and advisory, exactly the existing nominee rules. A "same as above" shortcut copies the previous card, and "no requirements" is the default. | Every position has valid rules (age range not inverted). Always reachable, never blocking on empty rules. |
-| 4 | Voters | Two ways to fill the roll, side by side: the form for one voter (reception form, section 4.3 of the software plan) or an XLSX upload with the existing preview and atomic commit (section 4.2). The template download and a running count of voters, districts and sections sit above both. | At least one voter on the roll. The operator can skip it; step 5 then shows it as missing. |
-| 5 | Launch | See "Launch step" below. | The election is `open` or the checklist is all clear and the operator pressed the final button. |
+| 4 | Voters | Fill the roll: the form for one voter (reception form, section 4.3 of the software plan) or an XLSX upload with the existing preview and atomic commit (section 4.2). The template download and a running count of voters, districts and sections sit above both. | At least one voter on the roll. The operator can skip it; step 6 then shows it as missing. |
+| 5 | Enrollment | A "Start enrollment" button moves the election from `draft` to `registration` (the existing action). The page then shows one universal QR code and the address it opens, with the instruction "Enter your license number and birth date without dashes". Beside it: a live count of enrolled voters against the roll, the "approve enrollments" setting, and a link to the existing enrollment list (approve, revoke). The roll can still be corrected here with the reception form. | At least one active device. |
+| 6 | Launch | See "Launch step" below. | The election is `open`. |
 
 ### Common positions
 
-Shown as tick boxes in step 2, in this order. The text becomes the position title, so the department rule from phase 1 still applies: write the department into the title when it matters (for example "Youth, President").
+Shown as tick boxes in step 2, in this order:
 
-- President
-- Vice President
-- Secretary
-- Treasurer
-- Auditor
-- Public Relations Officer
 - Presbyter
-- Youth, President
-- Ladies, President
-- Sunday School Director
+- Secretary
+- Apostolic Men's Department President
+- Apostolic Men's Secretary
 
-The list is a constant in `election-core` with a test that titles are unique and not empty. The exact list is for the operator to confirm (section 7).
+The operator edits titles themselves, so the text only seeds an ordinary position. For a district or section event the box is prefilled "District [name] Presbyter" or "Section [name] Presbyter" and so on; for a national event the title is used as listed. The list and the prefill are `election_core::setup::COMMON_POSITIONS` and `suggested_title`, with a test that titles are unique, trimmed and not empty.
+
+### Voter enrollment
+
+Phones enroll while the election is in `registration`. The roll (step 4) decides who may enroll; the existing match, confirm, PIN and credential flow (section 5 of the software plan) is unchanged except for input handling.
+
+- One QR code for the whole event, shown on the enrollment step and on a printable page. It opens the voter site; there is no per-voter code.
+- The match step takes the license number and birth date typed without dashes. Both are normalized the same way for matching and for the rate-limit keys, so "AB-123" and "AB123" are one voter, and `19900115` and `1990-01-15` are one date.
+- The number of voters who finish enrollment, not the roll size, is what counts at opening (decision 13).
+
+### Registered voters, `R`
+
+`R` for a position is the number of voters inside its scope with an `active` device at the moment voting opens, fixed then. The stage 1 rule `3 * N >= 2 * R` is unchanged; only the source of `R` changes. Consequences:
+
+- Opening needs at least one active device and no device waiting for approval (the checklist shows both).
+- A vacancy round reuses the frozen `R` of its original position's registered set.
+- The session plan on the launch step shows the count so far, because it can still grow until the operator opens voting.
+- Documents to update with the code in phase 3B: `docs/software-plan.md` (sections 1, 3 and 6.1), `AGENTS.md` (the invariant wording) and `docs/design-specification.md` where it defines the base for the two-thirds rule.
 
 ### Launch step
 
 One page, top to bottom:
 
-1. **Stage names.** Two text fields with the defaults "Nomination" and "Election", a live preview ("Stage 1: Nomination, Stage 2: Election"), 1 to 40 characters each, plain text, escaped everywhere. Stage 1 is the nomination vote that can elect a nominee outright (2/3 of registered voters); stage 2 is the election among the top three, run only when stage 1 elects nobody. The page says so in one sentence so the names chosen fit.
-2. **Session plan.** One row per position, in running order: position, scope, registered voters `R` (computed from the roll now, fixed at opening), stage 1 duration, and a note "stage 2 runs only if needed" with its own duration. Durations are pre-filled from the settings default and editable per position. Each position is one session at a time, one after the other, as the console already enforces. Up and down buttons reorder.
-3. **Readiness checklist**, each line a link to the place that fixes it: roll has voters; each position has at least two nominees (or exactly one, which wins by default); each position marked ready; tally public key and fingerprint confirmed; signing key imported; backup recipient set; start-up checks green.
-4. **Final button.** "Open registration" while the election is `draft`, "Open voting" (with the typed reason the server already requires) once registration has run and the checklist is clear. Both are the existing actions; the wizard only gathers their preconditions in one place. After opening, the operator lands on the console, where sessions are started one position at a time.
+1. **Stage names.** Two text fields with the defaults "Nomination" and "Election", a live preview ("Stage 1: Nomination, Stage 2: Election"), 1 to 40 characters each, plain text, escaped everywhere. Stage 1 is the nomination vote that can elect a nominee outright (2/3 of registered voters); stage 2 is the election among the top three, run only when stage 1 elects nobody. The page says so in one sentence so the names chosen fit. The names are locked once voting opens.
+2. **Session plan.** One duration field (seconds, 10 to 3600) that applies to both stages of every position, prefilled from the settings default. Below it, one row per position in running order: position, scope, registered voters so far, and the duration. Each position is one session at a time, one after the other, as the console already enforces. Up and down buttons reorder.
+3. **Readiness checklist**, each line a link to the place that fixes it: at least one position; roll has voters; at least one enrolled voter; no enrollment waiting for approval; tally public key imported; signing key imported; backup recipient set; start-up checks green. Nominees are not listed (decision 11); a note says they are confirmed on the console before each position starts.
+4. **Final button.** "Open voting", with the typed reason the server already requires, enabled when the checklist is clear. It is the existing action. After opening, the operator lands on the console, where sessions are started one position at a time.
 
-Nominees and phone registration are not wizard steps. Nominees are added on the Positions page (they are needed before a session can start, not before the election opens), and the checklist links there. Phone registration happens while the election is in `registration`, using the existing page.
+### Nominees at session start
+
+On the console, "Start" for a position first opens a "Confirm nominees" screen: the current nominees, the pool of roll voters inside the position's scope (search by name), and "Add a new nominee" for someone not yet listed (a roll voter, or an outside person with the existing typed exception reason). Confirming marks the position ready (the existing rule: at least one nominee; exactly one wins by default, section 6.4 of the software plan) and starts the session. Names can be added before each session and cannot change once it has started. The Positions page keeps its nominee editing for an operator who prefers to prepare earlier.
 
 ### Stage names in the rest of the system
 
-- Migration `0009_stage_names.sql`: two text columns on the election with the defaults above (forward only). Names are editable until the election closes, and every change writes an audit entry `stage_names_changed` with old and new values. They change presentation only: tally, top-3, sealing, evidence package and the audit chain keep using the stage number.
+- Migration `0009_stage_names.sql`: two text columns on the election with the defaults above (forward only). Names change in `draft` and `registration` only, and every change writes an audit entry `stage_names_changed` with old and new values. They change presentation only: tally, top-3, sealing, evidence package and the audit chain keep using the stage number.
 - Carried to: the public `/session/state` JSON (a `stage_name` field beside `stage`), `session-live.js`, the voter notice and ballot heading, the venue display, the console, results pages and printed results. Always shown as "Stage N: Name".
 - `session-live.js` and the live tests in `live.rs` change together, as in phase 1.
 
 ### What changes in existing pages
 
-- `/operator/elections`: the list gets a "Continue setup" action for a `draft` election and drops the create form (the "New election" button goes to step 1).
+- `/operator/elections`: the list gets a "Continue setup" action for a `draft` or `registration` election and drops the create form (the "New election" button goes to step 1).
 - The Positions page keeps full editing and nominees. Steps 2 and 3 call the same store functions; no second code path for creating or editing a position.
-- The Roll page keeps import, export, corrections and enrollments. Step 4 reuses its import preview and reception form.
+- The Roll page keeps import, export, corrections and enrollments. Step 4 reuses its import preview and reception form; step 5 reuses its enrollment list.
+- The console gains "Confirm nominees" before a position starts.
 - The election sub-navigation (phase 3) shows "Setup" first while the election is `draft` or `registration`.
 
 ## 5. Phases
@@ -161,15 +181,21 @@ Done 2026-12-07. Tailwind CLI v4.3.5, `scripts/fetch-tailwind.sh` (pinned versio
 3. Select styling: `appearance: none`, right padding for the arrow, and a `data:` SVG chevron placed 0.75rem from the right edge (allowed by the current `img-src 'self' data:`). The native element stays so keyboard and screen reader behavior is unchanged.
 4. Remove the page-level `border-top` bar and the global `p > a` padding hacks that only make sense for voters.
 
-### Phase 3A: setup flow foundations (no new screens)
+### Phase 3A: setup flow foundations (done)
 
-Backend and rules for section 4, done before the wizard UI so the pages can be built on finished functions. Each item has tests; `cargo test --workspace` and the contrast test stay green.
+Done 2026-12-07: the pure rules and the stage-name storage, with tests, built before the wizard so the pages can sit on finished functions. Written without compiling or running anything here, so `./scripts/in-rust-container.sh ./scripts/check.sh` has to be run before trusting it.
 
-1. `election-core`: the common-positions constant and its uniqueness test.
-2. Migration `0009_stage_names.sql`, store read and write functions for the two names, validation (trimmed, 1 to 40 characters, no control characters), the `stage_names_changed` audit action, and a migration test that seeds an election and checks the defaults.
-3. Stage names in the live state JSON, `session-live.js`, `live.rs` tests, console snapshot, ballot heading, venue display, results and printed results, always as "Stage N: Name". Stage numbers stay the only identity in signed and stored data; a test proves the evidence package and the audit chain are byte-identical whatever the names are.
-4. A pure readiness function (roll count, nominees per position, ready flags, keys, backup recipient, start-up checks) returning a list of missing items with the page that fixes each, so the launch checklist and the console cannot disagree. Unit-tested.
-5. A pure session-plan function (positions in order with `R`, durations from the setting default or the position override) used by the launch step.
+1. `election-core/src/setup.rs`: `COMMON_POSITIONS` (four titles) with a uniqueness test; `suggested_title` (scope name in front); `validate_stage_name` and `StageNames` (trimmed, 1 to 40 characters, no control characters, default "Nomination" and "Election", label "Stage N: Name"); `plan_sessions` (running order, count of registered voters per position scope, one uniform duration of 10 to 3600 seconds for both stages); `missing_items` over a `ReadinessInput` (position count, roll, enrolled, pending approvals, public key, signing key, backup recipient, start-up checks). The server maps each `MissingItem` to the page that fixes it when the launch step is built.
+2. Migration `0009_stage_names.sql`, `Store::stage_names` and `Store::set_stage_names` (validated, allowed in `draft` and `registration`, an unchanged save writes nothing, an audited `stage_names_changed` entry per change), `StoreError::InvalidStageName` and `StoreError::StageNamesLocked`, mapped to 400 and 409 in the server. Store tests cover the defaults, a change with its audit entry, the unchanged case, invalid names, the lock at `open`, `closed` and `archived`, and the audit chain.
+
+### Phase 3B: rules and carry-through (next)
+
+1. **`R` from enrolled devices** (decision 13): `open_election` counts only voters with an `active` device, refuses with none or with any waiting for approval, and still records the roll hash. Update the test fixtures that open an election so they enroll first, plus `docs/software-plan.md`, `AGENTS.md` and `docs/design-specification.md`.
+2. **Dash-free enrollment input** (decision 12): one normalization function used by the match step and the rate-limit keys, with tests for dashes, spaces, case and both birth date forms.
+3. **Stage names through the system**: the live state JSON, `session-live.js`, `live.rs` tests, console snapshot, ballot heading, venue display, results and printed results, always "Stage N: Name". A test proves the evidence package and the audit chain are byte-identical whatever the names are.
+4. **Launch data**: a store read that gathers the `ReadinessInput` and the session plan's inputs (positions, active-device voters, geography) and a store write that sets one duration on every position (decision 14), so the launch page is only rendering.
+5. **Nominee confirmation**: a store-level rule that nominees can be added until a position's session starts and not after, so "Confirm nominees" (decision 11) has a rule to stand on.
+
 
 ### Phase 3: component layer and operator shell
 
@@ -191,6 +217,7 @@ New module `crates/server/src/ui/` using `maud` (decision 3) (or a small `web-ui
 | `option_list` (tick boxes in a card grid with a selected count) | New: the common-positions picker |
 | `checklist` (item, state, "fix it" link) | New: the launch readiness list |
 | `form_grid` (labels above, two columns from md, one on sm) | Long forms such as the requirements cards |
+| `qr_code` (inline SVG drawn from a URL, with the address as text beside it) | New: the enrollment step and its printable page |
 
 Navigation: a top bar with Elections, Settings, Start-up checks and Audit log. On narrow screens it collapses into a disclosure menu (`<details>`, or a small script served from `/assets`). Inside an election, a tab row: Setup (only while the election is `draft` or `registration`, and first), Console, Positions, Roll, Registration, Corrections, Results, Print. The current page is marked with `aria-current`.
 
@@ -199,39 +226,47 @@ Navigation: a top bar with Elections, Settings, Start-up checks and Audit log. O
 Move each page to the components and delete its inline markup. Order, smallest first, so the shell and table get exercised early:
 
 1. Login, step-up, settings, start-up checks
-2. Elections list and the setup wizard, steps 1 to 5 (section 4). This replaces the create form (the screenshot page) and is the first page to use `stepper`, `option_list` and `checklist`, so build the three components and the wizard together.
+2. Elections list and the setup wizard, steps 1 to 6 (section 4). This replaces the create form (the screenshot page) and is the first page to use `stepper`, `option_list`, `qr_code` and `checklist`, so build the four components and the wizard together. Add the `qrcode` dependency here (decision 15).
 3. Positions and nominees (the management page; step 2 and 3 reuse its store calls)
 4. Roll import and export, registration, enrollments, corrections (step 4 reuses the import preview and reception form)
-5. Console (live), print, venue display
+5. Console (live) with "Confirm nominees" before a position starts, print, venue display
 6. Tally, top-3, tie, reconciliation, publish, results, audit
 
 Uniformity checks per page: same header, same spacing, same table, same button order (primary action last, destructive actions separated and with a reason prompt where the invariants require it).
 
 ### Phase 5: voter, display and print
 
-Apply the palette and the selected-card rule. No layout or size changes on the voter side beyond what the palette needs, because those were set for older voters. Recheck `print.css` and `display.css` for contrast on projectors. Stage names appear on the voter notice and ballot heading (phase 3A item 3); check that a 40-character name wraps without overflow at 390px and at the largest text size.
+Apply the palette and the selected-card rule. No layout or size changes on the voter side beyond what the palette needs, because those were set for older voters. Recheck `print.css` and `display.css` for contrast on projectors. Stage names appear on the voter notice and ballot heading (phase 3B item 3); check that a 40-character name wraps without overflow at 390px and at the largest text size.
 
 ### Phase 6: verification and docs
 
-- Playwright: update selectors that changed, move the operator fixture (`e2e/fixtures/operator.ts`) from the create form and the loose page sequence to the wizard, add a journey spec that walks steps 1 to 5 (including a ticked common position, a custom position, an XLSX upload, edited stage names and a reload in the middle of each step), a check that the launch checklist links resolve, a check that a locked step redirects to the first incomplete one, and a check that the names appear on the voter notice and the venue display, add screenshot captures of every operator page at 1280px and 390px, keep the axe checks, and add a check that no operator page uses the voter density.
+- Playwright: update selectors that changed, move the operator fixture (`e2e/fixtures/operator.ts`) from the create form and the loose page sequence to the wizard, add a journey spec that walks steps 1 to 6 (including a ticked common position with the scope prefill, a custom position, an XLSX upload, a phone enrolling through the QR address with dash-free license number and birth date, one stage duration, edited stage names, a nominee added on the fly at session start, and a reload in the middle of each step), a check that `R` equals the enrolled count, a check that the launch checklist links resolve, a check that a locked step redirects to the first incomplete one, and a check that the names appear on the voter notice and the venue display, add screenshot captures of every operator page at 1280px and 390px, keep the axe checks, and add a check that no operator page uses the voter density.
 - A script that computes contrast for every token pair, light and dark, and fails below AA (3:1 for control outlines).
 - Update the manual testing guide and the e2e plan.
 - Write the end-user documents after the UI is final so screenshots and menu names match: `docs/user-guide-voter.md` and `docs/user-guide-operator.md`.
 
 ## 6. Out of scope
 
-- Any change to voting rules, receipts, sealing, tally or audit behavior.
+- Any change to voting rules, receipts, sealing, tally or audit behavior, apart from the source of `R` (decision 13).
 - Changing how ballots are stored or logged. Nothing in this plan may add a link between a voter and a ballot or log per-voter timing.
 - External fonts, CDNs or anything fetched at run time.
-- A catalog table or screen for common positions, repeating one position per section in one action, nominee entry inside the wizard, and phone registration inside the wizard. Any of these can be a later change.
+- A catalog table or screen for common positions, repeating one position per section in one action, and nominee entry inside the wizard. Any of these can be a later change.
 - Renaming or reordering the two stages, or adding a third. The names are labels; the rules in section 6 of `docs/software-plan.md` are unchanged.
+- A per-voter or per-device QR code. One code serves the whole event.
 
-## 7. Open questions
+## 7. Answers recorded, and what is still assumed
 
-Defaults are what the plan assumes until you say otherwise.
+The five earlier questions were answered on 2026-12-07 and are now decisions 9 to 14:
 
-1. **Common positions list.** The ten titles in section 4 are a guess at what is common. Send the list you want (and the order) and it replaces them.
-2. **Nominees.** Not a wizard step, because nominees are only needed before a session, and the launch checklist links to them. Should nominee entry be a sixth step instead?
-3. **What "start" opens.** Step 5 opens registration first and voting later, because the existing rules freeze the roll and compute `R` only when the election opens and phones are credentialed in between. If you want one button, the wizard would have to open voting immediately, which skips phone registration.
-4. **Editing stage names after opening.** Allowed until the election closes, audited, display only. Say if they should lock when the first session starts.
-5. **Session durations.** Per position at step 5, defaulting to the settings value. Say if you also want a separate duration for stage 2 per position at setup time (the plan shows it beside stage 1).
+1. Positions: four titles, edited by the operator, with the scope name prefilled for district and section events (decision 10).
+2. Nominees: confirmed before each position starts, from the roll or added on the fly (decision 11).
+3. Starting: the roll is step 4, enrollment through one QR code is step 5, and the enrolled devices decide `R` (decisions 12 and 13).
+4. Stage names: locked before any session starts (decision 9).
+5. Durations: one value for both stages and all positions (decision 14).
+
+Assumed, and easy to change if wrong:
+
+- "Locked before any session starts" is read as locked when voting opens, since no session can start before that. If you meant they should stay editable until the first session starts, change `set_stage_names` to count sessions instead of reading the status.
+- The scope-name prefill is a suggestion in an editable box, not a forced prefix.
+- Only `active` devices count toward `R`; a device waiting for approval does not, so the operator resolves them before opening.
+- "Remove dash in input" is read as: the voter types the license number and birth date without dashes, and the server also accepts dashes by stripping them. Stored values keep their dashes.
