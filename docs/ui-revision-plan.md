@@ -1,6 +1,6 @@
 # UI revision plan
 
-Status: all decisions confirmed 2026-12-07 (section 2); the answers to the earlier open questions are recorded in section 7; phases 1, 2 and 3A done, phase 3B in progress (items 2 and 5 done).
+Status: all decisions confirmed 2026-12-07 (section 2); the answers to the earlier open questions are recorded in section 7; phases 1, 2 and 3A done, phase 3B in progress (items 2 and 5 done; presets, item 6, added).
 
 This plan covers four requested changes and a new color palette:
 
@@ -38,12 +38,13 @@ Where this plan conflicts with `docs/software-plan.md` or `docs/design-specifica
 | 7 | The setup wizard is server-rendered, one URL per step, and every step saves when it is submitted. | The election exists as a `draft` from step 1, so a closed tab or a reload loses nothing and the operator resumes where they stopped. No client state, no new JSON endpoints. |
 | 8 | Step completion is derived from the data, never stored. | No new "wizard progress" column. A step is done when its data is valid, so editing a position later cannot leave a stale checkmark. |
 | 9 | The two stage names are display labels only. Stage numbers 1 and 2 stay the identity everywhere that is signed, stored or counted. Names lock when voting opens. | The rules in section 6 of `docs/software-plan.md` do not change. Names live on the election (migration 0009), default to "Nomination" and "Election", and always appear with the number, for example "Stage 1: Nomination". They can change in `draft` and `registration`, which is before any session can start; every change is audited. |
-| 10 | The common positions are a hard-coded list of four in `election-core`: Presbyter, Secretary, Apostolic Men's Department President, Apostolic Men's Secretary. The operator edits titles freely. | No catalog table and no catalog screen. A ticked title is copied into an ordinary position. When the event scope is a district or a section, the title box is prefilled with the scope name in front (for example "Section Alpha Presbyter"), as a suggestion the operator can edit. |
+| 10 | The common positions are a hard-coded list of four in `election-core`: Presbyter, Secretary, Apostolic Men's Department President, Apostolic Men's Secretary. Each carries preset requirements: minimum license level, minimum and maximum age, and sex. The operator edits titles and requirements freely. | No catalog table and no catalog screen. Ticking a position copies its title and its requirements into an ordinary position, so step 3 opens already filled for them. When the event scope is a district or a section, the title box is prefilled with the scope name in front (for example "Section Alpha Presbyter"), as a suggestion the operator can edit. Later changes to the list affect no existing election. |
 | 11 | Nominees are not a setup step. They are confirmed on the console just before each position starts. | The pool is the roll voters inside the position's scope, and a new nominee (roll voter or outside person) can be added on the fly. Names can be added before each session and never after it starts. Nominees are not required before voting opens, so the launch checklist does not list them. |
 | 12 | Enrollment is its own setup step (step 5), between the roll and launch. The operator shows one universal QR code for the whole event. A voter enrolls with license number and birth date typed without dashes. | The server strips dashes and spaces from both inputs before matching (stored values are unchanged) and accepts the birth date as `YYYYMMDD` or `YYYY-MM-DD`. The PIN and device steps do not change. The step starts registration, so there is no one-button launch that skips phones. |
-| 13 | `R` is the number of voters inside a position's scope who hold an active enrolled device when voting opens, fixed at that moment. It is no longer the roll count. | A voter who did not enroll cannot vote and is not in `R`. Opening needs at least one active device and no enrollment waiting for approval. The roll hash is still recorded at opening. This changes `open_election`, the documents (section 4 lists them) and the test fixtures, so it is phase 3B. |
+| 13 | `R` counts only voters from the roll who have enrolled a device: the voters inside a position's scope who hold an active device when voting opens, fixed at that moment. It is not the roll count. (Confirmed again 2026-12-07.) | A roll voter who did not enroll cannot vote and is not in `R`. Opening needs at least one active device and no enrollment waiting for approval. The roll hash is still recorded at opening. This changes `open_election`, the documents (section 4 lists them) and the test fixtures, so it is phase 3B. |
 | 14 | One stage duration for both stages of every position, chosen at the launch step. | Stored in the existing per-position `s1_seconds` and `s2_seconds`, both set to the same value, so no schema change. It is prefilled from the settings default and bounded to 10 to 3600 seconds. The Positions page can still edit one position afterwards. |
 | 15 | The QR code is drawn server-side as inline SVG with the `qrcode` crate. | New dependency (pure Rust, no image decoder), added to `[workspace.dependencies]` and checked by `cargo-deny` when phase 4 builds step 5. Nothing is fetched at run time, and the CSP is unchanged. |
+| 16 | License levels are preloaded too: a hard-coded, ordered list in `election-core` (lowest to highest) is loaded into the managed license-level list when that list is empty. | The managed list stays the single source (the existing page can still rename, reorder and remove). Position presets name a level; at apply time the name is looked up in the managed list, and when it is missing the minimum-level field is left blank instead of failing. |
 
 ## 3. Palette
 
@@ -85,22 +86,28 @@ URLs: `GET /operator/elections/new` (step 1, creates nothing until submitted) an
 | # | Step | What the operator does | Done when (derived) |
 | --- | --- | --- | --- |
 | 1 | Event | Name, date, scope (national, district plus district, section plus section). Submitting creates the draft election and goes to step 2. | The election exists. |
-| 2 | Positions | Tick from the common positions (below), or type a title and press Add for one that is not listed. Each selected position shows its title in an editable box, prefilled with the scope name in front when the event is a district or a section. Selected positions appear in an ordered list that can be reordered and removed. Scope defaults to the event's scope. | At least one position. |
-| 3 | Requirements | One card per position: scope (inside the event's scope), minimum license level, minimum and maximum age as of the election date, sex (any, female only, male only). All are optional and advisory, exactly the existing nominee rules. A "same as above" shortcut copies the previous card, and "no requirements" is the default. | Every position has valid rules (age range not inverted). Always reachable, never blocking on empty rules. |
+| 2 | Positions | Tick from the common positions (below), which brings their preset requirements, or type a title and press Add for one that is not listed. Each selected position shows its title in an editable box, prefilled with the scope name in front when the event is a district or a section. Selected positions appear in an ordered list that can be reordered and removed. Scope defaults to the event's scope. | At least one position. |
+| 3 | Requirements | One card per position: scope (inside the event's scope), minimum license level, minimum and maximum age as of the election date, sex (any, female only, male only). All are optional and advisory, exactly the existing nominee rules. A ticked common position arrives with its presets already filled in, and every field can be changed. A "same as above" shortcut copies the previous card, and "no requirements" is the default. | Every position has valid rules (age range not inverted). Always reachable, never blocking on empty rules. |
 | 4 | Voters | Fill the roll: the form for one voter (reception form, section 4.3 of the software plan) or an XLSX upload with the existing preview and atomic commit (section 4.2). The template download and a running count of voters, districts and sections sit above both. | At least one voter on the roll. The operator can skip it; step 6 then shows it as missing. |
 | 5 | Enrollment | A "Start enrollment" button moves the election from `draft` to `registration` (the existing action). The page then shows one universal QR code and the address it opens, with the instruction "Enter your license number and birth date without dashes". Beside it: a live count of enrolled voters against the roll, the "approve enrollments" setting, and a link to the existing enrollment list (approve, revoke). The roll can still be corrected here with the reception form. | At least one active device. |
 | 6 | Launch | See "Launch step" below. | The election is `open`. |
 
-### Common positions
+### Common positions and license levels (presets)
 
-Shown as tick boxes in step 2, in this order:
+Shown as tick boxes in step 2, in this order. Each row is a preset: the title and the requirements copied into the new position.
 
-- Presbyter
-- Secretary
-- Apostolic Men's Department President
-- Apostolic Men's Secretary
+| Title | Minimum license level | Minimum age | Maximum age | Sex |
+| --- | --- | --- | --- | --- |
+| Presbyter | to supply | to supply | to supply | any |
+| Secretary | to supply | to supply | to supply | any |
+| Apostolic Men's Department President | to supply | to supply | to supply | male only |
+| Apostolic Men's Secretary | to supply | to supply | to supply | male only |
 
-The operator edits titles themselves, so the text only seeds an ordinary position. For a district or section event the box is prefilled "District [name] Presbyter" or "Section [name] Presbyter" and so on; for a national event the title is used as listed. The list and the prefill are `election_core::setup::COMMON_POSITIONS` and `suggested_title`, with a test that titles are unique, trimmed and not empty.
+The sex column for the two men's positions follows their names and is the only value filled in; the license levels and ages have to come from you, and the plan will not invent them. Until they are supplied the preset is "no requirement" for that field. Ages count as of the election date, as for any position.
+
+License levels are preloaded the same way: one ordered list, lowest to highest, loaded into the managed list when it is empty (it is empty on a fresh install). The list is to be supplied (decision 16).
+
+The operator edits titles and requirements themselves, so a preset only seeds an ordinary position. For a district or section event the title box is prefilled "District [name] Presbyter" or "Section [name] Presbyter" and so on; for a national event the title is used as listed. In code these are `election_core::setup::COMMON_POSITIONS` (title plus requirement preset), `COMMON_LICENSE_LEVELS` and `suggested_title`, with tests that titles and level names are unique, trimmed and not empty, that an age preset is not inverted, and that every level a preset names is in the level list.
 
 ### Voter enrollment
 
@@ -194,6 +201,7 @@ Done 2026-12-07: the pure rules and the stage-name storage, with tests, built be
 2. **Dash-free enrollment input** (decision 12) (done): `roll::license_match_key` and `roll::parse_birth_date_input`, used by the match step and the rate-limit key; `Store::find_voter_by_license` compares with dashes, spaces and case removed on both sides, and stored values are unchanged. The enrollment form hints now say to type without dashes. Tests in `roll` and `store`; not yet run.
 3. **Stage names through the system**: the live state JSON, `session-live.js`, `live.rs` tests, console snapshot, ballot heading, venue display, results and printed results, always "Stage N: Name". A test proves the evidence package and the audit chain are byte-identical whatever the names are.
 4. **Launch data**: a store read that gathers the `ReadinessInput` and the session plan's inputs (positions, active-device voters, geography) and a store write that sets one duration on every position (decision 14), so the launch page is only rendering.
+6. **Presets** (decisions 10 and 16): turn `COMMON_POSITIONS` into a preset (title, minimum level name, ages, sex), add `COMMON_LICENSE_LEVELS`, load the levels into an empty managed list on first start, and add one store function that creates a position from a preset (resolving the level name, blank when missing) through the existing create path, so there is no second way to make a position. Needs the real values from you first.
 5. **Nominee confirmation rule** (already in place, no change): `ensure_position_editable_for_nominees` allows adding or removing nominees until a position's first session starts, in `draft`, `registration` and `open`.
 
 
@@ -263,6 +271,11 @@ The five earlier questions were answered on 2026-12-07 and are now decisions 9 t
 3. Starting: the roll is step 4, enrollment through one QR code is step 5, and the enrolled devices decide `R` (decisions 12 and 13).
 4. Stage names: locked before any session starts (decision 9).
 5. Durations: one value for both stages and all positions (decision 14).
+
+Still needed from you:
+
+- The license levels, in order from lowest to highest.
+- For each of the four common positions: minimum license level, minimum age and maximum age (sex for the two men's positions is set to male only; say if wrong).
 
 Assumed, and easy to change if wrong:
 
