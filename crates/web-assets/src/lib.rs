@@ -22,6 +22,10 @@ pub fn asset(path: &str) -> Option<Asset> {
             content_type: "text/css; charset=utf-8",
             body: include_bytes!("../assets/display.css"),
         }),
+        "print.css" => Some(Asset {
+            content_type: "text/css; charset=utf-8",
+            body: include_bytes!("../assets/print.css"),
+        }),
         "session-live.js" => Some(Asset {
             content_type: "text/javascript; charset=utf-8",
             body: include_bytes!("../assets/session-live.js"),
@@ -75,6 +79,16 @@ mod tests {
         let css = asset("app.css").unwrap();
         assert!(css.content_type.starts_with("text/css"));
         assert!(!css.body.is_empty());
+    }
+
+    #[test]
+    fn the_print_stylesheet_is_embedded_css_and_needs_no_network() {
+        let css = asset("print.css").unwrap();
+        assert_eq!(css.content_type, "text/css; charset=utf-8");
+        let text = std::str::from_utf8(css.body).unwrap();
+        assert!(text.contains("page-break-after"));
+        assert!(text.contains("r5-box"));
+        assert!(!text.contains("http://") && !text.contains("https://"));
     }
 
     #[test]

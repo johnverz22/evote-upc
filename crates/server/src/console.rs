@@ -286,6 +286,8 @@ pub(crate) async fn page(
             "Operator console",
             &format!(
                 "<h1>Operator console</h1><p><a href=\"{BACK}\">Elections</a> | \
+                 <a href=\"/operator/elections/{election_id}/results\">Results</a> | \
+                 <a href=\"/operator/audit\">Audit log</a> | \
                  <a href=\"/operator/startup\">Start-up checks</a></p>\
                  <div id=\"console-live\" hx-get=\"/operator/elections/{election_id}/console/live\" \
                  hx-trigger=\"every 2s\" hx-swap=\"innerHTML\">{body}</div>"

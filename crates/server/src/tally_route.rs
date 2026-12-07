@@ -434,6 +434,55 @@ mod tests {
         haystack.windows(needle.len()).any(|w| w == needle)
     }
 
+    /// X0.3: real ballots submitted through the router are counted by the
+    /// tally route with the fixture passphrase.
+    #[tokio::test]
+    async fn a_tally_through_the_route_counts_real_ballots() {
+        use election_core::ballot::Choice;
+
+        let voted = crate::test_fixtures::closed_voted_session(&[
+            Choice::Nominee(1),
+            Choice::Nominee(1),
+            Choice::Abstain,
+        ])
+        .await;
+        let (cookies, csrf) = voted.operator_login().await;
+        let uri = format!(
+            "/operator/elections/{}/sessions/{}/tally",
+            voted.election, voted.session_id
+        );
+        let request = Request::post(&uri)
+            .extension(peer([127, 0, 0, 1]))
+            .header(header::COOKIE, &cookies)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("csrf={csrf}&passphrase={PASSPHRASE}")))
+            .unwrap();
+        let response = voted.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+
+        let stored = voted
+            .store
+            .stored_tally(voted.session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let first = voted.nominee_ids[0].to_string();
+        let second = voted.nominee_ids[1].to_string();
+        for expected in [
+            format!("\"{first}\":2"),
+            format!("\"{second}\":0"),
+            "\"abstain\":1".to_owned(),
+            "\"invalid\":0".to_owned(),
+        ] {
+            assert!(
+                stored.counts_json.contains(&expected),
+                "{} missing from {}",
+                expected,
+                stored.counts_json
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_peer_that_is_not_loopback_is_refused_and_nothing_changes() {
         let s = setup(true, true, Some(key_dir())).await;

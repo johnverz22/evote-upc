@@ -307,3 +307,74 @@ mod tests {
         assert!(limiter.check_at("c", t0 + Duration::from_secs(61)).is_ok());
     }
 }
+
+/// Receipt-check requests allowed per window, shared by the inclusion-code
+/// and receipt-stamp lookups (M7 decision 14): one budget, so neither lookup
+/// can be used to probe faster than the other.
+pub(crate) const RECEIPT_CHECK_MAX: usize = 120;
+pub(crate) const RECEIPT_CHECK_WINDOW: Duration = Duration::from_secs(60);
+
+/// A sliding-window request counter for endpoints that must be cheap to
+/// refuse: every call counts, whether it matched or not.
+#[derive(Clone)]
+pub(crate) struct RequestLimiter {
+    max: usize,
+    window: Duration,
+    hits: Arc<Mutex<VecDeque<Instant>>>,
+}
+
+impl RequestLimiter {
+    pub(crate) fn new(max: usize, window: Duration) -> Self {
+        Self {
+            max,
+            window,
+            hits: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    /// Counts one request. `Ok(())` while under the limit; `Err(wait)` when
+    /// the window is full, `wait` until the oldest hit leaves it.
+    pub(crate) fn hit(&self, now: Instant) -> Result<(), Duration> {
+        let mut hits = self.hits.lock().expect("rate limiter lock poisoned");
+        while hits
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= self.window)
+        {
+            hits.pop_front();
+        }
+        if hits.len() >= self.max {
+            let oldest = *hits.front().expect("a full window has a front");
+            return Err(self.window.saturating_sub(now.duration_since(oldest)));
+        }
+        hits.push_back(now);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod request_limiter_tests {
+    use super::*;
+
+    #[test]
+    fn the_121st_request_in_a_minute_is_refused() {
+        let limiter = RequestLimiter::new(RECEIPT_CHECK_MAX, RECEIPT_CHECK_WINDOW);
+        let t0 = Instant::now();
+        for _ in 0..RECEIPT_CHECK_MAX {
+            assert!(limiter.hit(t0).is_ok());
+        }
+        assert!(limiter.hit(t0 + Duration::from_secs(1)).is_err());
+        // A minute later every hit has left the window.
+        assert!(limiter.hit(t0 + Duration::from_secs(61)).is_ok());
+    }
+
+    #[test]
+    fn a_small_window_admits_again_quickly() {
+        let limiter = RequestLimiter::new(2, Duration::from_millis(50));
+        let t0 = Instant::now();
+        assert!(limiter.hit(t0).is_ok());
+        assert!(limiter.hit(t0).is_ok());
+        assert!(limiter.hit(t0).is_err());
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(limiter.hit(Instant::now()).is_ok());
+    }
+}

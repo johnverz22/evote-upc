@@ -26,6 +26,10 @@ async fn main() -> anyhow::Result<()> {
             .context("usage: server keygen <output-dir>")?;
         return keygen(&output_dir);
     }
+    if std::env::args().nth(1).as_deref() == Some("restore") {
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        return server::restore::command(&argv).await;
+    }
 
     let data_dir =
         PathBuf::from(std::env::var("EVOTE_DATA_DIR").unwrap_or_else(|_| "data".to_owned()));
@@ -41,7 +45,7 @@ async fn main() -> anyhow::Result<()> {
         Some("operator-init") => return operator_init(&store).await,
         Some(other) => {
             anyhow::bail!(
-                "unknown command {other:?}; valid commands are operator-init, keygen and backup-keygen"
+                "unknown command {other:?}; valid commands are operator-init, keygen, backup-keygen and restore"
             )
         }
     }
@@ -74,8 +78,11 @@ async fn main() -> anyhow::Result<()> {
     let backup_dir = std::env::var_os("EVOTE_BACKUP_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    let controller =
-        SessionController::configured(store, Clocks::system(), backup_dir, Some(report));
+    let backup = backup_dir.map(|dir| server::controller::BackupConfig {
+        dir,
+        binary_hash: binary_hash.clone(),
+    });
+    let controller = SessionController::configured(store, Clocks::system(), backup, Some(report));
 
     // Recovery runs before the listener binds: a session that was running when
     // the process stopped is suspended, and nobody can reach it until then.

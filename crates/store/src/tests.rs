@@ -1625,3 +1625,110 @@ async fn voter_election_and_single_live_election_rule() {
         Err(crate::StoreError::AnotherElectionLive)
     ));
 }
+
+// ---- M7.6 group 1: the audit reads for the viewer --------------------------
+
+#[tokio::test]
+async fn audit_page_pages_and_filters_without_gaps_or_repeats() {
+    let (_dir, store) = open_temp().await;
+    for i in 0..5 {
+        let action = if i % 2 == 0 { "app_start" } else { "other" };
+        store
+            .append_audit("system", action, &format!("n={i}"))
+            .await
+            .unwrap();
+    }
+
+    // Newest first, capped at 200.
+    let page = store.audit_page(None, None, 3).await.unwrap();
+    assert_eq!(page.len(), 3);
+    assert!(page[0].id > page[1].id && page[1].id > page[2].id);
+    assert!(store.audit_page(None, None, u32::MAX).await.unwrap().len() <= 200);
+
+    // before_id continues strictly older: no gap, no repeat.
+    let mut seen: Vec<i64> = page.iter().map(|e| e.id).collect();
+    let mut before = page.last().unwrap().id;
+    loop {
+        let next = store.audit_page(None, Some(before), 3).await.unwrap();
+        if next.is_empty() {
+            break;
+        }
+        before = next.last().unwrap().id;
+        seen.extend(next.iter().map(|e| e.id));
+    }
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), 5);
+    assert_eq!(seen, vec![1, 2, 3, 4, 5]);
+
+    // The exact-action filter returns only that action, still paged.
+    let filtered = store
+        .audit_page(Some("app_start"), None, 200)
+        .await
+        .unwrap();
+    assert_eq!(filtered.len(), 3);
+    assert!(filtered.iter().all(|e| e.action == "app_start"));
+    let filtered_next = store
+        .audit_page(Some("app_start"), Some(filtered[0].id), 200)
+        .await
+        .unwrap();
+    assert!(filtered_next.iter().all(|e| e.id < filtered[0].id));
+
+    // The filter list is distinct and sorted.
+    assert_eq!(
+        store.audit_actions().await.unwrap(),
+        vec!["app_start".to_owned(), "other".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn audit_status_is_verified_with_count_and_head_then_broken_with_an_id() {
+    let (dir, store) = open_temp().await;
+    store
+        .append_audit("system", "app_start", "one")
+        .await
+        .unwrap();
+    store
+        .append_audit("system", "app_start", "two")
+        .await
+        .unwrap();
+    match store.audit_status().await.unwrap() {
+        AuditStatus::Verified { entries, head_hash } => {
+            assert_eq!(entries, 2);
+            let all = store.audit_entries().await.unwrap();
+            assert_eq!(head_hash, all.last().unwrap().hash);
+        }
+        AuditStatus::Broken { .. } => panic!("a fresh chain verifies"),
+    }
+
+    // An edited entry breaks the chain at that entry's id.
+    let mut conn = raw(dir.path(), MAIN_DB).await;
+    conn.execute("DROP TRIGGER audit_log_no_update")
+        .await
+        .unwrap();
+    conn.execute("UPDATE audit_log SET detail = 'tampered' WHERE id = 1")
+        .await
+        .unwrap();
+    match store.audit_status().await.unwrap() {
+        AuditStatus::Broken { first_bad_id } => assert_eq!(first_bad_id, 1),
+        AuditStatus::Verified { .. } => panic!("an edited entry must break the chain"),
+    }
+}
+
+#[tokio::test]
+async fn record_export_writes_one_entry_and_the_chain_still_verifies() {
+    let (_dir, store) = open_temp().await;
+    let before = store.audit_entries().await.unwrap().len();
+    store
+        .record_export("operator", "audit_exported", "entries=3; head=abc")
+        .await
+        .unwrap();
+    let entries = store.audit_entries().await.unwrap();
+    assert_eq!(entries.len(), before + 1);
+    let entry = entries.last().unwrap();
+    assert_eq!(entry.action, "audit_exported");
+    assert_eq!(entry.detail, "entries=3; head=abc");
+    assert_eq!(store.verify_audit_chain().await.unwrap(), entries.len());
+    // Only the two export kinds are accepted.
+    assert!(store.record_export("operator", "other", "x").await.is_err());
+}

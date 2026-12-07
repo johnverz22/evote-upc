@@ -322,6 +322,19 @@ struct Inner {
     /// Sessions that are closed but whose final batch has not finished (M6.6).
     /// Retried by every `tick`; the replay at the next start covers a crash.
     final_batches: Mutex<Vec<i64>>,
+    /// Where session backups go and which binary made them (M7.7). `None`
+    /// disables backups; the start-up gate already reports the missing
+    /// directory in that case.
+    backup: Option<BackupConfig>,
+}
+
+/// Backup settings held by the controller (M7.7-D).
+#[derive(Clone, Debug)]
+pub struct BackupConfig {
+    /// The directory backup files are written into.
+    pub dir: PathBuf,
+    /// `binary_hash` recorded in every manifest.
+    pub binary_hash: String,
 }
 
 /// Cheap to clone; all clones drive the same session.
@@ -332,6 +345,19 @@ pub struct SessionController {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().expect("controller lock poisoned")
+}
+
+/// The fixed reason word recorded for a failed backup (M7.7-D).
+fn backup_reason(error: &crate::backup::BackupError) -> &'static str {
+    use crate::backup::BackupError;
+    use store::StoreError;
+    match error {
+        BackupError::Store(StoreError::BackupRefused(word)) => word,
+        BackupError::Store(_) => "store",
+        BackupError::Io(_) => "io",
+        BackupError::Step(_) => "step",
+        BackupError::NoRecipient => "no_recipient",
+    }
 }
 
 /// Runs a transition in its own task, so that a dropped request cannot leave a
@@ -356,7 +382,7 @@ impl SessionController {
     pub fn configured(
         store: Store,
         clocks: Clocks,
-        backup_dir: Option<PathBuf>,
+        backup: Option<BackupConfig>,
         report: Option<StartupReport>,
     ) -> Self {
         Self {
@@ -365,15 +391,96 @@ impl SessionController {
                 clocks,
                 state: Mutex::new(State::new()),
                 transitions: tokio::sync::Mutex::new(()),
-                gate: StartupGate::new(backup_dir, report),
+                gate: StartupGate::new(backup.as_ref().map(|c| c.dir.clone()), report),
                 watchdog: Mutex::new(Watchdog::default()),
                 final_batches: Mutex::new(Vec::new()),
+                backup,
             }),
         }
     }
 
     pub(crate) fn store(&self) -> &Store {
         &self.inner.store
+    }
+
+    /// True when no closed session still waits on its final batch (M7.7-B).
+    /// A backup snapshot is refused while this is false.
+    pub(crate) fn drained(&self) -> bool {
+        lock(&self.inner.final_batches).is_empty()
+    }
+
+    /// Runs one encrypted backup of `session_id`'s databases (M7.7-D).
+    ///
+    /// Exactly one audit entry is written: `backup_written` naming the file,
+    /// or `backup_failed` with a fixed reason word — never content. A failure
+    /// never propagates: it must not undo the close, publish or vacancy that
+    /// triggered the backup. With no backup directory configured this is a
+    /// no-op (the start-up gate's missing-media rule already covers it), and
+    /// a queued final batch skips the run rather than failing it.
+    pub(crate) async fn backup_now(&self, session_id: i64) {
+        let Some(config) = self.inner.backup.clone() else {
+            return;
+        };
+        if !self.drained() {
+            return;
+        }
+        let election_id = match self.inner.store.session_election_id(session_id).await {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                self.note_backup_failure(session_id, "unknown_session")
+                    .await;
+                return;
+            }
+            Err(_) => {
+                self.note_backup_failure(session_id, "store").await;
+                return;
+            }
+        };
+        match crate::backup::run(
+            &self.inner.store,
+            &config.dir,
+            election_id,
+            session_id,
+            &config.binary_hash,
+        )
+        .await
+        {
+            Ok(path) => {
+                let name = path
+                    .file_name()
+                    .map_or_else(|| "backup".to_owned(), |n| n.to_string_lossy().into_owned());
+                if self
+                    .inner
+                    .store
+                    .append_audit(
+                        "system",
+                        "backup_written",
+                        &format!("session={session_id}; file={name}"),
+                    )
+                    .await
+                    .is_ok()
+                {
+                    self.inner.gate.note_backup_success();
+                }
+            }
+            Err(error) => {
+                self.note_backup_failure(session_id, backup_reason(&error))
+                    .await;
+            }
+        }
+    }
+
+    async fn note_backup_failure(&self, session_id: i64, reason: &'static str) {
+        let _ = self
+            .inner
+            .store
+            .append_audit(
+                "system",
+                "backup_failed",
+                &format!("session={session_id}; reason={reason}"),
+            )
+            .await;
+        self.inner.gate.note_backup_failure();
     }
 
     fn now_ms(&self) -> u64 {
@@ -863,6 +970,11 @@ impl SessionController {
                     return Err(error.into());
                 }
             }
+            // Every queued batch has landed: one encrypted backup per closed
+            // session (M7.7-D). A failure is audited, never propagated.
+            for session_id in &pending {
+                this.backup_now(*session_id).await;
+            }
             Ok(())
         })
         .await
@@ -1074,10 +1186,16 @@ mod tests {
         let (clocks, manual) = Clocks::manual();
         let media = tempfile::tempdir().unwrap();
         let missing = media.path().join("not-there");
+        let backup = |dir: PathBuf| {
+            Some(BackupConfig {
+                dir,
+                binary_hash: "00".repeat(32),
+            })
+        };
         let controller = SessionController::configured(
             store.clone(),
             clocks.clone(),
-            Some(missing.clone()),
+            backup(missing.clone()),
             None,
         );
 
@@ -1110,7 +1228,7 @@ mod tests {
         assert!(controller.confirm_clock("admin").await.is_err());
         manual.set_unix_ms(good);
 
-        let restarted = SessionController::configured(store, clocks, Some(missing), None);
+        let restarted = SessionController::configured(store, clocks, backup(missing), None);
         assert_eq!(
             restarted.startup_status().await.unwrap().blocker(),
             Some(GateRefusal::ClockUnconfirmed)
@@ -1124,7 +1242,15 @@ mod tests {
         let file = dir.path().join("plain-file");
         std::fs::write(&file, "x").unwrap();
         let (clocks, _) = Clocks::manual();
-        let controller = SessionController::configured(store.clone(), clocks, Some(file), None);
+        let controller = SessionController::configured(
+            store.clone(),
+            clocks,
+            Some(BackupConfig {
+                dir: file,
+                binary_hash: "00".repeat(32),
+            }),
+            None,
+        );
         controller.confirm_clock("admin").await.unwrap();
         assert_eq!(
             controller.startup_status().await.unwrap().blocker(),

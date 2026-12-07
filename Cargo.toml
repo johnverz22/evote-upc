@@ -32,6 +32,7 @@ serde_json = "1"
 calamine = "0.39"
 rust_xlsxwriter = "0.105"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+tar = "0.4"
 thiserror = "2"
 tempfile = "3"
 futures-util = { version = "0.3", default-features = false }

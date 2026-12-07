@@ -67,6 +67,10 @@ impl StartupStatus {
 struct Answers {
     clock_confirmed: bool,
     backup_override: Option<String>,
+    /// Set by a failed session backup, cleared by the next success (M7.7-D).
+    /// While set the backup directory counts as missing, so only the typed
+    /// override gets a session started.
+    backup_failed: bool,
 }
 
 /// Held in memory only, so every process start begins closed.
@@ -99,6 +103,22 @@ impl StartupGate {
             .backup_override = Some(reason.to_owned());
     }
 
+    /// A session backup failed: the directory no longer counts as present.
+    pub(crate) fn note_backup_failure(&self) {
+        self.answers
+            .lock()
+            .expect("gate lock poisoned")
+            .backup_failed = true;
+    }
+
+    /// A session backup succeeded: clear a previous failure.
+    pub(crate) fn note_backup_success(&self) {
+        self.answers
+            .lock()
+            .expect("gate lock poisoned")
+            .backup_failed = false;
+    }
+
     pub(crate) async fn status(
         &self,
         store: &Store,
@@ -108,8 +128,9 @@ impl StartupGate {
         let now_utc = utc::format_unix_ms(wall.unix_ms());
         // Both are fixed-width UTC text, so text order is time order.
         let clock_ok = last_audit_at.as_ref().is_none_or(|last| now_utc >= *last);
-        let backup_present = self.backup_dir.as_deref().is_some_and(is_writable_dir);
+        let writable = self.backup_dir.as_deref().is_some_and(is_writable_dir);
         let answers = self.answers.lock().expect("gate lock poisoned");
+        let backup_present = writable && !answers.backup_failed;
         Ok(StartupStatus {
             report: self.report,
             now_utc,

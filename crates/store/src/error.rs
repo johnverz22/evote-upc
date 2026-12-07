@@ -98,4 +98,7 @@ pub enum StoreError {
     SpoolFailed(String),
     #[error("a different key is already imported for this election")]
     KeyAlreadyImported,
+    /// A backup snapshot was refused before it started (M7.7-B).
+    #[error("backup refused: {0}")]
+    BackupRefused(&'static str),
 }

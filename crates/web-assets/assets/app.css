@@ -1,3 +1,7 @@
 /* Embedded in the binary; no external fonts or CDNs. */
 :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
 body { margin: 0 auto; max-width: 40rem; padding: 1rem; line-height: 1.5; }
+
+/* Audit viewer banner (M7.6-B): a text word plus a class, never colour alone. */
+.audit-ok { border: 1px solid #2a7; padding: 0.5rem; }
+.audit-broken { border: 2px solid #c33; padding: 0.5rem; font-weight: bold; }

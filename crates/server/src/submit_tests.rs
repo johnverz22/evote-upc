@@ -67,9 +67,27 @@ impl Harness {
         store_and_dir: (tempfile::TempDir, Store, i64),
         clocks: Clocks,
     ) -> (Self, i64) {
+        Self::build(store_and_dir, clocks, None).await
+    }
+
+    /// Like [`Harness::with_clocks`] with session backups configured
+    /// (M7.7-D).
+    pub(crate) async fn with_clocks_and_backup(
+        store_and_dir: (tempfile::TempDir, Store, i64),
+        clocks: Clocks,
+        backup: Option<crate::controller::BackupConfig>,
+    ) -> (Self, i64) {
+        Self::build(store_and_dir, clocks, backup).await
+    }
+
+    async fn build(
+        store_and_dir: (tempfile::TempDir, Store, i64),
+        clocks: Clocks,
+        backup: Option<crate::controller::BackupConfig>,
+    ) -> (Self, i64) {
         let (dir, store, eid) = store_and_dir;
         store.start_registration(eid).await.unwrap();
-        let controller = SessionController::new(store.clone(), clocks);
+        let controller = SessionController::configured(store.clone(), clocks, backup, None);
         let app = app_with_controller(controller.clone());
         let (csrf_cookie, csrf_token) = get_csrf(&app).await;
         (

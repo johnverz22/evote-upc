@@ -11,7 +11,7 @@ mod sessions;
 mod spool;
 mod writer;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use election_core::audit::{self, AuditRecord};
 use sqlx::{
@@ -22,10 +22,11 @@ use sqlx::{
 pub use error::StoreError;
 use roll::{ReferenceData, Voter};
 pub use sessions::{
-    ApprovalWrite, CloseTrigger, EvidenceFacts, PublishCheck, PublishDecision, PublishResult,
-    PublishedResult, R5_NOTE_MAX_CHARS, ReconciliationReport, SealedBallot, SealedSession,
-    SessionFacts, SessionRecord, SpoolState, StartedSession, StartupReport, StoredApproval,
-    StoredTally, StoredTieDecision, TallyWrite, TieDecisionWrite, VacancyRecord,
+    ApprovalWrite, CloseTrigger, EvidenceFacts, PrintFacts, PrintPositionFacts, PrintVacancy,
+    PublishCheck, PublishDecision, PublishResult, PublishedBallots, PublishedResult,
+    R5_NOTE_MAX_CHARS, ReconciliationReport, SealedBallot, SealedSession, SessionFacts,
+    SessionRecord, SpoolState, StartedSession, StartupReport, StoredApproval, StoredTally,
+    StoredTieDecision, TallyOverviewRow, TallyWrite, TieDecisionWrite, VacancyRecord,
 };
 pub use spool::{DiskSpool, SpoolBatch, SpoolFiles};
 use writer::{WriteOnceKey, WriterHandle};
@@ -106,6 +107,15 @@ impl std::fmt::Debug for SubmitItem {
 pub struct ParticipationEntry {
     pub voter_id: i64,
     pub position_session_id: i64,
+}
+
+/// The audit chain status for the viewer banner (M7.6-A).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AuditStatus {
+    /// The whole chain verifies; `entries` checked, `head_hash` is the newest.
+    Verified { entries: u64, head_hash: String },
+    /// Verification failed at the first bad entry.
+    Broken { first_bad_id: i64 },
 }
 
 /// The result for one [`ParticipationEntry`].
@@ -334,9 +344,19 @@ pub(crate) type StoredVoter = (
 /// Handle to the databases. Cheap to clone.
 #[derive(Clone)]
 pub struct Store {
+    data_dir: PathBuf,
     main_read: SqlitePool,
     ballots_read: SqlitePool,
     writer: WriterHandle,
+}
+
+/// The two database files a snapshot wrote (M7.7-B).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotFiles {
+    /// `dir/main.db`
+    pub main_path: PathBuf,
+    /// `dir/ballots.db`
+    pub ballots_path: PathBuf,
 }
 
 impl Store {
@@ -404,10 +424,83 @@ impl Store {
             .await?;
 
         Ok(Self {
+            data_dir: data_dir.to_path_buf(),
             main_read,
             ballots_read,
             writer: WriterHandle::spawn(main_conn, ballots_conn, spool, shuffle_seed),
         })
+    }
+
+    /// Writes consistent copies of both databases into `dir` with
+    /// `VACUUM INTO` (M7.7-B). `dir` must be empty or not exist; the result
+    /// holds exactly `main.db` and `ballots.db`, never a `-wal` or `-shm`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::BackupRefused`] with `unfinished_session` while a
+    /// session is open or suspended, or `target_not_empty` when `dir` holds
+    /// anything; otherwise a database or filesystem error.
+    pub async fn snapshot_to(&self, dir: &Path) -> Result<SnapshotFiles, StoreError> {
+        if self.unfinished_session().await?.is_some() {
+            return Err(StoreError::BackupRefused("unfinished_session"));
+        }
+        if dir.exists() {
+            if std::fs::read_dir(dir)?.next().is_some() {
+                return Err(StoreError::BackupRefused("target_not_empty"));
+            }
+        } else {
+            std::fs::create_dir_all(dir)?;
+        }
+        let main_path = dir.join(MAIN_DB);
+        let ballots_path = dir.join(BALLOTS_DB);
+        self.vacuum_into(MAIN_DB, true, &self.main_read, &main_path)
+            .await?;
+        self.vacuum_into(BALLOTS_DB, false, &self.ballots_read, &ballots_path)
+            .await?;
+        for side in ["-wal", "-shm"] {
+            for path in [&main_path, &ballots_path] {
+                let mut sidecar = path.clone().into_os_string();
+                sidecar.push(side);
+                if Path::new(&sidecar).exists() {
+                    return Err(StoreError::BackupRefused("sidecar_file"));
+                }
+            }
+        }
+        Ok(SnapshotFiles {
+            main_path,
+            ballots_path,
+        })
+    }
+
+    /// `VACUUM INTO` one database. Tries the read pool first — the command
+    /// does not modify the source — and falls back to a short-lived
+    /// connection with the same options when the pool refuses it.
+    async fn vacuum_into(
+        &self,
+        name: &str,
+        foreign_keys: bool,
+        pool: &SqlitePool,
+        target: &Path,
+    ) -> Result<(), StoreError> {
+        let target_text = target.to_string_lossy().into_owned();
+        let mut conn = pool.acquire().await?;
+        if sqlx::query("VACUUM INTO ?")
+            .bind(&target_text)
+            .execute(&mut *conn)
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        drop(conn);
+        let mut dedicated = options(&self.data_dir.join(name), foreign_keys)
+            .connect()
+            .await?;
+        sqlx::query("VACUUM INTO ?")
+            .bind(&target_text)
+            .execute(&mut dedicated)
+            .await?;
+        Ok(())
     }
 
     /// Appends an entry to the audit log and returns it as stored.
@@ -422,6 +515,29 @@ impl Store {
         detail: &str,
     ) -> Result<AuditRecord, StoreError> {
         self.writer.append_audit(actor, action, detail).await
+    }
+
+    /// Records one export audit entry (M7.6-C): `evidence_exported` or
+    /// `audit_exported`. `detail` names the session or the chain head; it
+    /// never carries exported content.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidReference`] for any other kind; otherwise a
+    /// database error.
+    pub async fn record_export(
+        &self,
+        actor: &str,
+        kind: &str,
+        detail: &str,
+    ) -> Result<(), StoreError> {
+        if !matches!(kind, "evidence_exported" | "audit_exported") {
+            return Err(StoreError::InvalidReference(format!(
+                "unknown export kind {kind}"
+            )));
+        }
+        self.writer.append_audit(actor, kind, detail).await?;
+        Ok(())
     }
 
     /// Create a draft event with a scope validated against managed geography.
@@ -554,6 +670,84 @@ impl Store {
         let entries = self.audit_entries().await?;
         audit::verify_chain(&entries)?;
         Ok(entries.len())
+    }
+
+    /// One page of the audit log for the viewer (M7.6-A): newest first,
+    /// `limit` capped at 200, optionally only one exact `action`, and only
+    /// entries with `id < before_id` for the next page.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn audit_page(
+        &self,
+        action: Option<&str>,
+        before_id: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<AuditRecord>, StoreError> {
+        let limit = i64::from(limit.min(200));
+        let mut query = sqlx::QueryBuilder::new(
+            "SELECT id, at, actor, action, detail, prev_hash, hash FROM audit_log WHERE 1 = 1",
+        );
+        if let Some(action) = action {
+            query.push(" AND action = ").push_bind(action.to_owned());
+        }
+        if let Some(before_id) = before_id {
+            query.push(" AND id < ").push_bind(before_id);
+        }
+        query.push(" ORDER BY id DESC LIMIT ").push_bind(limit);
+        let rows: Vec<(i64, String, String, String, String, String, String)> =
+            query.build_query_as().fetch_all(&self.main_read).await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, at, actor, action, detail, prev_hash, hash)| AuditRecord {
+                    id,
+                    at,
+                    actor,
+                    action,
+                    detail,
+                    prev_hash,
+                    hash,
+                },
+            )
+            .collect())
+    }
+
+    /// The distinct audit actions, sorted, for the viewer's filter list.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn audit_actions(&self) -> Result<Vec<String>, StoreError> {
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT DISTINCT action FROM audit_log ORDER BY action")
+                .fetch_all(&self.main_read)
+                .await?;
+        Ok(rows.into_iter().map(|(action,)| action).collect())
+    }
+
+    /// The chain status for the viewer banner (M7.6-A): verified with the
+    /// entry count and head hash, or broken at the first bad id.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn audit_status(&self) -> Result<AuditStatus, StoreError> {
+        let entries = self.audit_entries().await?;
+        match audit::verify_chain(&entries) {
+            Ok(()) => Ok(AuditStatus::Verified {
+                entries: entries.len() as u64,
+                head_hash: entries
+                    .last()
+                    .map_or_else(|| audit::GENESIS_HASH.to_owned(), |e| e.hash.clone()),
+            }),
+            Err(error) => Ok(AuditStatus::Broken {
+                first_bad_id: match error {
+                    audit::ChainError::BrokenLink { id } | audit::ChainError::BadHash { id } => id,
+                },
+            }),
+        }
     }
 
     /// Atomically inserts or updates a batch of roll rows for a draft election.
@@ -1250,6 +1444,20 @@ impl Store {
         self.writer
             .import_write_once_key(election_id, WriteOnceKey::BackupRecipient, recipient)
             .await
+    }
+
+    /// The imported election public key bytes, if any.
+    pub async fn election_public_key(
+        &self,
+        election_id: i64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let row: Option<(Vec<u8>,)> = sqlx::query_as(
+            "SELECT public_key FROM elections WHERE id = ? AND public_key IS NOT NULL",
+        )
+        .bind(election_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        Ok(row.map(|(key,)| key))
     }
 
     /// The imported signing public key as 64 hex characters, if any.

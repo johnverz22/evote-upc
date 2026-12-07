@@ -241,6 +241,8 @@ pub(crate) async fn publish_submit(
             if let Err(error) = state.controller.refresh_result().await {
                 tracing::warn!(%error, "published, but the public state could not be refreshed");
             }
+            // A published result is a restore point: one more backup (M7.7-D).
+            state.controller.backup_now(session_id).await;
             Redirect::to(&console).into_response()
         }
         Err(PublishError::Blocked(_)) => {

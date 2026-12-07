@@ -1,0 +1,52 @@
+/* Printed results page (M7.5-F). Linked with media="print"; the rules are
+   plain enough to read on screen too. Black on white, bordered tables, one
+   position per printed page, and the R5 box and footer always visible. */
+
+.print {
+  color: #000;
+  background: #fff;
+}
+
+.print h1,
+.print h2,
+.print h3 {
+  color: #000;
+}
+
+.print table.tally {
+  border-collapse: collapse;
+  margin: 0.5em 0 1em;
+}
+
+.print table.tally th,
+.print table.tally td {
+  border: 1px solid #000;
+  padding: 0.2em 0.6em;
+  text-align: left;
+}
+
+.print .position {
+  page-break-after: always;
+}
+
+.print .position:last-of-type {
+  page-break-after: auto;
+}
+
+.print .vacancy {
+  font-weight: bold;
+}
+
+.print .r5-box {
+  border: 2px solid #000;
+  min-height: 6em;
+  margin: 1em 0;
+  padding: 0.5em;
+}
+
+.print .print-footer {
+  border-top: 1px solid #000;
+  margin-top: 1em;
+  padding-top: 0.5em;
+  font-size: 0.85em;
+}

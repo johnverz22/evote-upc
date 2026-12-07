@@ -415,7 +415,14 @@ pub(crate) async fn vacate_submit(
         .vacate(position_id, reason, form.allow_previous_holder.is_some())
         .await
     {
-        Ok(_) => Redirect::to(&console_href(election_id)).into_response(),
+        Ok(_) => {
+            // The vacancy changes what a restore must reproduce: one more
+            // backup of the session that elected the vacated winner (M7.7-D).
+            if let Ok(Some(session_id)) = state.store.latest_closed_session(position_id).await {
+                state.controller.backup_now(session_id).await;
+            }
+            Redirect::to(&console_href(election_id)).into_response()
+        }
         Err(error) => refusal(error, election_id),
     }
 }

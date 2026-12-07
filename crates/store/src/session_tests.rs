@@ -4171,3 +4171,460 @@ async fn a_stage_one_result_that_goes_to_review_has_no_winner() {
     assert_eq!(results.len(), 1);
     assert!(results[0].winner.is_none());
 }
+
+// ---- M7.5 group 1: the operator results overview ---------------------------
+
+async fn extra_position(store: &Store, election: i64, department: i64, title: &str) -> i64 {
+    let id = store
+        .create_position(
+            election,
+            PositionInput {
+                department_id: department,
+                title: title.into(),
+                scope: ElectionScope::National,
+                min_license_rank: None,
+                min_age: None,
+                max_age: None,
+                sex_rule: "any".into(),
+                s1_seconds: 60,
+                s2_seconds: 60,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .add_outside_nominee(id, "Nominee A", None, "invited")
+        .await
+        .unwrap();
+    store
+        .add_outside_nominee(id, "Nominee B", None, "invited")
+        .await
+        .unwrap();
+    store.mark_position_ready(id).await.unwrap();
+    id
+}
+
+#[tokio::test]
+async fn the_results_overview_marks_every_session_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let (election, [first, second, _]) = open_election(&store).await;
+    let department = store.create_department("Extra").await.unwrap();
+    let voided_pos = extra_position(&store, election, department, "Voided").await;
+
+    // Voided while open: the position is finished, so the next start is legal.
+    let voided = store
+        .start_session(voided_pos, Stage::One, 60)
+        .await
+        .unwrap()
+        .session_id;
+    store.void_position(voided_pos, "mistake").await.unwrap();
+
+    // Published: tallied and published both flip. Elected finishes the
+    // position; a top-3 review would still count as unfinished.
+    let winner = store.nominees(first).await.unwrap()[0].id;
+    let published = store
+        .start_session(first, Stage::One, 60)
+        .await
+        .unwrap()
+        .session_id;
+    store
+        .close_session(published, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    store.seal_session_ballots(published).await.unwrap();
+    store.record_tally(published, tally_write()).await.unwrap();
+    store
+        .publish_session(
+            published,
+            "done",
+            PublishDecision::Elected {
+                nominee_id: winner,
+                reason: "stage1_two_thirds",
+            },
+            SpoolState::EMPTY,
+        )
+        .await
+        .unwrap();
+
+    // Tallied but not published: the one unfinished position, started last.
+    let tallied = store
+        .start_session(second, Stage::One, 60)
+        .await
+        .unwrap()
+        .session_id;
+    store
+        .close_session(tallied, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    store.seal_session_ballots(tallied).await.unwrap();
+    store.record_tally(tallied, tally_write()).await.unwrap();
+
+    let rows = store.tally_overview(election).await.unwrap();
+    assert_eq!(rows.len(), 3);
+    let by_id = |id: i64| rows.iter().find(|r| r.session_id == id).unwrap();
+    let published_row = by_id(published);
+    assert!(published_row.tallied && published_row.published && published_row.closed);
+    assert_eq!(published_row.position_title, "Position 0");
+    let tallied_row = by_id(tallied);
+    assert!(tallied_row.tallied && !tallied_row.published && tallied_row.closed);
+    assert_eq!(tallied_row.stage, Stage::One);
+    let voided_row = by_id(voided);
+    assert!(voided_row.voided && !voided_row.closed && !voided_row.tallied);
+    assert_eq!(voided_row.position_title, "Voided");
+    assert!(
+        store
+            .tally_overview(election + 50)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // The overview carries status words only: no counts and no voter link.
+    let debug = format!("{rows:?}");
+    assert!(!debug.contains("counts"));
+}
+
+#[tokio::test]
+async fn a_ballot_in_the_overview_never_leaks_a_choice() {
+    // The overview query must stay counts-free: seed a real ballot, then read.
+    use election_core::ballot::Choice;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) =
+        closed_sealed(dir.path(), &[Choice::Nominee(1), Choice::Abstain], &[]).await;
+    let election = {
+        let mut conn = raw(dir.path()).await;
+        let (id,): (i64,) =
+            sqlx::query_as("SELECT election_id FROM positions p JOIN position_sessions s ON s.position_id = p.id WHERE s.id = ?")
+                .bind(session)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        id
+    };
+    store.record_tally(session, tally_write()).await.unwrap();
+    let rows = store.tally_overview(election).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].tallied);
+}
+
+// ---- M7.5 group 2: the published ballot list --------------------------------
+
+#[tokio::test]
+async fn the_published_ballot_list_is_none_until_published() {
+    use election_core::ballot::{self, Choice};
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = closed_sealed(
+        dir.path(),
+        &[Choice::Nominee(1), Choice::Abstain, Choice::Nominee(2)],
+        &[],
+    )
+    .await;
+    assert!(store.published_ballots(session).await.unwrap().is_none());
+    store.record_tally(session, tally_write()).await.unwrap();
+    assert!(
+        store.published_ballots(session).await.unwrap().is_none(),
+        "a tally that is not published lists nothing"
+    );
+    assert!(
+        store
+            .published_ballots(session + 50)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Publish the way the store allows: published_at and publish_reason
+    // together, once (the tallies_write_once trigger enforces the rest).
+    let mut conn = raw(dir.path()).await;
+    sqlx::query(
+        "UPDATE tallies SET published_at = '2026-12-07T01:00:00.000Z', \
+         publish_reason = 'test' WHERE position_session_id = ?",
+    )
+    .bind(session)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let list = store.published_ballots(session).await.unwrap().unwrap();
+    // The struct is exactly root, count and hashes: a literal with these
+    // three fields compiles only while no payload field exists.
+    let rebuilt = PublishedBallots {
+        root: list.root,
+        count: list.count,
+        hashes: list.hashes.clone(),
+    };
+    assert_eq!(rebuilt, list);
+    assert_eq!(list.count, 3);
+    assert_eq!(
+        list.root,
+        store.recorded_sealed_root(session).await.unwrap().unwrap()
+    );
+    let sorted = store.ballots_sorted(session).await.unwrap();
+    let expected: Vec<_> = sorted.iter().map(|b| b.inclusion_hash).collect();
+    assert_eq!(list.hashes, expected, "hashes in sorted order");
+    assert!(
+        list.hashes.windows(2).all(|w| w[0] < w[1]),
+        "sorted byte-wise"
+    );
+
+    // A ballot added after the seal makes the count disagree: an error,
+    // never a partial list.
+    let mut ballots_conn = SqliteConnectOptions::new()
+        .filename(dir.path().join(BALLOTS_DB))
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO ballots (id, position_session_id, sealed_payload, inclusion_hash)
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind([9_u8; 16].as_slice())
+    .bind(session)
+    .bind(vec![0_u8; ballot::SEALED_LEN])
+    .bind([8_u8; 32].as_slice())
+    .execute(&mut ballots_conn)
+    .await
+    .unwrap();
+    assert!(store.published_ballots(session).await.is_err());
+}
+
+#[tokio::test]
+async fn a_voided_session_has_no_published_ballot_list() {
+    use election_core::ballot::Choice;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = closed_sealed(dir.path(), &[Choice::Abstain], &[]).await;
+    let position = {
+        let mut conn = raw(dir.path()).await;
+        let (id,): (i64,) =
+            sqlx::query_as("SELECT position_id FROM position_sessions WHERE id = ?")
+                .bind(session)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        id
+    };
+    store.record_tally(session, tally_write()).await.unwrap();
+    let mut conn = raw(dir.path()).await;
+    sqlx::query(
+        "UPDATE tallies SET published_at = '2026-12-07T01:00:00.000Z', \
+         publish_reason = 'test' WHERE position_session_id = ?",
+    )
+    .bind(session)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert!(store.published_ballots(session).await.unwrap().is_some());
+    store.void_position(position, "mistake").await.unwrap();
+    assert!(store.published_ballots(session).await.unwrap().is_none());
+}
+
+// ---- M7.5 group 3: the two receipt lookups ----------------------------------
+
+#[tokio::test]
+async fn the_receipt_lookups_answer_only_for_a_published_session() {
+    use election_core::ballot::Choice;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, _) = started_first_session(dir.path()).await;
+    let voter = only_voter(dir.path()).await;
+    seed_session(dir.path(), &store, session, &[Choice::Abstain], &[voter]).await;
+    store
+        .close_session(session, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    store.seal_session_ballots(session).await.unwrap();
+    let hash = store.ballots_sorted(session).await.unwrap()[0].inclusion_hash;
+    let mut conn = raw(dir.path()).await;
+    let (stamp,): (String,) =
+        sqlx::query_as("SELECT receipt_stamp FROM participation WHERE position_session_id = ?")
+            .bind(session)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+
+    // Tallied but unpublished: even real values answer false.
+    store.record_tally(session, tally_write()).await.unwrap();
+    assert!(!store.ballot_included(session, &hash).await.unwrap());
+    assert!(!store.stamp_recorded(session, &stamp).await.unwrap());
+
+    sqlx::query(
+        "UPDATE tallies SET published_at = '2026-12-07T01:00:00.000Z', \
+         publish_reason = 'test' WHERE position_session_id = ?",
+    )
+    .bind(session)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    assert!(store.ballot_included(session, &hash).await.unwrap());
+    assert!(!store.ballot_included(session, &[9_u8; 32]).await.unwrap());
+    assert!(store.stamp_recorded(session, &stamp).await.unwrap());
+    assert!(
+        !store
+            .stamp_recorded(session, &"0".repeat(64))
+            .await
+            .unwrap()
+    );
+    assert!(!store.ballot_included(session + 50, &hash).await.unwrap());
+    assert!(!store.stamp_recorded(session + 50, &stamp).await.unwrap());
+}
+
+// ---- M7.5 group 4: the printed results facts -------------------------------
+
+#[tokio::test]
+async fn the_print_facts_list_only_published_results() {
+    use election_core::ballot::Choice;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session, position) = started_first_session(dir.path()).await;
+    let voter = only_voter(dir.path()).await;
+    seed_session(
+        dir.path(),
+        &store,
+        session,
+        &[Choice::Nominee(1), Choice::Abstain],
+        &[voter],
+    )
+    .await;
+    store
+        .close_session(session, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    store.seal_session_ballots(session).await.unwrap();
+    store.record_tally(session, tally_write()).await.unwrap();
+    let mut conn = raw(dir.path()).await;
+    let (election,): (i64,) = sqlx::query_as("SELECT election_id FROM positions WHERE id = ?")
+        .bind(position)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+
+    // Tallied but unpublished: every position is listed, none has results.
+    let facts = store.print_facts(election).await.unwrap().unwrap();
+    assert_eq!(facts.election_name, "Test");
+    assert_eq!(facts.positions.len(), 3);
+    assert!(facts.positions.iter().all(|p| p.results.is_empty()));
+    assert!(store.print_facts(election + 50).await.unwrap().is_none());
+
+    sqlx::query(
+        "UPDATE tallies SET published_at = '2026-12-07T01:00:00.000Z', \
+         publish_reason = 'test' WHERE position_session_id = ?",
+    )
+    .bind(session)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let facts = store.print_facts(election).await.unwrap().unwrap();
+    let published = facts
+        .positions
+        .iter()
+        .find(|p| p.position_id == position)
+        .unwrap();
+    assert_eq!(published.results.len(), 1);
+    assert_eq!(published.results[0].session_id, session);
+    assert_eq!(published.ballot_counts, vec![(session, 2)]);
+    assert_eq!(published.title, "Position 0");
+    // The other two positions have no published tally.
+    assert!(
+        facts
+            .positions
+            .iter()
+            .filter(|p| p.position_id != position)
+            .all(|p| p.results.is_empty())
+    );
+    // The audit head is the hash of the newest entry.
+    let head = store.recent_audit(1).await.unwrap().pop().unwrap();
+    assert_eq!(facts.audit_head_hash, head.hash);
+}
+
+#[tokio::test]
+async fn a_snapshot_copies_both_databases_and_refuses_open_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let (_election, positions) = open_election(&store).await;
+
+    // An open session refuses the snapshot before anything is written.
+    let started = store
+        .start_session(positions[0], Stage::One, 60)
+        .await
+        .unwrap();
+    let snap = dir.path().join("snap");
+    let refused = store.snapshot_to(&snap).await.unwrap_err();
+    assert!(matches!(
+        refused,
+        StoreError::BackupRefused("unfinished_session")
+    ));
+    assert!(!snap.exists());
+
+    store
+        .close_session(started.session_id, CloseTrigger::Operator)
+        .await
+        .unwrap();
+
+    // A non-empty target is refused.
+    std::fs::create_dir_all(&snap).unwrap();
+    std::fs::write(snap.join("junk"), b"x").unwrap();
+    let refused = store.snapshot_to(&snap).await.unwrap_err();
+    assert!(matches!(
+        refused,
+        StoreError::BackupRefused("target_not_empty")
+    ));
+
+    let entries = store.audit_entries().await.unwrap();
+    let entries_before = entries.len();
+    let head_before = entries.last().unwrap().hash.clone();
+
+    // A fresh directory gets exactly the two database files.
+    let fresh = dir.path().join("fresh");
+    let files = store.snapshot_to(&fresh).await.unwrap();
+    assert_eq!(files.main_path, fresh.join(MAIN_DB));
+    assert_eq!(files.ballots_path, fresh.join(BALLOTS_DB));
+    let mut names: Vec<_> = std::fs::read_dir(&fresh)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            std::ffi::OsStr::new(BALLOTS_DB).to_owned(),
+            std::ffi::OsStr::new(MAIN_DB).to_owned()
+        ]
+    );
+
+    // The copy passes integrity_check and carries the same audit head.
+    let mut conn = SqliteConnectOptions::new()
+        .filename(&files.main_path)
+        .read_only(true)
+        .connect()
+        .await
+        .unwrap();
+    let (integrity,): (String,) = sqlx::query_as("PRAGMA integrity_check")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    let (audit_rows,): (i64,) = sqlx::query_as("SELECT count(*) FROM audit_log")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(audit_rows as usize, entries_before);
+    let (head,): (String,) = sqlx::query_as("SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(head, head_before);
+
+    // ballots.db copies too.
+    let mut ballots = SqliteConnectOptions::new()
+        .filename(&files.ballots_path)
+        .read_only(true)
+        .connect()
+        .await
+        .unwrap();
+    let (integrity,): (String,) = sqlx::query_as("PRAGMA integrity_check")
+        .fetch_one(&mut ballots)
+        .await
+        .unwrap();
+    assert_eq!(integrity, "ok");
+}

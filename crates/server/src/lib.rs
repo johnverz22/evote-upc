@@ -18,18 +18,30 @@ use store::{ElectionScope, PositionInput, Store, StoreError};
 
 mod actions;
 pub mod approve;
+mod audit_route;
+mod backup;
+#[cfg(test)]
+mod backup_tests;
 pub mod clock;
 pub mod console;
 pub mod controller;
 pub mod enrollment;
 pub mod evidence;
+mod export_route;
 pub mod keys;
 pub mod limits;
 pub mod live;
 pub mod operator;
+mod printed;
 mod publish;
+#[cfg(test)]
+mod publish_tests;
+mod receipt_check;
 mod reconcile_route;
+pub mod restore;
 pub mod results;
+#[cfg(test)]
+mod results_checkpoint;
 #[cfg(test)]
 mod secrecy_tests;
 mod session;
@@ -38,6 +50,8 @@ pub mod startup;
 mod submit_tests;
 pub mod tally;
 mod tally_route;
+#[cfg(test)]
+mod test_fixtures;
 mod tie;
 mod voter_web;
 mod web;
@@ -61,6 +75,7 @@ pub(crate) struct AppState {
     pub(crate) sse_slots: live::StreamSlots,
     pub(crate) tally: Arc<tally::TallyConfig>,
     pub(crate) key_limiter: limits::SlidingWindowLimiter,
+    pub(crate) receipt_check_limiter: limits::RequestLimiter,
 }
 
 impl FromRef<AppState> for Store {
@@ -123,6 +138,10 @@ impl AppState {
             sse_slots: live::StreamSlots::default(),
             tally: Arc::new(tally::TallyConfig::default()),
             key_limiter: tally::passphrase_limiter(),
+            receipt_check_limiter: limits::RequestLimiter::new(
+                limits::RECEIPT_CHECK_MAX,
+                limits::RECEIPT_CHECK_WINDOW,
+            ),
         }
     }
 }
@@ -192,6 +211,17 @@ fn router(state: AppState) -> Router {
         )
         .route("/operator/elections/{id}/console", get(console::page))
         .route("/operator/elections/{id}/console/live", get(console::live))
+        .route(
+            "/operator/elections/{id}/results",
+            get(results::results_overview),
+        )
+        .route("/operator/elections/{id}/print", get(printed::print_page))
+        .route("/operator/audit", get(audit_route::audit_page))
+        .route("/operator/audit/chain.json", get(export_route::chain_json))
+        .route(
+            "/operator/elections/{id}/sessions/{session_id}/evidence.json",
+            get(export_route::evidence_json),
+        )
         .route("/operator/startup", get(startup::page))
         .route("/operator/startup/confirm", post(startup::confirm))
         .route(
@@ -335,6 +365,26 @@ fn router(state: AppState) -> Router {
     let voter_routes = Router::new()
         .route("/display", get(live::display_page))
         .route("/results", get(results::results_page))
+        .route(
+            "/results/{session_id}/ballots",
+            get(results::published_ballots_page),
+        )
+        .route(
+            "/results/{session_id}/ballots.txt",
+            get(results::published_ballots_text),
+        )
+        .route(
+            "/results/{session_id}/check",
+            get(receipt_check::check_page),
+        )
+        .route(
+            "/results/{session_id}/check/code",
+            get(receipt_check::code_page).post(receipt_check::code_submit),
+        )
+        .route(
+            "/results/{session_id}/check/stamp",
+            get(receipt_check::stamp_page).post(receipt_check::stamp_submit),
+        )
         .route("/session/events", get(live::events))
         .route("/session/state", get(live::state_json_response))
         .route("/", get(voter_web::voter_landing))

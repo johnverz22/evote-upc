@@ -100,6 +100,17 @@ pub struct StoredTally {
     pub published: bool,
 }
 
+/// The published ballot list of one session (M7.5-B): the recorded Merkle
+/// root, the sealed count and every inclusion hash in sorted order. The
+/// sealed payloads are read and dropped inside the store; nothing here can
+/// return a ballot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublishedBallots {
+    pub root: election_core::merkle::Hash,
+    pub count: u64,
+    pub hashes: Vec<election_core::merkle::Hash>,
+}
+
 /// One published tally with the names a results page needs (M7.5, decision
 /// 13). Only published, unvoided sessions appear. Counts, never a ballot.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -121,6 +132,58 @@ pub struct PublishedResult {
     /// The winner this session decided, if it did: stage 1 at two thirds or a
     /// stage 2 plurality or tie decision. `(nominee id, name, rule)`.
     pub winner: Option<(i64, String, String)>,
+}
+
+/// One vacancy line of the printed results page (M7.5-F): names and the
+/// typed reason only.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PrintVacancy {
+    /// The vacated seat's holder, when the winner was recorded by name.
+    pub holder_name: Option<String>,
+    pub reason: String,
+    /// Title of the position that took the seat's next round.
+    pub replacement_title: String,
+}
+
+/// One position of the printed results page: every position of the election
+/// appears, published or not.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PrintPositionFacts {
+    pub position_id: i64,
+    pub title: String,
+    pub department: String,
+    /// Published, unvoided tallies of this position, oldest first.
+    pub results: Vec<PublishedResult>,
+    /// `(session_id, ballot count)` for each entry of `results`, same order.
+    pub ballot_counts: Vec<(i64, u64)>,
+    /// Vacancy lines of this position, oldest first.
+    pub vacancies: Vec<PrintVacancy>,
+    /// R5 notes of this position's published sessions, oldest first.
+    pub r5_notes: Vec<String>,
+}
+
+/// Everything the printed results page needs (M7.5-F), as plain data: names,
+/// counts, hashes and the audit head. Never a ballot, a voter or a key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PrintFacts {
+    pub election_name: String,
+    pub positions: Vec<PrintPositionFacts>,
+    /// Hash of the newest audit entry, hex; empty when the log is empty.
+    pub audit_head_hash: String,
+}
+
+/// One session row of the operator results overview (M7.5-A): status words
+/// only. Counts and ballots never appear here.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TallyOverviewRow {
+    pub session_id: i64,
+    pub position_id: i64,
+    pub position_title: String,
+    pub stage: Stage,
+    pub closed: bool,
+    pub voided: bool,
+    pub tallied: bool,
+    pub published: bool,
 }
 
 /// What the spool holds for a session at close. Until the batch writer and
@@ -613,16 +676,13 @@ impl Store {
         Ok(participants)
     }
 
-    /// The Merkle root that the session's `ballots_sealed` audit entry
+    /// The `count` and `root` the session's `ballots_sealed` audit entry
     /// recorded, if the session was sealed.
     ///
     /// # Errors
     ///
-    /// Fails if the database cannot be read or the entry holds no valid root.
-    pub async fn recorded_sealed_root(
-        &self,
-        session_id: i64,
-    ) -> Result<Option<election_core::merkle::Hash>, StoreError> {
+    /// Fails if the database cannot be read or the entry is malformed.
+    async fn recorded_seal(&self, session_id: i64) -> Result<Option<SealedSession>, StoreError> {
         let prefix = format!("session={session_id}; ");
         let row: Option<(String,)> = sqlx::query_as(
             "SELECT detail FROM audit_log
@@ -636,11 +696,137 @@ impl Store {
         let Some((detail,)) = row else {
             return Ok(None);
         };
-        detail
-            .rsplit_once("root=")
-            .and_then(|(_, hex)| election_core::merkle::from_hex(hex))
-            .map(Some)
-            .ok_or_else(|| StoreError::InvalidReference("a sealed root entry is malformed".into()))
+        let malformed =
+            || StoreError::InvalidReference("a ballots_sealed entry is malformed".into());
+        let body = detail.strip_prefix(&prefix).ok_or_else(malformed)?;
+        let (count, root) = body.split_once("; root=").ok_or_else(malformed)?;
+        let count = count
+            .strip_prefix("count=")
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(malformed)?;
+        let root = election_core::merkle::from_hex(root).ok_or_else(malformed)?;
+        Ok(Some(SealedSession { count, root }))
+    }
+
+    /// The Merkle root that the session's `ballots_sealed` audit entry
+    /// recorded, if the session was sealed.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database cannot be read or the entry holds no valid root.
+    pub async fn recorded_sealed_root(
+        &self,
+        session_id: i64,
+    ) -> Result<Option<election_core::merkle::Hash>, StoreError> {
+        Ok(self
+            .recorded_seal(session_id)
+            .await?
+            .map(|sealed| sealed.root))
+    }
+
+    /// Whether the session's tally is published and the session is not
+    /// voided: the gate every public results read shares (M7.5). `false` for
+    /// an unknown session too.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database cannot be read.
+    pub async fn published_unvoided(&self, session_id: i64) -> Result<bool, StoreError> {
+        let gate: Option<(bool, bool)> = sqlx::query_as(
+            "SELECT t.published_at IS NOT NULL, s.voided_at IS NULL
+             FROM position_sessions s
+             LEFT JOIN tallies t ON t.position_session_id = s.id
+             WHERE s.id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        Ok(matches!(gate, Some((true, true))))
+    }
+
+    /// The published ballot list of one session (M7.5-B): `None` unless the
+    /// session's tally is published and the session is not voided. Reads
+    /// `ballots.db` for the hashes and `main.db` for the seal record; the
+    /// sealed payloads are dropped as soon as the hashes are taken.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a database cannot be read, the session was never sealed, or
+    /// the ballot count differs from the count `ballots_sealed` recorded.
+    pub async fn published_ballots(
+        &self,
+        session_id: i64,
+    ) -> Result<Option<PublishedBallots>, StoreError> {
+        if !self.published_unvoided(session_id).await? {
+            return Ok(None);
+        }
+        let Some(sealed) = self.recorded_seal(session_id).await? else {
+            return Err(StoreError::InvalidReference(
+                "a published session was never sealed".into(),
+            ));
+        };
+        let ballots = self.ballots_sorted(session_id).await?;
+        let count = u64::try_from(ballots.len()).unwrap_or(u64::MAX);
+        if count != sealed.count {
+            return Err(StoreError::InvalidReference(
+                "the ballot count differs from the sealed count".into(),
+            ));
+        }
+        Ok(Some(PublishedBallots {
+            root: sealed.root,
+            count,
+            hashes: ballots.into_iter().map(|b| b.inclusion_hash).collect(),
+        }))
+    }
+
+    /// Whether a published, unvoided session's ballot list holds this
+    /// inclusion hash (M7.5-C, decision 14). Reads `ballots.db` only; it
+    /// never touches `participation`, so a hit reveals nothing about who
+    /// voted. `false` for an unpublished, voided or unknown session.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a database cannot be read.
+    pub async fn ballot_included(
+        &self,
+        session_id: i64,
+        hash: &[u8; 32],
+    ) -> Result<bool, StoreError> {
+        if !self.published_unvoided(session_id).await? {
+            return Ok(false);
+        }
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM ballots
+             WHERE position_session_id = ? AND inclusion_hash = ?",
+        )
+        .bind(session_id)
+        .bind(hash.as_slice())
+        .fetch_one(&self.ballots_read)
+        .await?;
+        Ok(count > 0)
+    }
+
+    /// Whether a published, unvoided session's participation rows hold this
+    /// receipt stamp (M7.5-D, decision 14). Reads `main.db` only; it never
+    /// touches `ballots.db`, so a hit reveals nothing about what was voted.
+    /// `false` for an unpublished, voided or unknown session.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database cannot be read.
+    pub async fn stamp_recorded(&self, session_id: i64, stamp: &str) -> Result<bool, StoreError> {
+        if !self.published_unvoided(session_id).await? {
+            return Ok(false);
+        }
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM participation
+             WHERE position_session_id = ? AND receipt_stamp = ?",
+        )
+        .bind(session_id)
+        .bind(stamp)
+        .fetch_one(&self.main_read)
+        .await?;
+        Ok(count > 0)
     }
 
     /// Runs R1 to R4 for a session without writing anything: the state the
@@ -1427,6 +1613,152 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    /// Everything the printed results page shows for one election (M7.5-F):
+    /// every position, its published tallies with ballot counts, vacancy
+    /// lines, R5 notes and the audit head. `None` for an unknown election.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or an invalid stored stage.
+    pub async fn print_facts(&self, election_id: i64) -> Result<Option<PrintFacts>, StoreError> {
+        let name: Option<(String,)> = sqlx::query_as("SELECT name FROM elections WHERE id = ?")
+            .bind(election_id)
+            .fetch_optional(&self.main_read)
+            .await?;
+        let Some((election_name,)) = name else {
+            return Ok(None);
+        };
+        let positions = self.positions(election_id).await?;
+        let published: Vec<PublishedResult> = self
+            .published_results()
+            .await?
+            .into_iter()
+            .filter(|result| result.election_id == election_id)
+            .collect();
+        let vacancies = self.vacancies(election_id).await?;
+        let title_of = |position_id: i64| {
+            positions
+                .iter()
+                .find(|p| p.id == position_id)
+                .map_or_else(String::new, |p| p.title.clone())
+        };
+        let audit_head_hash = self
+            .recent_audit(1)
+            .await?
+            .into_iter()
+            .next()
+            .map_or_else(String::new, |entry| entry.hash);
+        let mut out = Vec::with_capacity(positions.len());
+        for position in &positions {
+            let results: Vec<PublishedResult> = published
+                .iter()
+                .filter(|result| result.position_id == position.id)
+                .cloned()
+                .collect();
+            let mut ballot_counts = Vec::with_capacity(results.len());
+            let mut r5_notes = Vec::new();
+            for result in &results {
+                let count = self.ballot_count(result.session_id).await?;
+                ballot_counts.push((result.session_id, u64::try_from(count).unwrap_or(u64::MAX)));
+                r5_notes.extend(self.r5_notes(result.session_id).await?);
+            }
+            let own_vacancies: Vec<&VacancyRecord> = vacancies
+                .iter()
+                .filter(|v| v.position_id == position.id)
+                .collect();
+            let nominee_names = if own_vacancies.is_empty() {
+                Vec::new()
+            } else {
+                self.nominees(position.id).await?
+            };
+            let vacancy_lines = own_vacancies
+                .iter()
+                .map(|v| PrintVacancy {
+                    holder_name: v.holder_nominee_id.and_then(|id| {
+                        nominee_names
+                            .iter()
+                            .find(|n| n.id == id)
+                            .map(|n| n.display_name.clone())
+                    }),
+                    reason: v.reason.clone(),
+                    replacement_title: title_of(v.replacement_id),
+                })
+                .collect();
+            out.push(PrintPositionFacts {
+                position_id: position.id,
+                title: position.title.clone(),
+                department: position.department_name.clone(),
+                results,
+                ballot_counts,
+                vacancies: vacancy_lines,
+                r5_notes,
+            });
+        }
+        Ok(Some(PrintFacts {
+            election_name,
+            positions: out,
+            audit_head_hash,
+        }))
+    }
+
+    /// Every session of an election's positions, oldest first, for the
+    /// operator results overview (M7.5-A). Status words only: no counts, no
+    /// ballot, no voter.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database cannot be read or a stored stage is invalid.
+    pub async fn tally_overview(
+        &self,
+        election_id: i64,
+    ) -> Result<Vec<TallyOverviewRow>, StoreError> {
+        // session, position, title, stage, closed, voided, tallied, published
+        type Row = (i64, i64, String, i64, bool, bool, bool, bool);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT s.id, s.position_id, p.title, s.stage,
+                    s.closed_at IS NOT NULL, s.voided_at IS NOT NULL,
+                    t.position_session_id IS NOT NULL, t.published_at IS NOT NULL
+             FROM position_sessions s
+             JOIN positions p ON p.id = s.position_id
+             LEFT JOIN tallies t ON t.position_session_id = s.id
+             WHERE p.election_id = ?
+             ORDER BY s.id",
+        )
+        .bind(election_id)
+        .fetch_all(&self.main_read)
+        .await?;
+        rows.into_iter()
+            .map(
+                |(
+                    session_id,
+                    position_id,
+                    position_title,
+                    stage,
+                    closed,
+                    voided,
+                    tallied,
+                    published,
+                )| {
+                    Ok(TallyOverviewRow {
+                        session_id,
+                        position_id,
+                        position_title,
+                        stage: Stage::from_number(stage).ok_or_else(|| {
+                            StoreError::StartupCheck {
+                                check: "results overview",
+                                detail: format!("session {session_id} has stage {stage}"),
+                            }
+                        })?,
+                        closed,
+                        voided,
+                        tallied,
+                        published,
+                    })
+                },
+            )
+            .collect()
     }
 
     /// Records participation for a group of submits in one transaction and
