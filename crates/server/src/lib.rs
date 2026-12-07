@@ -100,6 +100,7 @@ impl FromRef<AppState> for SessionController {
 pub fn app() -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route("/favicon.ico", get(favicon))
         .route("/assets/{*path}", get(asset))
         .layer(middleware::from_fn(web::csrf))
         .layer(middleware::from_fn(security_headers))
@@ -410,6 +411,7 @@ fn router(state: AppState) -> Router {
 
     Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route("/favicon.ico", get(favicon))
         .route("/assets/{*path}", get(asset))
         .route("/operator/login", get(login_page).post(login_submit))
         .merge(protected_operator)
@@ -2088,6 +2090,10 @@ pub(crate) fn escape_html(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+async fn favicon() -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
 async fn asset(Path(path): Path<String>) -> Response {
     match web_assets::asset(&path) {
         Some(asset) => ([(header::CONTENT_TYPE, asset.content_type)], asset.body).into_response(),
@@ -2116,6 +2122,11 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let content_type = response.headers().get(header::CONTENT_TYPE).unwrap();
         assert!(content_type.to_str().unwrap().starts_with("text/css"));
+    }
+
+    #[tokio::test]
+    async fn favicon_is_not_found_free() {
+        assert_eq!(get("/favicon.ico").await.status(), StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]
