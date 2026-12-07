@@ -316,7 +316,10 @@ mod tests {
     #[test]
     fn a_tie_for_first_needs_the_operator() {
         let got = decide2(r#"{"1":4,"3":4,"abstain":1,"invalid":0}"#, 9);
-        assert!(matches!(got, Err(PublishError::TieDecisionNeeded)), "{got:?}");
+        assert!(
+            matches!(got, Err(PublishError::TieDecisionNeeded)),
+            "{got:?}"
+        );
     }
 
     #[test]

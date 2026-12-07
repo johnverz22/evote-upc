@@ -3646,7 +3646,10 @@ async fn a_stage_2_session_runs_from_the_approval_to_a_published_winner() {
         )
     );
     assert_eq!(
-        entries_of(&store, "result_published").await.last().cloned(),
+        entries_of(&store, "result_published")
+            .await
+            .first()
+            .cloned(),
         Some(format!(
             "session_id={stage2_session}; position_id={position}; outcome=elected; \
              nominee_id={second}; rule=stage2_plurality; reason=counts match the printed report"

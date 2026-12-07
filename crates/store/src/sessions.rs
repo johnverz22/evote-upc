@@ -817,7 +817,10 @@ impl Store {
     /// # Errors
     ///
     /// Fails on a database error or an unreadable stored list.
-    pub async fn stage2_candidates(&self, position_id: i64) -> Result<Option<Vec<i64>>, StoreError> {
+    pub async fn stage2_candidates(
+        &self,
+        position_id: i64,
+    ) -> Result<Option<Vec<i64>>, StoreError> {
         let row: Option<(String,)> = sqlx::query_as(
             "SELECT a.approved_list FROM approvals a
              JOIN position_sessions s ON s.id = a.position_session_id
@@ -851,7 +854,10 @@ impl Store {
         match stage {
             Stage::One => Ok(nominees),
             Stage::Two => {
-                let approved = self.stage2_candidates(position_id).await?.unwrap_or_default();
+                let approved = self
+                    .stage2_candidates(position_id)
+                    .await?
+                    .unwrap_or_default();
                 Ok(nominees
                     .into_iter()
                     .filter(|nominee| approved.contains(&nominee.id))
@@ -1489,7 +1495,6 @@ async fn district_section_at_opening(
     }
     (district_id, section_id)
 }
-
 
 /// Parses a stored `[1,2,3]` nominee list.
 fn parse_id_list(list: &str) -> Result<Vec<i64>, StoreError> {
