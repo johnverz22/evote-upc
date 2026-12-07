@@ -3848,3 +3848,258 @@ async fn a_tie_decision_needs_an_unpublished_stage_2_tally() {
     ));
     assert!(store.tie_decision(stage2).await.unwrap().is_none());
 }
+
+// ---- M7.4 group 5: vacancy and the linked next round ---------------------------
+
+async fn nominee_names(store: &Store, position: i64) -> Vec<String> {
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT display_name FROM nominees WHERE position_id = ? ORDER BY id")
+            .bind(position)
+            .fetch_all(&store.main_read)
+            .await
+            .unwrap();
+    rows.into_iter().map(|(name,)| name).collect()
+}
+
+/// `(round, vacated_from_id)` of a position.
+async fn round_row(store: &Store, position: i64) -> (i64, Option<i64>) {
+    sqlx::query_as("SELECT round, vacated_from_id FROM positions WHERE id = ?")
+        .bind(position)
+        .fetch_one(&store.main_read)
+        .await
+        .unwrap()
+}
+
+/// A published stage 1 win for the first nominee of the first position: an
+/// elected position with two nominees. Returns the store, the facts and the
+/// winner.
+async fn elected_first(dir: &Path) -> (Store, SessionFacts, i64) {
+    let (store, session, facts) = tallied(dir).await;
+    let winner = facts.nominee_ids[0];
+    store
+        .publish_session(
+            session,
+            "counts match",
+            PublishDecision::Elected {
+                nominee_id: winner,
+                reason: "stage1_two_thirds",
+            },
+            SpoolState::EMPTY,
+        )
+        .await
+        .unwrap();
+    (store, facts, winner)
+}
+
+#[tokio::test]
+async fn a_vacancy_vacates_the_seat_and_opens_a_linked_round_without_the_holder() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, facts, winner) = elected_first(dir.path()).await;
+    let original = facts.position_id;
+    let before = store.positions(facts.election_id).await.unwrap();
+    let original_row = before.iter().find(|p| p.id == original).unwrap().clone();
+    let entries_before = audit_len(&store).await;
+
+    let replacement = store
+        .vacate_position(original, "  resigned  ", false)
+        .await
+        .unwrap();
+
+    // The original keeps its result and is marked vacated.
+    assert_eq!(
+        position_row(&store, original).await,
+        (
+            "vacated".to_owned(),
+            Some(winner),
+            Some("stage1_two_thirds".to_owned())
+        )
+    );
+    // The new round is linked, ready, and copies what the original had.
+    let after = store.positions(facts.election_id).await.unwrap();
+    let new_row = after.iter().find(|p| p.id == replacement).unwrap();
+    assert_eq!(new_row.state, "ready");
+    assert_eq!(new_row.title, format!("{}, round 2", original_row.title));
+    assert_eq!(new_row.department_id, original_row.department_id);
+    assert_eq!(new_row.scope_kind, original_row.scope_kind);
+    assert_eq!(new_row.s1_seconds, original_row.s1_seconds);
+    assert_eq!(new_row.s2_seconds, original_row.s2_seconds);
+    // R is the value fixed at opening, never recomputed.
+    assert!(original_row.registered_count.is_some());
+    assert_eq!(new_row.registered_count, original_row.registered_count);
+    assert_eq!(round_row(&store, replacement).await, (2, Some(original)));
+    // The nominee list is the original's without the previous holder.
+    assert_eq!(nominee_names(&store, original).await.len(), 2);
+    assert_eq!(nominee_names(&store, replacement).await, vec!["Nominee 1"]);
+    // The new round sits right after the original; the rest keep their order.
+    let mut ordered: Vec<_> = after.iter().collect();
+    ordered.sort_by_key(|p| p.sort_order);
+    let titles: Vec<&str> = ordered.iter().map(|p| p.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        vec![
+            "Position 0",
+            "Position 0, round 2",
+            "Position 1",
+            "Position 2"
+        ]
+    );
+    // One vacancy row and one audit entry, in one step.
+    let vacancies = store.vacancies(facts.election_id).await.unwrap();
+    assert_eq!(vacancies.len(), 1);
+    assert_eq!(vacancies[0].position_id, original);
+    assert_eq!(vacancies[0].replacement_id, replacement);
+    assert_eq!(vacancies[0].holder_nominee_id, Some(winner));
+    assert_eq!(vacancies[0].reason, "resigned");
+    assert_eq!(
+        entries_of(&store, "position_vacated").await,
+        vec![format!(
+            "position_id={original}; replacement_id={replacement}; \
+             holder_nominee_id={winner}; round=2; previous_holder_excluded=true; \
+             nominees_copied=1; state=ready; reason=resigned"
+        )]
+    );
+    assert_eq!(audit_len(&store).await, entries_before + 1);
+}
+
+#[tokio::test]
+async fn the_operator_may_allow_the_previous_holder_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, facts, winner) = elected_first(dir.path()).await;
+    let replacement = store
+        .vacate_position(facts.position_id, "recall", true)
+        .await
+        .unwrap();
+    assert_eq!(
+        nominee_names(&store, replacement).await,
+        vec!["Nominee 0", "Nominee 1"]
+    );
+    assert_eq!(
+        entries_of(&store, "position_vacated").await,
+        vec![format!(
+            "position_id={}; replacement_id={replacement}; holder_nominee_id={winner}; \
+             round=2; previous_holder_excluded=false; nominees_copied=2; state=ready; \
+             reason=recall",
+            facts.position_id
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_chain_of_two_vacancies_keeps_r_and_excludes_each_previous_holder() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, facts, first_holder) = elected_first(dir.path()).await;
+    let election = facts.election_id;
+    let r1 = facts.position_id;
+    let registered = |positions: &[PositionRecord], id: i64| {
+        positions
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap()
+            .registered_count
+    };
+    let fixed = registered(&store.positions(election).await.unwrap(), r1);
+    assert!(fixed.is_some());
+
+    // Round 2 has one nominee left, so it can be elected unopposed.
+    let r2 = store.vacate_position(r1, "first", false).await.unwrap();
+    let second_holder = store.elect_unopposed(r2).await.unwrap();
+    assert_ne!(second_holder, first_holder);
+    // Round 3 loses the second holder too, so nobody is left to copy: it is a
+    // draft the operator fills, and the round suffix is replaced, not stacked.
+    let r3 = store.vacate_position(r2, "second", false).await.unwrap();
+    let positions = store.positions(election).await.unwrap();
+    let round3 = positions.iter().find(|p| p.id == r3).unwrap();
+    assert_eq!(round3.title, "Position 0, round 3");
+    assert_eq!(round3.state, "draft");
+    assert_eq!(round3.nominee_count, 0);
+    assert_eq!(round3.registered_count, fixed);
+    assert_eq!(round_row(&store, r3).await, (3, Some(r2)));
+    assert_eq!(state_of(&store, election, r1).await, "vacated");
+    assert_eq!(state_of(&store, election, r2).await, "vacated");
+    assert!(nominee_names(&store, r3).await.is_empty());
+    // A draft round takes a nominee and becomes ready like any new position.
+    store
+        .add_outside_nominee(r3, "Nominee 9", None, "invited")
+        .await
+        .unwrap();
+    store.mark_position_ready(r3).await.unwrap();
+    assert_eq!(state_of(&store, election, r3).await, "ready");
+
+    let vacancies = store.vacancies(election).await.unwrap();
+    let chain: Vec<(i64, i64, Option<i64>)> = vacancies
+        .iter()
+        .map(|v| (v.position_id, v.replacement_id, v.holder_nominee_id))
+        .collect();
+    assert_eq!(
+        chain,
+        vec![(r1, r2, Some(first_holder)), (r2, r3, Some(second_holder))]
+    );
+}
+
+#[tokio::test]
+async fn a_vacancy_that_cannot_apply_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, facts, _) = elected_first(dir.path()).await;
+    let election = facts.election_id;
+    let original = facts.position_id;
+    let entries = audit_len(&store).await;
+    let count = store.positions(election).await.unwrap().len();
+
+    // A reason is required.
+    assert!(matches!(
+        store.vacate_position(original, "   ", false).await,
+        Err(StoreError::ReasonRequired)
+    ));
+    // Only an elected position can be vacated: a ready one cannot.
+    let ready = store
+        .positions(election)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.state == "ready")
+        .unwrap()
+        .id;
+    assert!(matches!(
+        store.vacate_position(ready, "no", false).await,
+        Err(StoreError::PositionState)
+    ));
+    assert!(matches!(
+        store.vacate_position(original + 1000, "no", false).await,
+        Err(StoreError::PositionState)
+    ));
+    assert_eq!(audit_len(&store).await, entries);
+    assert_eq!(store.positions(election).await.unwrap().len(), count);
+    assert!(store.vacancies(election).await.unwrap().is_empty());
+    assert_eq!(position_row(&store, original).await.0, "elected");
+
+    // A vacated position cannot be vacated again.
+    store
+        .vacate_position(original, "first", false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.vacate_position(original, "again", false).await,
+        Err(StoreError::PositionState)
+    ));
+    assert_eq!(store.vacancies(election).await.unwrap().len(), 1);
+    assert_eq!(entries_of(&store, "position_vacated").await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_vacancy_needs_an_open_election() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, facts, _) = elected_first(dir.path()).await;
+    store
+        .close_election(facts.election_id, "event over")
+        .await
+        .unwrap();
+    let entries = audit_len(&store).await;
+    assert!(matches!(
+        store
+            .vacate_position(facts.position_id, "late", false)
+            .await,
+        Err(StoreError::ElectionNotOpen)
+    ));
+    assert_eq!(audit_len(&store).await, entries);
+    assert_eq!(position_row(&store, facts.position_id).await.0, "elected");
+}

@@ -720,6 +720,27 @@ impl SessionController {
         Ok(self.inner.store.elect_unopposed(position_id).await?)
     }
 
+    /// Vacates an elected position and creates its linked next round
+    /// (decision 12). Returns the new position's id.
+    ///
+    /// # Errors
+    ///
+    /// Refused without a reason, unless the election is open or unless the
+    /// position is elected.
+    pub async fn vacate(
+        &self,
+        position_id: i64,
+        reason: &str,
+        allow_previous_holder: bool,
+    ) -> Result<i64, ControllerError> {
+        let _guard = self.inner.transitions.lock().await;
+        Ok(self
+            .inner
+            .store
+            .vacate_position(position_id, reason, allow_previous_holder)
+            .await?)
+    }
+
     /// The session a voter may unlock for: open, not suspended, not closing.
     #[must_use]
     pub fn open_session_id(&self) -> Option<i64> {

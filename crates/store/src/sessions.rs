@@ -224,6 +224,21 @@ pub struct StoredApproval {
     pub signature: Vec<u8>,
 }
 
+/// One recorded vacancy: an elected position that was vacated and the
+/// position that replaced it (M7.4, decision 12).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VacancyRecord {
+    pub id: i64,
+    /// The position that was vacated; it keeps its result.
+    pub position_id: i64,
+    /// The next round, created in the same transaction.
+    pub replacement_id: i64,
+    /// The nominee who held the seat, as recorded when the winner was stored.
+    pub holder_nominee_id: Option<i64>,
+    pub reason: String,
+    pub created_at: String,
+}
+
 /// The longest R5 note, in characters.
 pub const R5_NOTE_MAX_CHARS: usize = 500;
 
@@ -1485,6 +1500,73 @@ impl Store {
         self.writer
             .session_command(|reply| SessionCommand::ElectUnopposed { position_id, reply })
             .await
+    }
+
+    /// Vacates an elected position and creates its linked next round, in one
+    /// transaction with one `position_vacated` audit entry (M7.4, decision
+    /// 12). The original becomes `vacated` and keeps its result; the new
+    /// position has the same department, scope, rules, stage lengths and
+    /// `registered_count` (never recomputed), a round number in its title and
+    /// the nominee list copied in id order without the previous holder unless
+    /// `allow_previous_holder`. It is `ready`, or `draft` when no nominee is
+    /// left to copy. Returns the new position's id.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::ReasonRequired`] for an empty reason;
+    /// [`StoreError::ElectionNotOpen`] unless the election is open;
+    /// [`StoreError::PositionState`] unless the position is `elected`;
+    /// otherwise a database error.
+    pub async fn vacate_position(
+        &self,
+        position_id: i64,
+        reason: &str,
+        allow_previous_holder: bool,
+    ) -> Result<i64, StoreError> {
+        let reason = reason.to_owned();
+        self.writer
+            .session_command(|reply| SessionCommand::Vacate {
+                position_id,
+                reason,
+                allow_previous_holder,
+                reply,
+            })
+            .await
+    }
+
+    /// Every vacancy of an election, oldest first, each with the position
+    /// that replaced the vacated one.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn vacancies(&self, election_id: i64) -> Result<Vec<VacancyRecord>, StoreError> {
+        let rows: Vec<(i64, i64, i64, Option<i64>, String, String)> = sqlx::query_as(
+            "SELECT v.id, v.position_id, r.id, v.holder_nominee_id, v.reason, v.created_at
+             FROM vacancies v
+             JOIN positions o ON o.id = v.position_id
+             JOIN positions r ON r.vacated_from_id = o.id
+             WHERE o.election_id = ?
+             ORDER BY v.id",
+        )
+        .bind(election_id)
+        .fetch_all(&self.main_read)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, position_id, replacement_id, holder_nominee_id, reason, created_at)| {
+                    VacancyRecord {
+                        id,
+                        position_id,
+                        replacement_id,
+                        holder_nominee_id,
+                        reason,
+                        created_at,
+                    }
+                },
+            )
+            .collect())
     }
 }
 

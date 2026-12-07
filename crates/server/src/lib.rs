@@ -142,6 +142,10 @@ fn router(state: AppState) -> Router {
             post(actions::elect_unopposed),
         )
         .route(
+            "/operator/elections/{id}/positions/{position_id}/vacate",
+            get(actions::vacate_page).post(actions::vacate_submit),
+        )
+        .route(
             "/operator/elections/{id}/sessions/{session_id}/close",
             post(actions::close_now),
         )

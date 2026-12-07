@@ -207,8 +207,9 @@ async fn live_html(
     ));
 
     out.push_str(
-        "<h2>Positions</h2><p>Until winners can be recorded (milestone 7), a closed position \
-         blocks every other start. In a rehearsal, void it to move on.</p>\
+        "<h2>Positions</h2><p>A closed position blocks every other start until its result is \
+         published. Void it to run the vote again. An elected position can be vacated, which \
+         opens a new round of it.</p>\
          <table><thead><tr><th>Position</th><th>Scope</th><th>State</th><th>R</th>\
          <th>Nominees</th><th>Actions</th></tr></thead><tbody>",
     );
@@ -234,6 +235,9 @@ async fn live_html(
         };
         if parsed.is_some_and(election_core::session::is_unfinished) {
             start.push_str(&format!(" <a href=\"{base}/void\">Void</a>"));
+        }
+        if position.state == "elected" && election_open {
+            start.push_str(&format!(" <a href=\"{base}/vacate\">Vacate</a>"));
         }
         if position.state == "top3_review"
             && let Some(session_id) = store.latest_closed_session(position.id).await?

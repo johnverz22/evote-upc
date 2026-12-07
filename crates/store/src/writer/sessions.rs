@@ -1,7 +1,10 @@
 //! Position session transitions. Each command is one transaction with its
 //! state change and its audit entry.
 
-use election_core::rules::{PositionAction, PositionState};
+use election_core::domain::{
+    CivilDate, DepartmentId, NomineeRules, Position as CorePosition, PositionId,
+};
+use election_core::rules::{PositionAction, PositionState, VacancyError, create_vacancy};
 use election_core::session::{self, Stage};
 use sqlx::{Connection, SqliteConnection};
 use tokio::sync::oneshot;
@@ -70,6 +73,12 @@ pub(crate) enum SessionCommand {
         session_id: i64,
         decision: TieDecisionWrite,
         reply: Reply<()>,
+    },
+    Vacate {
+        position_id: i64,
+        reason: String,
+        allow_previous_holder: bool,
+        reply: Reply<i64>,
     },
 }
 
@@ -161,6 +170,14 @@ pub(super) async fn handle(conn: &mut SqliteConnection, command: SessionCommand)
             reply,
         } => {
             let _ = reply.send(decide_tie(conn, session_id, &decision).await);
+        }
+        SessionCommand::Vacate {
+            position_id,
+            reason,
+            allow_previous_holder,
+            reply,
+        } => {
+            let _ = reply.send(vacate(conn, position_id, &reason, allow_previous_holder).await);
         }
     }
 }
@@ -924,4 +941,195 @@ async fn decide_tie(
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// The columns of an elected position that a vacancy reads.
+#[derive(sqlx::FromRow)]
+struct VacatedRow {
+    election_id: i64,
+    election_status: String,
+    election_date: String,
+    department_id: i64,
+    title: String,
+    scope_kind: String,
+    scope_district_id: Option<i64>,
+    scope_section_id: Option<i64>,
+    state: String,
+    round: i64,
+    sort_order: i64,
+    elected_nominee_id: Option<i64>,
+}
+
+/// Reads `YYYY-MM-DD` as stored by the election and by SQLite's `date('now')`.
+fn civil_date(text: &str) -> Result<CivilDate, StoreError> {
+    let bad = || StoreError::InvalidReference("a stored date is not valid".into());
+    let mut parts = text.splitn(3, '-');
+    let year = parts.next().and_then(|v| v.parse().ok());
+    let month = parts.next().and_then(|v| v.parse().ok());
+    let day = parts.next().and_then(|v| v.parse().ok());
+    match (year, month, day) {
+        (Some(y), Some(m), Some(d)) => CivilDate::new(y, m, d).ok_or_else(bad),
+        _ => Err(bad()),
+    }
+}
+
+/// Vacates an elected position and creates its linked next round (M7.4,
+/// decision 12), in one transaction with one audit entry.
+///
+/// The rule lives in `election_core::rules::create_vacancy`: only an elected
+/// position, a typed reason, the next round number, the round suffix of the
+/// title and who is excluded. This copies what the rule leaves to the store:
+/// the department, scope, nominee rules and stage lengths as stored, `R` as it
+/// was fixed at opening (never recomputed), and the nominee list in id order
+/// without the previous holder unless the operator allows them. The original
+/// keeps its result and becomes `vacated`. The new position is `ready`, or
+/// `draft` when no nominee is left to copy, so the operator can add some.
+async fn vacate(
+    conn: &mut SqliteConnection,
+    position_id: i64,
+    reason: &str,
+    allow_previous_holder: bool,
+) -> Result<i64, StoreError> {
+    let reason = required_reason(reason)?;
+    let mut tx = conn.begin().await?;
+    let row: Option<VacatedRow> = sqlx::query_as(
+        "SELECT p.election_id, e.status AS election_status, e.date AS election_date,
+                p.department_id, p.title, p.scope_kind, p.scope_district_id,
+                p.scope_section_id, p.state, p.round, p.sort_order, p.elected_nominee_id
+         FROM positions p JOIN elections e ON e.id = p.election_id
+         WHERE p.id = ?",
+    )
+    .bind(position_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let row = row.ok_or(StoreError::PositionState)?;
+    if row.election_status != "open" {
+        return Err(StoreError::ElectionNotOpen);
+    }
+    let state = PositionState::parse(&row.state).ok_or(StoreError::PositionState)?;
+    if state != PositionState::Elected {
+        return Err(StoreError::PositionState);
+    }
+    let holder = row.elected_nominee_id.ok_or_else(|| {
+        StoreError::InvalidReference("the position has no recorded winner".into())
+    })?;
+    let id_of = |value: i64| {
+        u64::try_from(value)
+            .map_err(|_| StoreError::InvalidReference("a stored id is invalid".into()))
+    };
+    let original = CorePosition {
+        id: PositionId(id_of(position_id)?),
+        department_id: DepartmentId(id_of(row.department_id)?),
+        title: row.title.clone(),
+        scope: super::to_core_scope(&row.scope_kind, row.scope_district_id, row.scope_section_id)?,
+        election_date: civil_date(&row.election_date)?,
+        // The rule columns are copied as stored below, so the defaults here
+        // only stand in for them.
+        nominee_rules: NomineeRules::default(),
+        round: u32::try_from(row.round)
+            .map_err(|_| StoreError::InvalidReference("a stored round is invalid".into()))?,
+        vacated_from: None,
+        excluded_previous_holder: None,
+    };
+    let (today,): (String,) = sqlx::query_as("SELECT date('now')")
+        .fetch_one(&mut *tx)
+        .await?;
+    // The real id is assigned by the insert below; 0 is never a stored id.
+    let vacancy = create_vacancy(
+        &original,
+        state,
+        election_core::domain::NomineeId(id_of(holder)?),
+        civil_date(&today)?,
+        reason,
+        PositionId(0),
+        allow_previous_holder,
+    )
+    .map_err(|error| match error {
+        VacancyError::PositionNotElected => StoreError::PositionState,
+        VacancyError::MissingReason => StoreError::ReasonRequired,
+        other => StoreError::InvalidReference(other.to_string()),
+    })?;
+    let excluded = vacancy.replacement.excluded_previous_holder.map(|_| holder);
+    let (copyable,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM nominees WHERE position_id = ?1 AND (?2 IS NULL OR id <> ?2)",
+    )
+    .bind(position_id)
+    .bind(excluded)
+    .fetch_one(&mut *tx)
+    .await?;
+    let new_state = if copyable > 0 { "ready" } else { "draft" };
+    let round = i64::from(vacancy.replacement.round);
+    // The new round sits right after the one it replaces on the console.
+    sqlx::query(
+        "UPDATE positions SET sort_order = sort_order + 1 WHERE election_id = ? AND sort_order > ?",
+    )
+    .bind(row.election_id)
+    .bind(row.sort_order)
+    .execute(&mut *tx)
+    .await?;
+    let (replacement_id,): (i64,) = sqlx::query_as(
+        "INSERT INTO positions (
+            election_id, department_id, title, sort_order,
+            scope_kind, scope_district_id, scope_section_id,
+            min_license_rank, min_age, max_age, sex_rule,
+            s1_seconds, s2_seconds, state, registered_count,
+            vacated_from_id, round
+         )
+         SELECT election_id, department_id, ?, ?,
+                scope_kind, scope_district_id, scope_section_id,
+                min_license_rank, min_age, max_age, sex_rule,
+                s1_seconds, s2_seconds, ?, registered_count,
+                id, ?
+         FROM positions WHERE id = ?
+         RETURNING id",
+    )
+    .bind(&vacancy.replacement.title)
+    .bind(row.sort_order + 1)
+    .bind(new_state)
+    .bind(round)
+    .bind(position_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let copied = sqlx::query(
+        "INSERT INTO nominees (
+            position_id, voter_id, display_name, outside_person,
+            qualified, qualification_reason, exception_reason
+         )
+         SELECT ?1, voter_id, display_name, outside_person,
+                qualified, qualification_reason, exception_reason
+         FROM nominees WHERE position_id = ?2 AND (?3 IS NULL OR id <> ?3)
+         ORDER BY id",
+    )
+    .bind(replacement_id)
+    .bind(position_id)
+    .bind(excluded)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    sqlx::query(
+        "INSERT INTO vacancies (position_id, holder_nominee_id, reason, created_at)
+         VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+    )
+    .bind(position_id)
+    .bind(holder)
+    .bind(&vacancy.reason)
+    .execute(&mut *tx)
+    .await?;
+    set_state(&mut tx, position_id, state, PositionAction::Vacate).await?;
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "position_vacated",
+        &format!(
+            "position_id={position_id}; replacement_id={replacement_id}; \
+             holder_nominee_id={holder}; round={round}; \
+             previous_holder_excluded={}; nominees_copied={copied}; state={new_state}; \
+             reason={}",
+            excluded.is_some(),
+            vacancy.reason
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(replacement_id)
 }

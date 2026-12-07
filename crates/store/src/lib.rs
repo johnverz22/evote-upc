@@ -25,7 +25,7 @@ pub use sessions::{
     ApprovalWrite, CloseTrigger, EvidenceFacts, PublishCheck, PublishDecision, PublishResult,
     R5_NOTE_MAX_CHARS, ReconciliationReport, SealedBallot, SealedSession, SessionFacts,
     SessionRecord, SpoolState, StartedSession, StartupReport, StoredApproval, StoredTally,
-    StoredTieDecision, TallyWrite, TieDecisionWrite,
+    StoredTieDecision, TallyWrite, TieDecisionWrite, VacancyRecord,
 };
 pub use spool::{DiskSpool, SpoolBatch, SpoolFiles};
 use writer::{WriteOnceKey, WriterHandle};

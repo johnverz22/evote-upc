@@ -1,5 +1,6 @@
-//! Operator actions on positions and sessions: start, close now, extend, void
-//! and elect unopposed (`docs/implementation-tasks.md` M5.2, decisions 5 to 8).
+//! Operator actions on positions and sessions: start, close now, extend, void,
+//! elect unopposed (`docs/implementation-tasks.md` M5.2, decisions 5 to 8) and
+//! vacate (M7.4, decision 12).
 //!
 //! Rules live in `election-core` and the store; these handlers only check the
 //! operator's typed reason, call the controller and show one clear reason when it
@@ -339,6 +340,81 @@ pub(crate) async fn elect_unopposed(
     Path((election_id, position_id)): Path<(i64, i64)>,
 ) -> Response {
     match state.controller.elect_unopposed(position_id).await {
+        Ok(_) => Redirect::to(&console_href(election_id)).into_response(),
+        Err(error) => refusal(error, election_id),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct VacateForm {
+    reason: String,
+    /// A checked box arrives as a value; an unchecked one is absent.
+    allow_previous_holder: Option<String>,
+}
+
+pub(crate) async fn vacate_page(
+    State(state): State<AppState>,
+    Path((election_id, position_id)): Path<(i64, i64)>,
+) -> Response {
+    let position = match position_of(&state, election_id, position_id).await {
+        Ok(Some(position)) => position,
+        Ok(None) => return not_found(),
+        Err(response) => return response,
+    };
+    let here = format!("/operator/elections/{election_id}/positions/{position_id}/vacate");
+    if position.state != "elected" {
+        return web::page(
+            "Vacate a position",
+            &format!(
+                "<h1>Vacate {}</h1><p>Only an elected position can be vacated.</p>\
+                 <p><a href=\"{}\">Back to the console</a></p>",
+                escape_html(&position.title),
+                console_href(election_id),
+            ),
+        )
+        .into_response();
+    }
+    web::page(
+        "Vacate a position",
+        &format!(
+            "<h1>Vacate {}</h1>\
+             <p>The seat is declared empty. This position keeps its result and is marked \
+             vacated. A new round of the same position is created for stage 1, \
+             with the same department, scope, rules and number of registered voters. The \
+             nominees are copied, except the previous holder.</p>\
+             <p>This needs a reason and is recorded.</p>\
+             <form method=post action=\"{here}\">\
+             <label>Reason <input name=reason required></label>\
+             <label><input type=checkbox name=allow_previous_holder value=yes> \
+             Allow the previous holder to stand again</label>\
+             <button>Vacate</button></form><p><a href=\"{}\">Cancel</a></p>",
+            escape_html(&position.title),
+            console_href(election_id),
+        ),
+    )
+    .into_response()
+}
+
+pub(crate) async fn vacate_submit(
+    State(state): State<AppState>,
+    Path((election_id, position_id)): Path<(i64, i64)>,
+    Form(form): Form<VacateForm>,
+) -> Response {
+    let reason = match require_reason(&form.reason) {
+        Ok(reason) => reason,
+        Err(response) => return response,
+    };
+    // Another election's position is not this election's to vacate.
+    match position_of(&state, election_id, position_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return not_found(),
+        Err(response) => return response,
+    }
+    match state
+        .controller
+        .vacate(position_id, reason, form.allow_previous_holder.is_some())
+        .await
+    {
         Ok(_) => Redirect::to(&console_href(election_id)).into_response(),
         Err(error) => refusal(error, election_id),
     }
@@ -696,5 +772,85 @@ mod tests {
                 .await
                 .contains(&"session_voided".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn vacating_needs_a_reason_and_opens_a_linked_round() {
+        let f = fixture(true).await;
+        let unopposed = f.positions[2];
+        let console_uri = crate::console::tests::console(&f);
+        f.pass_gate().await;
+        // Nothing can be vacated before a winner is recorded, and the old
+        // "until milestone 7" note is gone.
+        let (_, console) = fetch(&f, &console_uri).await;
+        assert!(!console.contains("/vacate"));
+        assert!(!console.contains("milestone 7"));
+        f.post(&format!("{}/elect-unopposed", base(&f, unopposed)), "")
+            .await;
+        assert_eq!(state_of(&f, unopposed).await, "elected");
+        let (_, console) = fetch(&f, &console_uri).await;
+        assert!(console.contains(&format!("{}/vacate\">Vacate</a>", base(&f, unopposed))));
+
+        let uri = format!("{}/vacate", base(&f, unopposed));
+        let (status, page) = fetch(&f, &uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("name=reason"));
+        assert!(page.contains("name=allow_previous_holder"));
+
+        // A blank reason is refused and changes nothing.
+        let (status, ..) = f.post(&uri, "reason=%20%20").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(state_of(&f, unopposed).await, "elected");
+        assert!(audit_details(&f, "position_vacated").await.is_empty());
+
+        let (status, location, _) = f.post(&uri, "reason=resigned").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location, console_uri);
+        assert_eq!(state_of(&f, unopposed).await, "vacated");
+        let details = audit_details(&f, "position_vacated").await;
+        assert_eq!(details.len(), 1);
+        assert!(details[0].contains("round=2"));
+        assert!(details[0].contains("previous_holder_excluded=true"));
+        assert!(details[0].ends_with("reason=resigned"));
+
+        // The new round is listed with its round number. Its only nominee was
+        // the previous holder, so it waits as a draft for new nominees.
+        let (_, console) = fetch(&f, &console_uri).await;
+        assert!(console.contains("Position 2, round 2"));
+        let positions = f.store.positions(f.election).await.unwrap();
+        let next = positions
+            .iter()
+            .find(|p| p.title == "Position 2, round 2")
+            .unwrap();
+        assert_eq!(next.state, "draft");
+        assert_eq!(next.nominee_count, 0);
+        // A vacated position offers no second vacancy.
+        assert!(!console.contains(&format!("{}/vacate\">Vacate</a>", base(&f, unopposed))));
+        let (status, ..) = f.post(&uri, "reason=again").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(audit_details(&f, "position_vacated").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_position_that_is_not_elected_or_not_in_this_election_cannot_be_vacated() {
+        let f = fixture(true).await;
+        let contested = f.positions[0];
+        let uri = format!("{}/vacate", base(&f, contested));
+        let (status, page) = fetch(&f, &uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("Only an elected position can be vacated"));
+        assert!(!page.contains("name=reason"));
+        let (status, ..) = f.post(&uri, "reason=no").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(state_of(&f, contested).await, "ready");
+
+        // A position of another election is not found, on both verbs.
+        let other = format!(
+            "/operator/elections/{}/positions/{contested}/vacate",
+            f.election + 1
+        );
+        assert_eq!(fetch(&f, &other).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(f.post(&other, "reason=no").await.0, StatusCode::NOT_FOUND);
+        assert!(audit_details(&f, "position_vacated").await.is_empty());
     }
 }
