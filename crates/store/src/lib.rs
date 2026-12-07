@@ -1474,12 +1474,15 @@ impl Store {
         Ok(row.map(|r| r.0))
     }
 
-    /// Finds a voter in `election_id` by normalized license number.
+    /// Finds a voter in `election_id` by license number. Dashes, spaces and case are
+    /// ignored on both sides (`roll::license_match_key`), so a voter can type the
+    /// number without dashes. Stored values are not changed.
     pub async fn find_voter_by_license(
         &self,
         election_id: i64,
         normalized_license: &str,
     ) -> Result<Option<VoterRecord>, StoreError> {
+        let key = roll::license_match_key(normalized_license);
         self.query_voter(
             "SELECT v.id, v.election_id, v.first_name, v.middle_name, v.last_name,
                     v.license_number, v.birth_date, v.sex, d.name AS district, s.name AS section,
@@ -1488,9 +1491,10 @@ impl Store {
              JOIN districts d ON d.id = v.district_id
              JOIN sections s ON s.id = v.section_id
              LEFT JOIN license_levels l ON l.id = v.license_level_id
-             WHERE v.election_id = ? AND v.license_number = ?",
+             WHERE v.election_id = ?
+               AND upper(replace(replace(v.license_number, '-', ''), ' ', '')) = ?",
             election_id,
-            Some(normalized_license),
+            Some(key.as_str()),
         )
         .await
     }

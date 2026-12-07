@@ -1918,3 +1918,37 @@ async fn stage_names_lock_when_voting_opens() {
     let names = store.stage_names(election_id).await.unwrap().unwrap();
     assert_eq!((names.stage1(), names.stage2()), ("One", "Two"));
 }
+
+#[tokio::test]
+async fn license_lookup_ignores_dashes_spaces_and_case() {
+    let (dir, store) = open_temp().await;
+    let election_id = draft_election(dir.path()).await;
+    store
+        .add_roll_voter(election_id, test_voter(1))
+        .await
+        .unwrap();
+    for typed in ["L-0001", "L0001", "l0001", " l 0001 "] {
+        assert!(
+            store
+                .find_voter_by_license(election_id, typed)
+                .await
+                .unwrap()
+                .is_some(),
+            "{typed}"
+        );
+    }
+    assert!(
+        store
+            .find_voter_by_license(election_id, "L0002")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // The stored value keeps its dash.
+    let stored = store
+        .find_voter_by_license(election_id, "L0001")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.voter.license_number, "L-0001");
+}

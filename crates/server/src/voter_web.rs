@@ -14,7 +14,9 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
 };
 use election_core::{audit::sha256_hex, pin::validate_pin};
-use roll::{Voter, normalize_license, valid_iso_date, validate_voter};
+use roll::{
+    Voter, license_match_key, normalize_license, parse_birth_date_input, validate_voter,
+};
 use serde::Deserialize;
 use store::{StagedCorrection, StoreError};
 
@@ -142,8 +144,8 @@ fn render_enroll_match(election_name: &str, error: Option<&str>) -> Html<String>
              {err_html}\
              <form method=\"post\" action=\"/enroll\">\
              <input type=\"hidden\" name=\"csrf\" value=\"{{{{csrf}}}}\">\
-             <label>License number <span class=\"hint\">Type it exactly as printed on your license.</span> <input type=\"text\" name=\"license_number\" required autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\" enterkeyhint=\"next\"></label>\
-             <label>Birthdate <span class=\"hint\">Year-month-day, for example 1950-03-27 for March 27, 1950.</span> <input type=\"text\" name=\"birth_date\" placeholder=\"1950-03-27\" required autocomplete=\"off\" spellcheck=\"false\" enterkeyhint=\"go\"></label>\
+             <label>License number <span class=\"hint\">Type it without dashes.</span> <input type=\"text\" name=\"license_number\" required autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\" enterkeyhint=\"next\"></label>\
+             <label>Birthdate <span class=\"hint\">Year, month, day without dashes, for example 19500327 for March 27, 1950.</span> <input type=\"text\" name=\"birth_date\" placeholder=\"19500327\" required autocomplete=\"off\" spellcheck=\"false\" enterkeyhint=\"go\"></label>\
              <button type=\"submit\">Continue</button>\
              </form>",
             escape_html(election_name),
@@ -192,26 +194,30 @@ pub(crate) async fn enroll_match_submit(
             .into_response();
     };
 
-    let normalized_license = normalize_license(&form.license_number);
+    // Voters type both values without dashes; dashes and spaces are accepted and
+    // ignored, and stored values are not changed (docs/ui-revision-plan.md, decision 12).
+    let normalized_license = license_match_key(&form.license_number);
     let license_hash = sha256_hex(normalized_license.as_bytes());
     let now = Instant::now();
     if let Err(retry_after) = state.limits.check_match_at(&client_ip, &license_hash, now) {
         return too_many_requests(retry_after);
     }
 
-    let birth_trimmed = form.birth_date.trim();
-    let matched_voter = if normalized_license.is_empty() || !valid_iso_date(birth_trimmed) {
+    let birth_input = parse_birth_date_input(&form.birth_date);
+    let matched_voter = if normalized_license.is_empty() {
         None
-    } else {
+    } else if let Some(birth_iso) = birth_input {
         match state
             .store
             .find_voter_by_license(election.id, &normalized_license)
             .await
         {
-            Ok(Some(voter)) if voter.voter.birth_date == birth_trimmed => Some(voter),
+            Ok(Some(voter)) if voter.voter.birth_date == birth_iso => Some(voter),
             Ok(_) => None,
             Err(err) => return store_error_response(err, "/enroll"),
         }
+    } else {
+        None
     };
 
     let Some(voter) = matched_voter else {

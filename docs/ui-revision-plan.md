@@ -1,6 +1,6 @@
 # UI revision plan
 
-Status: all decisions confirmed 2026-12-07 (section 2); the answers to the earlier open questions are recorded in section 7; phases 1, 2 and 3A done, phase 3B next.
+Status: all decisions confirmed 2026-12-07 (section 2); the answers to the earlier open questions are recorded in section 7; phases 1, 2 and 3A done, phase 3B in progress (items 2 and 5 done).
 
 This plan covers four requested changes and a new color palette:
 
@@ -183,18 +183,18 @@ Done 2026-12-07. Tailwind CLI v4.3.5, `scripts/fetch-tailwind.sh` (pinned versio
 
 ### Phase 3A: setup flow foundations (done)
 
-Done 2026-12-07: the pure rules and the stage-name storage, with tests, built before the wizard so the pages can sit on finished functions. Written without compiling or running anything here, so `./scripts/in-rust-container.sh ./scripts/check.sh` has to be run before trusting it.
+Done 2026-12-07: the pure rules and the stage-name storage, with tests, built before the wizard so the pages can sit on finished functions. Compile and format fixes were applied after a local `check.sh` run (commit b4f7716); all tests passed.
 
 1. `election-core/src/setup.rs`: `COMMON_POSITIONS` (four titles) with a uniqueness test; `suggested_title` (scope name in front); `validate_stage_name` and `StageNames` (trimmed, 1 to 40 characters, no control characters, default "Nomination" and "Election", label "Stage N: Name"); `plan_sessions` (running order, count of registered voters per position scope, one uniform duration of 10 to 3600 seconds for both stages); `missing_items` over a `ReadinessInput` (position count, roll, enrolled, pending approvals, public key, signing key, backup recipient, start-up checks). The server maps each `MissingItem` to the page that fixes it when the launch step is built.
 2. Migration `0009_stage_names.sql`, `Store::stage_names` and `Store::set_stage_names` (validated, allowed in `draft` and `registration`, an unchanged save writes nothing, an audited `stage_names_changed` entry per change), `StoreError::InvalidStageName` and `StoreError::StageNamesLocked`, mapped to 400 and 409 in the server. Store tests cover the defaults, a change with its audit entry, the unchanged case, invalid names, the lock at `open`, `closed` and `archived`, and the audit chain.
 
-### Phase 3B: rules and carry-through (next)
+### Phase 3B: rules and carry-through (in progress)
 
 1. **`R` from enrolled devices** (decision 13): `open_election` counts only voters with an `active` device, refuses with none or with any waiting for approval, and still records the roll hash. Update the test fixtures that open an election so they enroll first, plus `docs/software-plan.md`, `AGENTS.md` and `docs/design-specification.md`.
-2. **Dash-free enrollment input** (decision 12): one normalization function used by the match step and the rate-limit keys, with tests for dashes, spaces, case and both birth date forms.
+2. **Dash-free enrollment input** (decision 12) (done): `roll::license_match_key` and `roll::parse_birth_date_input`, used by the match step and the rate-limit key; `Store::find_voter_by_license` compares with dashes, spaces and case removed on both sides, and stored values are unchanged. The enrollment form hints now say to type without dashes. Tests in `roll` and `store`; not yet run.
 3. **Stage names through the system**: the live state JSON, `session-live.js`, `live.rs` tests, console snapshot, ballot heading, venue display, results and printed results, always "Stage N: Name". A test proves the evidence package and the audit chain are byte-identical whatever the names are.
 4. **Launch data**: a store read that gathers the `ReadinessInput` and the session plan's inputs (positions, active-device voters, geography) and a store write that sets one duration on every position (decision 14), so the launch page is only rendering.
-5. **Nominee confirmation**: a store-level rule that nominees can be added until a position's session starts and not after, so "Confirm nominees" (decision 11) has a rule to stand on.
+5. **Nominee confirmation rule** (already in place, no change): `ensure_position_editable_for_nominees` allows adding or removing nominees until a position's first session starts, in `draft`, `registration` and `open`.
 
 
 ### Phase 3: component layer and operator shell

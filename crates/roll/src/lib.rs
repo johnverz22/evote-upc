@@ -223,6 +223,31 @@ pub fn normalize_license(value: &str) -> String {
     value.trim().to_ascii_uppercase()
 }
 
+/// The key used to match what a voter types against the roll: upper case with
+/// dashes and white space removed, so "ab-123", "AB123" and "AB 123" are one
+/// license. Stored license numbers keep their dashes; only matching uses this.
+pub fn license_match_key(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+/// Reads a birth date typed as `YYYYMMDD` or `YYYY-MM-DD` (white space ignored)
+/// and returns it as `YYYY-MM-DD`, or `None` when it is not a real date.
+pub fn parse_birth_date_input(value: &str) -> Option<String> {
+    let digits: String = value
+        .chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .collect();
+    if digits.len() != 8 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let iso = format!("{}-{}-{}", &digits[0..4], &digits[4..6], &digits[6..8]);
+    valid_iso_date(&iso).then_some(iso)
+}
+
 /// Result of validating a proposed reference-data edit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReferenceEditError {
@@ -550,6 +575,24 @@ pub fn duplicate_names(values: &[String]) -> BTreeMap<String, usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn license_match_key_ignores_dashes_spaces_and_case() {
+        for typed in ["ab-123", "AB123", " ab 123 ", "A-B-1-2-3"] {
+            assert_eq!(license_match_key(typed), "AB123");
+        }
+        assert_eq!(license_match_key("- -"), "");
+    }
+
+    #[test]
+    fn birth_date_input_accepts_both_forms_and_rejects_the_rest() {
+        assert_eq!(parse_birth_date_input("19900115"), Some("1990-01-15".into()));
+        assert_eq!(parse_birth_date_input(" 1990-01-15 "), Some("1990-01-15".into()));
+        assert_eq!(parse_birth_date_input("1990 01 15"), Some("1990-01-15".into()));
+        for bad in ["", "1990115", "199001155", "19901301", "19900230", "abcdefgh", "1990/01/15"] {
+            assert_eq!(parse_birth_date_input(bad), None, "{bad}");
+        }
+    }
     fn refs() -> ReferenceData {
         ReferenceData {
             districts: vec!["North".into()],
