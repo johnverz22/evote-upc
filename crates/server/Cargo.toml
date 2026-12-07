@@ -20,6 +20,7 @@ hex.workspace = true
 roll.workspace = true
 rpassword.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 store.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -30,7 +31,6 @@ x25519-dalek.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
 tower.workspace = true

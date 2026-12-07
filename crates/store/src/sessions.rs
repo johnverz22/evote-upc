@@ -808,7 +808,9 @@ impl Store {
             .filter(|part| !part.trim().is_empty())
             .map(|part| part.trim().parse::<i64>())
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| StoreError::InvalidReference("the stored approval list is unreadable".into()))?;
+            .map_err(|_| {
+                StoreError::InvalidReference("the stored approval list is unreadable".into())
+            })?;
         Ok(Some(StoredApproval {
             approved,
             signed_json: signed.unwrap_or_default(),

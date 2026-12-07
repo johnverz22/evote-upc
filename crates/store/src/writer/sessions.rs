@@ -663,8 +663,13 @@ async fn publish_session(
     .execute(&mut *tx)
     .await?;
     set_state(&mut tx, position_id, position.state, action).await?;
-    let mut detail = format!("session_id={session_id}; position_id={position_id}; outcome={outcome}");
-    if let PublishDecision::Elected { nominee_id, reason: code } = decision {
+    let mut detail =
+        format!("session_id={session_id}; position_id={position_id}; outcome={outcome}");
+    if let PublishDecision::Elected {
+        nominee_id,
+        reason: code,
+    } = decision
+    {
         let belongs: Option<(i64,)> =
             sqlx::query_as("SELECT id FROM nominees WHERE id = ? AND position_id = ?")
                 .bind(nominee_id)
@@ -734,11 +739,7 @@ async fn approve_top3(
             "the session is already approved".into(),
         ));
     }
-    if approval.approved.is_empty()
-        || approval.approved.len() > 3
-        || approval
-            .reasons_missing()
-    {
+    if approval.approved.is_empty() || approval.approved.len() > 3 || approval.reasons_missing() {
         return Err(StoreError::InvalidReference(
             "an approval lists 1 to 3 nominees and a reason for every disqualification".into(),
         ));

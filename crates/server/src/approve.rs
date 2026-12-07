@@ -21,7 +21,7 @@ use axum::{
 };
 use ed25519_dalek::Signer;
 use election_core::domain::NomineeId;
-use election_core::rules::{Stage1Tally, Top3Error, Top3Review, TallyError};
+use election_core::rules::{Stage1Tally, TallyError, Top3Error, Top3Review};
 use election_core::session::Stage;
 use evidence_format::{ApprovalBody, Candidate, Disqualification, SignedApproval};
 use store::{ApprovalWrite, Store, StoreError};
@@ -56,10 +56,7 @@ pub fn parse_selection(form: &HashMap<String, String>) -> Selection {
         if let Some(id) = key.strip_prefix("advance_").and_then(|n| n.parse().ok()) {
             selection.advance.push(NomineeId(id));
         }
-        if let Some(id) = key
-            .strip_prefix("dq_")
-            .and_then(|n| n.parse::<u64>().ok())
-        {
+        if let Some(id) = key.strip_prefix("dq_").and_then(|n| n.parse::<u64>().ok()) {
             let reason = form
                 .get(&format!("dqreason_{id}"))
                 .cloned()
@@ -123,7 +120,8 @@ pub fn review_of(
     nominee_ids: &[i64],
     selection: &Selection,
 ) -> Result<Top3Review, ApproveError> {
-    let counts = parse_counts(counts_json).map_err(|error| ApproveError::BadTally(error.to_string()))?;
+    let counts =
+        parse_counts(counts_json).map_err(|error| ApproveError::BadTally(error.to_string()))?;
     let ids: Vec<NomineeId> = nominee_ids
         .iter()
         .filter_map(|id| u64::try_from(*id).ok().map(NomineeId))
@@ -175,7 +173,8 @@ pub fn compute_approval(
         .imported_signing_key_hex
         .as_deref()
         .ok_or(ApproveError::SigningKeyNotImported)?;
-    let imported = parse_public_key_hex(imported).map_err(|_| ApproveError::SigningKeyNotImported)?;
+    let imported =
+        parse_public_key_hex(imported).map_err(|_| ApproveError::SigningKeyNotImported)?;
     if signing.verifying_key().to_bytes() != imported {
         return Err(ApproveError::SigningKeyMismatch);
     }
@@ -273,7 +272,12 @@ pub async fn run_approval(
     let registered = facts
         .registered_count
         .ok_or_else(|| ApproveError::NotReady("the position has no registered count".into()))?;
-    let review = review_of(&tally.counts_json, registered, &facts.nominee_ids, selection)?;
+    let review = review_of(
+        &tally.counts_json,
+        registered,
+        &facts.nominee_ids,
+        selection,
+    )?;
 
     let names = store
         .nominees(facts.position_id)
@@ -382,7 +386,11 @@ pub(crate) async fn page(
         },
         facts.registered_count,
     ) else {
-        return refusal(StatusCode::CONFLICT, "The stage 1 tally is not published.", &console);
+        return refusal(
+            StatusCode::CONFLICT,
+            "The stage 1 tally is not published.",
+            &console,
+        );
     };
     let nominees = match state.store.nominees(facts.position_id).await {
         Ok(nominees) => nominees,
@@ -549,7 +557,11 @@ mod tests {
         }
     }
 
-    fn review(counts: &str, nominees: &[i64], pick: &Selection) -> Result<Top3Review, ApproveError> {
+    fn review(
+        counts: &str,
+        nominees: &[i64],
+        pick: &Selection,
+    ) -> Result<Top3Review, ApproveError> {
         review_of(counts, 20, nominees, pick)
     }
 
@@ -571,7 +583,10 @@ mod tests {
         .collect();
         let got = parse_selection(&form);
         assert_eq!(got.advance, vec![NomineeId(1), NomineeId(3)]);
-        assert_eq!(got.disqualifications.get(&NomineeId(2)).unwrap(), "left the college");
+        assert_eq!(
+            got.disqualifications.get(&NomineeId(2)).unwrap(),
+            "left the college"
+        );
         assert_eq!(got.disqualifications.get(&NomineeId(4)).unwrap(), "");
         assert_eq!(got.tie_break_reason.as_deref(), Some("drew lots"));
         assert_eq!(parse_selection(&HashMap::new()), Selection::default());
@@ -600,14 +615,24 @@ mod tests {
             review(counts, &FOUR, &selection(&[1, 2, 3], &[], None)),
             Err(ApproveError::Top3(Top3Error::MissingTieBreakReason))
         ));
-        let got = review(counts, &FOUR, &selection(&[1, 2, 4], &[], Some("drew lots"))).unwrap();
+        let got = review(
+            counts,
+            &FOUR,
+            &selection(&[1, 2, 4], &[], Some("drew lots")),
+        )
+        .unwrap();
         assert_eq!(got.tie_break_reason(), Some("drew lots"));
     }
 
     #[test]
     fn a_disqualification_needs_a_reason_and_the_next_rank_takes_the_seat() {
         let counts = r#"{"1":4,"2":3,"3":2,"4":1,"abstain":0,"invalid":0}"#;
-        let got = review(counts, &FOUR, &selection(&[1, 3, 4], &[(2, "not a member")], None)).unwrap();
+        let got = review(
+            counts,
+            &FOUR,
+            &selection(&[1, 3, 4], &[(2, "not a member")], None),
+        )
+        .unwrap();
         assert_eq!(got.advancing(), &[NomineeId(1), NomineeId(3), NomineeId(4)]);
         assert_eq!(got.disqualifications().len(), 1);
         assert!(matches!(
@@ -639,7 +664,10 @@ mod tests {
         ApprovalFacts {
             position_id: 7,
             session_id: 11,
-            names: FOUR.iter().map(|id| (*id, format!("Nominee {id}"))).collect(),
+            names: FOUR
+                .iter()
+                .map(|id| (*id, format!("Nominee {id}")))
+                .collect(),
             imported_signing_key_hex: imported,
         }
     }
@@ -655,17 +683,30 @@ mod tests {
 
     #[test]
     fn the_approval_is_signed_by_the_imported_key_over_its_exact_bytes() {
-        let write = compute_approval(&facts(Some(signing_hex())), &sample_review(), &key_dir(), PASSPHRASE)
-            .unwrap();
+        let write = compute_approval(
+            &facts(Some(signing_hex())),
+            &sample_review(),
+            &key_dir(),
+            PASSPHRASE,
+        )
+        .unwrap();
         assert_eq!(write.approved, vec![1, 3, 4]);
-        assert_eq!(write.disqualifications, vec![(2, "not a member".to_owned())]);
+        assert_eq!(
+            write.disqualifications,
+            vec![(2, "not a member".to_owned())]
+        );
         assert_eq!(write.signature.len(), 64);
 
         let signed: SignedApproval = serde_json::from_str(&write.signed_json).unwrap();
         assert_eq!(signed.body.position_id, 7);
         assert_eq!(signed.body.position_session_id, 11);
         assert_eq!(
-            signed.body.approved.iter().map(|c| c.nominee_id).collect::<Vec<_>>(),
+            signed
+                .body
+                .approved
+                .iter()
+                .map(|c| c.nominee_id)
+                .collect::<Vec<_>>(),
             vec![1, 3, 4]
         );
         assert_eq!(signed.body.approved[0].display_name, "Nominee 1");
@@ -683,12 +724,22 @@ mod tests {
     #[test]
     fn a_wrong_passphrase_or_a_different_signing_key_signs_nothing() {
         assert!(matches!(
-            compute_approval(&facts(Some(signing_hex())), &sample_review(), &key_dir(), "wrong"),
+            compute_approval(
+                &facts(Some(signing_hex())),
+                &sample_review(),
+                &key_dir(),
+                "wrong"
+            ),
             Err(ApproveError::Key(KeyLoadError::Decrypt))
         ));
         let other = hex::encode([9_u8; 32]);
         assert!(matches!(
-            compute_approval(&facts(Some(other)), &sample_review(), &key_dir(), PASSPHRASE),
+            compute_approval(
+                &facts(Some(other)),
+                &sample_review(),
+                &key_dir(),
+                PASSPHRASE
+            ),
             Err(ApproveError::SigningKeyMismatch)
         ));
         assert!(matches!(

@@ -57,7 +57,9 @@ pub(crate) fn parse_counts(json: &str) -> Result<Counts, PublishError> {
         invalid: 0,
     };
     for (key, number) in object {
-        let number = number.as_u64().ok_or_else(|| bad("a count is not a number"))?;
+        let number = number
+            .as_u64()
+            .ok_or_else(|| bad("a count is not a number"))?;
         match key.as_str() {
             "abstain" => counts.abstain = number,
             "invalid" => counts.invalid = number,
@@ -107,11 +109,7 @@ fn stage1_outcome(
 /// # Errors
 ///
 /// See [`PublishError`]. On any error nothing was published.
-pub async fn publish(
-    store: &Store,
-    session_id: i64,
-    reason: &str,
-) -> Result<(), PublishError> {
+pub async fn publish(store: &Store, session_id: i64, reason: &str) -> Result<(), PublishError> {
     let not_ready = |error: StoreError| match error {
         StoreError::InvalidReference(reason) => PublishError::NotReady(reason),
         other => PublishError::Store(other),
@@ -127,7 +125,9 @@ pub async fn publish(
         .await?
         .ok_or_else(|| PublishError::NotReady("the session has not been tallied".into()))?;
     if tally.published {
-        return Err(PublishError::NotReady("the tally is already published".into()));
+        return Err(PublishError::NotReady(
+            "the tally is already published".into(),
+        ));
     }
     let registered = facts.registered_count.ok_or_else(|| {
         PublishError::NotReady("the position has no registered voter count".into())
@@ -159,7 +159,10 @@ pub(crate) async fn publish_submit(
     match state.store.session_election_id(session_id).await {
         Ok(Some(id)) if id == election_id => {}
         Ok(_) => {
-            return (StatusCode::NOT_FOUND, web::page("Not found", "<h1>Not found</h1>"))
+            return (
+                StatusCode::NOT_FOUND,
+                web::page("Not found", "<h1>Not found</h1>"),
+            )
                 .into_response();
         }
         Err(error) => return store_error_response(error, &console),
@@ -192,7 +195,11 @@ pub(crate) async fn publish_submit(
             StatusCode::INTERNAL_SERVER_ERROR,
             web::page(
                 "Publish failed",
-                &format!("<p>{}</p><a href=\"{}\">Back</a>", escape_html(&error.to_string()), escape_html(&console)),
+                &format!(
+                    "<p>{}</p><a href=\"{}\">Back</a>",
+                    escape_html(&error.to_string()),
+                    escape_html(&console)
+                ),
             ),
         )
             .into_response(),
@@ -200,7 +207,11 @@ pub(crate) async fn publish_submit(
             StatusCode::CONFLICT,
             web::page(
                 "Cannot publish",
-                &format!("<p>{}</p><a href=\"{}\">Back</a>", escape_html(&error.to_string()), escape_html(&console)),
+                &format!(
+                    "<p>{}</p><a href=\"{}\">Back</a>",
+                    escape_html(&error.to_string()),
+                    escape_html(&console)
+                ),
             ),
         )
             .into_response(),
@@ -251,7 +262,9 @@ mod tests {
         ));
         assert!(matches!(
             decide(r#"{"1":9,"2":9}"#, 9),
-            Err(PublishError::Rule(TallyError::BallotsExceedRegistered { .. }))
+            Err(PublishError::Rule(
+                TallyError::BallotsExceedRegistered { .. }
+            ))
         ));
         assert!(matches!(
             decide(r#"{"9":1}"#, 9),

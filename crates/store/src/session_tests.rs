@@ -3212,7 +3212,14 @@ async fn publishing_a_winner_elects_and_publishes_in_one_step() {
             Some("stage1_two_thirds".to_owned())
         )
     );
-    assert!(store.stored_tally(session).await.unwrap().unwrap().published);
+    assert!(
+        store
+            .stored_tally(session)
+            .await
+            .unwrap()
+            .unwrap()
+            .published
+    );
     let reason: (Option<String>,) =
         sqlx::query_as("SELECT publish_reason FROM tallies WHERE position_session_id = ?")
             .bind(session)
@@ -3262,7 +3269,14 @@ async fn no_winner_sends_the_position_to_top3_review() {
         position_row(&store, facts.position_id).await,
         ("top3_review".to_owned(), None, None)
     );
-    assert!(store.stored_tally(session).await.unwrap().unwrap().published);
+    assert!(
+        store
+            .stored_tally(session)
+            .await
+            .unwrap()
+            .unwrap()
+            .published
+    );
 }
 
 #[tokio::test]
@@ -3274,7 +3288,12 @@ async fn a_publish_that_cannot_apply_changes_nothing() {
     // An empty reason.
     assert!(matches!(
         store
-            .publish_session(session, "  ", PublishDecision::Top3Review, SpoolState::EMPTY)
+            .publish_session(
+                session,
+                "  ",
+                PublishDecision::Top3Review,
+                SpoolState::EMPTY
+            )
             .await,
         Err(StoreError::ReasonRequired)
     ));
@@ -3293,11 +3312,15 @@ async fn a_publish_that_cannot_apply_changes_nothing() {
             .await,
         Err(StoreError::InvalidReference(_))
     ));
-    assert!(!store.stored_tally(session).await.unwrap().unwrap().published);
-    assert_eq!(
-        position_row(&store, facts.position_id).await.0,
-        "s1_closed"
+    assert!(
+        !store
+            .stored_tally(session)
+            .await
+            .unwrap()
+            .unwrap()
+            .published
     );
+    assert_eq!(position_row(&store, facts.position_id).await.0, "s1_closed");
     assert!(entries_of(&store, "result_published").await.is_empty());
     // Only the reconciliation runs of the two attempts were written.
     assert!(audit_len(&store).await <= before + 2);
@@ -3309,7 +3332,12 @@ async fn a_session_without_a_tally_cannot_be_published() {
     let (store, session) = closed_sealed(dir.path(), &[], &[]).await;
     assert!(matches!(
         store
-            .publish_session(session, "why", PublishDecision::Top3Review, SpoolState::EMPTY)
+            .publish_session(
+                session,
+                "why",
+                PublishDecision::Top3Review,
+                SpoolState::EMPTY
+            )
             .await,
         Err(StoreError::InvalidReference(_))
     ));
@@ -3332,11 +3360,15 @@ async fn an_unacknowledged_r4_flag_blocks_publishing_until_acknowledged() {
         .await
         .unwrap();
     assert!(matches!(blocked, PublishResult::Blocked(check) if !check.allowed));
-    assert!(!store.stored_tally(session).await.unwrap().unwrap().published);
-    assert_eq!(
-        position_row(&store, facts.position_id).await.0,
-        "s1_closed"
+    assert!(
+        !store
+            .stored_tally(session)
+            .await
+            .unwrap()
+            .unwrap()
+            .published
     );
+    assert_eq!(position_row(&store, facts.position_id).await.0, "s1_closed");
 
     store
         .acknowledge_r4(session, "operator", "checked", SpoolState::EMPTY)
@@ -3395,10 +3427,7 @@ async fn an_approval_is_stored_and_the_position_moves_to_stage_2_ready() {
     approval.tie_break_reason = Some("drew lots".to_owned());
     store.approve_top3(session, approval).await.unwrap();
 
-    assert_eq!(
-        position_row(&store, facts.position_id).await.0,
-        "s2_ready"
-    );
+    assert_eq!(position_row(&store, facts.position_id).await.0, "s2_ready");
     let stored = store.approval(session).await.unwrap().unwrap();
     assert_eq!(stored.approved, vec![second, first]);
     assert_eq!(stored.signed_json, r#"{"signed":true}"#);
@@ -3484,12 +3513,11 @@ async fn an_unpublished_tally_or_a_position_not_in_review_cannot_be_approved() {
         )
         .await
         .unwrap();
-    assert!(store
-        .approve_top3(session, approval_for(vec![facts.nominee_ids[0]]))
-        .await
-        .is_err());
-    assert_eq!(
-        position_row(&store, facts.position_id).await.0,
-        "elected"
+    assert!(
+        store
+            .approve_top3(session, approval_for(vec![facts.nominee_ids[0]]))
+            .await
+            .is_err()
     );
+    assert_eq!(position_row(&store, facts.position_id).await.0, "elected");
 }
