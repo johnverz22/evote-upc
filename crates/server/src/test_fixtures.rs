@@ -243,9 +243,11 @@ async fn voted_session(
         },
     );
     // Enrollment closes when voting opens and `R` counts enrolled voters only,
-    // so every voter who votes enrolls first. The idle voter never enrolls: a
-    // revoked device would still count as "had a device" for R4.
-    let enrolled = count;
+    // so every voter who votes enrolls first. The idle voter also enrolls so that
+    // R includes them (keeping R1 satisfied when their injected ballot is added).
+    // After the election opens their device row is deleted directly so that
+    // `had_active_device` is false and R4 flags their participation.
+    let enrolled = voters; // includes idle voter when idle_voter == true
     let mut devices = Vec::with_capacity(enrolled);
     for spec in specs.iter().take(enrolled) {
         devices.push(
@@ -263,6 +265,26 @@ async fn voted_session(
         );
     }
     let (position_id, nominee_ids) = open_fixture_position(&harness.store, eid).await;
+    // Remove the idle voter's device so R4 flags them (they participated but
+    // have no device record, triggering the out-of-scope check).
+    if idle_voter {
+        use sqlx::{ConnectOptions, sqlite::SqliteConnectOptions};
+        let mut conn = SqliteConnectOptions::new()
+            .filename(harness._dir.path().join(store::MAIN_DB))
+            .foreign_keys(false)
+            .connect()
+            .await
+            .unwrap();
+        let idle_spec = &specs[count];
+        sqlx::query(
+            "DELETE FROM devices WHERE voter_id = \
+             (SELECT id FROM voters WHERE license_number = ?)",
+        )
+        .bind(&idle_spec.voter.license_number)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
     if let Some(identity) = &backup_identity {
         harness
             .store

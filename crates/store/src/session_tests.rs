@@ -88,7 +88,7 @@ async fn open_election(store: &Store) -> (i64, [i64; 3]) {
         .import_election_public_key(election, &[7; 32])
         .await
         .unwrap();
-    crate::tests::enroll_voters(&store, election, &["L-1"]).await;
+    crate::tests::enroll_voters(store, election, &["L-1"]).await;
     store.open_election(election, "start").await.unwrap();
     (election, positions)
 }
@@ -724,7 +724,7 @@ mod submit {
             .import_election_public_key(election, &[7; 32])
             .await
             .unwrap();
-        crate::tests::enroll_everyone(&store, election).await;
+        crate::tests::enroll_everyone(store, election).await;
         store.open_election(election, "start").await.unwrap();
         let ids: Vec<(i64,)> = sqlx::query_as("SELECT id FROM voters ORDER BY id")
             .fetch_all(&store.main_read)
