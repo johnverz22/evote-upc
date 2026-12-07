@@ -14,8 +14,9 @@ test.describe('Live Watchable Demo', () => {
     createPhone,
     server,
   }) => {
-    const voterCount = Number(process.env.DEMO_VOTERS ?? 6);
-    test.setTimeout(180_000);
+    const voterCount = Number(process.env.DEMO_VOTERS ?? 4);
+    const pauseMs = Number(process.env.DEMO_PAUSE_MS ?? 1500);
+    test.setTimeout(240_000);
 
     const seeded = await seedElection(operatorPage, server, {
       voterCount: 20,
@@ -32,6 +33,7 @@ test.describe('Live Watchable Demo', () => {
     );
     await operatorPage.goto(`${server.baseUrl}/operator/elections/${seeded.electionId}/console`);
     await expect(operatorPage.locator('body')).toContainText(/open|turnout/i);
+    await operatorPage.waitForTimeout(pauseMs);
 
     // Voters enroll, unlock, and cast ballots on their phones
     for (let i = 0; i < voterCount; i++) {
@@ -42,12 +44,14 @@ test.describe('Live Watchable Demo', () => {
       await voter.unlock('7391');
       const receipt = await voter.castBallot(choice);
       expect(receipt.inclusionCode.length).toBeGreaterThan(4);
+      await phone.page.waitForTimeout(pauseMs);
       await phone.page.locator('#receipt-done').click();
       await phone.context.close();
     }
 
     // Operator closes session, reconciles, tallies, and publishes
     await operatorPage.goto(`${server.baseUrl}/operator/elections/${seeded.electionId}/console`);
+    await operatorPage.waitForTimeout(pauseMs);
     await operatorPage.locator('form[action$="/close"] button').click();
 
     const recHref = await operatorPage.locator('a[href*="/reconciliation"]').first().getAttribute('href');
@@ -59,6 +63,7 @@ test.describe('Live Watchable Demo', () => {
     );
     await operatorPage.locator('input[name="passphrase"]').fill(DEFAULT_KEY_PASSPHRASE);
     await operatorPage.getByRole('button', { name: 'Count the ballots' }).click();
+    await operatorPage.waitForTimeout(pauseMs);
 
     await operatorPage.locator('form[action$="/publish"] input[name="reason"]').fill('Demo official count');
     await operatorPage.getByRole('button', { name: 'Publish' }).click();
@@ -66,8 +71,9 @@ test.describe('Live Watchable Demo', () => {
     // Show venue display & public results
     await operatorPage.goto(`${server.baseUrl}/display`);
     await expect(operatorPage.locator('body')).toContainText(seeded.nomineeNames[0]);
-    await operatorPage.waitForTimeout(1500);
+    await operatorPage.waitForTimeout(pauseMs * 2);
     await operatorPage.goto(`${server.baseUrl}/results`);
     await expect(operatorPage.locator('body')).toContainText(seeded.nomineeNames[0]);
+    await operatorPage.waitForTimeout(pauseMs * 2);
   });
 });

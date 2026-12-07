@@ -50,7 +50,7 @@ export default defineConfig({
         headless: false,
         ...(localChromeAvailable ? { channel: 'chrome' } : {}),
         launchOptions: {
-          slowMo: Number(process.env.DEMO_SLOW_MO ?? 250),
+          slowMo: Number(process.env.DEMO_SLOW_MO ?? 700),
         },
       },
     },
