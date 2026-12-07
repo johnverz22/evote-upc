@@ -50,6 +50,19 @@ test.describe('Quality: Accessibility, Mobile & Elderly UX', () => {
     // Enrollment closes when voting opens, so open and start only now.
     await openElectionNow(operatorPage, server, seeded.electionId);
 
+    // Start the position session: unlock is refused with 409 while no session
+    // is open ("No position is open").
+    const startCsrf = await getCsrfToken(operatorPage);
+    const startRes = await operatorPage.request.post(
+      `${server.baseUrl}/operator/elections/${seeded.electionId}/positions/${seeded.positionId}/start`,
+      {
+        headers: { origin: server.baseUrl },
+        form: { seconds: '60', csrf: startCsrf },
+        maxRedirects: 0,
+      }
+    );
+    expect([200, 302, 303]).toContain(startRes.status());
+
     // Unlock
     await phone.page.goto(`${server.baseUrl}/vote/unlock`);
     await checkPage('vote-unlock');
