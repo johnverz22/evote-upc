@@ -7,7 +7,10 @@ use sqlx::{Connection, SqliteConnection};
 use tokio::sync::oneshot;
 
 use super::{Command, WriterHandle, append_audit_in_tx, map_send_error};
-use crate::{ApprovalWrite, CloseTrigger, PublishDecision, StartedSession, StoreError, TallyWrite};
+use crate::{
+    ApprovalWrite, CloseTrigger, PublishDecision, StartedSession, StoreError, TallyWrite,
+    TieDecisionWrite,
+};
 
 type Reply<T> = oneshot::Sender<Result<T, StoreError>>;
 
@@ -61,6 +64,11 @@ pub(crate) enum SessionCommand {
     ApproveTop3 {
         session_id: i64,
         approval: ApprovalWrite,
+        reply: Reply<()>,
+    },
+    DecideTie {
+        session_id: i64,
+        decision: TieDecisionWrite,
         reply: Reply<()>,
     },
 }
@@ -146,6 +154,13 @@ pub(super) async fn handle(conn: &mut SqliteConnection, command: SessionCommand)
             reply,
         } => {
             let _ = reply.send(approve_top3(conn, session_id, &approval).await);
+        }
+        SessionCommand::DecideTie {
+            session_id,
+            decision,
+            reply,
+        } => {
+            let _ = reply.send(decide_tie(conn, session_id, &decision).await);
         }
     }
 }
@@ -800,6 +815,113 @@ async fn approve_top3(
         detail.push_str(&format!("; tie_break_reason={reason}"));
     }
     append_audit_in_tx(&mut tx, "operator", "top3_approved", &detail).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Stores the signed first-place tie decision of a stage 2 session in one
+/// transaction with one audit entry (M7.4). The rule that picked the winner ran
+/// in `election-core`; this checks the session, the tally, the position state
+/// and that every name is an approved candidate of the position.
+async fn decide_tie(
+    conn: &mut SqliteConnection,
+    session_id: i64,
+    decision: &TieDecisionWrite,
+) -> Result<(), StoreError> {
+    let mut tx = conn.begin().await?;
+    let row: Option<(i64, i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT position_id, stage, closed_at, voided_at FROM position_sessions WHERE id = ?",
+    )
+    .bind(session_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let position_id = match row {
+        Some((position_id, 2, Some(_), None)) => position_id,
+        _ => {
+            return Err(StoreError::InvalidReference(
+                "only a closed, unvoided stage 2 session can have a tie decision".into(),
+            ));
+        }
+    };
+    let tally: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT published_at FROM tallies WHERE position_session_id = ?")
+            .bind(session_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if !matches!(tally, Some((None,))) {
+        return Err(StoreError::InvalidReference(
+            "a tie decision needs a stage 2 tally that is not published yet".into(),
+        ));
+    }
+    let existing: Option<(i64,)> =
+        sqlx::query_as("SELECT position_session_id FROM approvals WHERE position_session_id = ?")
+            .bind(session_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if existing.is_some() {
+        return Err(StoreError::InvalidReference(
+            "the tie is already decided".into(),
+        ));
+    }
+    let reason = decision.reason.trim();
+    if reason.is_empty() {
+        return Err(StoreError::ReasonRequired);
+    }
+    let approved: Option<(String,)> = sqlx::query_as(
+        "SELECT a.approved_list FROM approvals a
+         JOIN position_sessions s ON s.id = a.position_session_id
+         WHERE s.position_id = ? AND s.stage = 1 AND s.voided_at IS NULL
+         ORDER BY s.id DESC LIMIT 1",
+    )
+    .bind(position_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((approved_list,)) = approved else {
+        return Err(StoreError::InvalidReference(
+            "the position has no signed top-3 approval".into(),
+        ));
+    };
+    let approved_ids = crate::sessions::parse_id_list(&approved_list)?;
+    if decision.tied.len() < 2
+        || !decision.tied.contains(&decision.winner)
+        || decision.tied.iter().any(|id| !approved_ids.contains(id))
+    {
+        return Err(StoreError::InvalidReference(
+            "a tie decision names at least two approved candidates and a winner among them".into(),
+        ));
+    }
+    let position = load_position(&mut tx, position_id).await?;
+    if position.state != PositionState::Stage2Closed {
+        return Err(StoreError::PositionState);
+    }
+    sqlx::query(
+        "INSERT INTO approvals (position_session_id, approved_list, tie_decisions, reasons, signature)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(session_id)
+    .bind(&approved_list)
+    .bind(format!("winner={}; reason={reason}", decision.winner))
+    .bind(&decision.signed_json)
+    .bind(&decision.signature)
+    .execute(&mut *tx)
+    .await?;
+    let tied = decision
+        .tied
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "tie_decided",
+        &format!(
+            "session_id={session_id}; position_id={position_id}; tied={tied}; \
+             winner={}; reason={reason}",
+            decision.winner
+        ),
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }

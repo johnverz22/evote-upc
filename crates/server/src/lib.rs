@@ -37,6 +37,7 @@ pub mod startup;
 mod submit_tests;
 pub mod tally;
 mod tally_route;
+mod tie;
 mod voter_web;
 mod web;
 
@@ -159,6 +160,10 @@ fn router(state: AppState) -> Router {
         .route(
             "/operator/elections/{id}/sessions/{session_id}/top3",
             get(approve::page).post(approve::submit),
+        )
+        .route(
+            "/operator/elections/{id}/sessions/{session_id}/tie",
+            get(tie::page).post(tie::submit),
         )
         .route(
             "/operator/elections/{id}/sessions/{session_id}/publish",

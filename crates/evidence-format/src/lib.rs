@@ -19,7 +19,8 @@
 //! The Ed25519 signature covers [`EvidenceBody::signing_bytes`]:
 //! `"evote/evidence/v1\0"` followed by the canonical JSON of the body. A top-3
 //! approval is signed the same way over [`ApprovalBody::signing_bytes`] with
-//! the tag `"evote/approval/v1\0"`.
+//! the tag `"evote/approval/v1\0"`, and a stage 2 first-place tie decision over
+//! [`TieDecisionBody::signing_bytes`] with the tag `"evote/tie-decision/v1\0"`.
 //!
 //! # Merkle rule (the verifier recomputes `merkle_root` with this)
 //!
@@ -47,6 +48,9 @@ pub const FORMAT_VERSION: u32 = 1;
 pub const EVIDENCE_DOMAIN: &[u8] = b"evote/evidence/v1\0";
 /// Domain tag of the top-3 approval signature.
 pub const APPROVAL_DOMAIN: &[u8] = b"evote/approval/v1\0";
+
+/// Domain tag of the stage 2 first-place tie decision signature.
+pub const TIE_DECISION_DOMAIN: &[u8] = b"evote/tie-decision/v1\0";
 
 /// Hex length of a SHA-256 digest.
 pub const HASH_HEX_LEN: usize = 64;
@@ -168,6 +172,29 @@ pub struct ApprovalBody {
     pub disqualifications: Vec<Disqualification>,
     /// Reason for the third-place tie decision, when there was one.
     pub tie_break_reason: Option<String>,
+}
+
+/// What the operator decided when stage 2 ended in a tie for first place.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TieDecisionBody {
+    pub format_version: u32,
+    pub position_id: u64,
+    /// The stage 2 session whose tally was tied.
+    pub position_session_id: u64,
+    /// The candidates tied for first place.
+    pub tied: Vec<Candidate>,
+    /// The candidate the operator chose.
+    pub winner: Candidate,
+    /// The typed reason for the choice.
+    pub reason: String,
+}
+
+/// A signed stage 2 tie decision.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SignedTieDecision {
+    pub body: TieDecisionBody,
+    /// Ed25519 signature over [`TieDecisionBody::signing_bytes`], lowercase hex.
+    pub signature: String,
 }
 
 /// A signed top-3 approval.
@@ -336,6 +363,14 @@ impl Evidence {
     /// Returns the parse error when the bytes are not a package.
     pub fn from_json(bytes: &[u8]) -> Result<Self, serde_json::Error> {
         serde_json::from_slice(bytes)
+    }
+}
+
+impl TieDecisionBody {
+    /// The exact bytes the Ed25519 signature covers.
+    #[must_use]
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        signing_bytes_of(TIE_DECISION_DOMAIN, self)
     }
 }
 
@@ -714,6 +749,42 @@ mod tests {
         };
         let json = serde_json::to_vec(&signed).expect("serializes");
         let back: SignedApproval = serde_json::from_slice(&json).expect("parses");
+        assert_eq!(back, signed);
+    }
+    #[test]
+    fn tie_decision_signing_uses_its_own_domain() {
+        let ana = Candidate {
+            nominee_id: 7,
+            display_name: "Ana Invented".to_owned(),
+        };
+        let ben = Candidate {
+            nominee_id: 8,
+            display_name: "Ben Invented".to_owned(),
+        };
+        let body = TieDecisionBody {
+            format_version: FORMAT_VERSION,
+            position_id: 4,
+            position_session_id: 12,
+            tied: vec![ana.clone(), ben.clone()],
+            winner: ana,
+            reason: "drew lots in front of the board".to_owned(),
+        };
+        let bytes = body.signing_bytes();
+        assert!(bytes.starts_with(TIE_DECISION_DOMAIN));
+        assert!(!bytes.starts_with(APPROVAL_DOMAIN));
+        assert!(!bytes.starts_with(EVIDENCE_DOMAIN));
+        let mut other_winner = body.clone();
+        other_winner.winner = ben;
+        assert_ne!(other_winner.signing_bytes(), bytes);
+        let mut other_reason = body.clone();
+        other_reason.reason.push('x');
+        assert_ne!(other_reason.signing_bytes(), bytes);
+        let signed = SignedTieDecision {
+            body,
+            signature: hex_of('d', SIGNATURE_HEX_LEN),
+        };
+        let json = serde_json::to_vec(&signed).expect("serializes");
+        let back: SignedTieDecision = serde_json::from_slice(&json).expect("parses");
         assert_eq!(back, signed);
     }
 }

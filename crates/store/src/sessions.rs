@@ -189,6 +189,33 @@ impl ApprovalWrite {
     }
 }
 
+/// A signed stage 2 first-place tie decision to store (M7.4, decision 11).
+/// The server chose the winner through `Stage2Tally::resolve_tie` and signed
+/// the record; the store checks the transition and that the names are
+/// approved candidates.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TieDecisionWrite {
+    /// The candidates tied for first place (at least two).
+    pub tied: Vec<i64>,
+    /// The candidate the operator chose; one of `tied`.
+    pub winner: i64,
+    /// The typed reason, not empty.
+    pub reason: String,
+    /// The whole signed decision (`SignedTieDecision`) as JSON.
+    pub signed_json: String,
+    /// Ed25519 signature, raw 64 bytes.
+    pub signature: Vec<u8>,
+}
+
+/// A stored tie decision.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredTieDecision {
+    pub winner: i64,
+    pub reason: String,
+    pub signed_json: String,
+    pub signature: Vec<u8>,
+}
+
 /// A stored approval.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoredApproval {
@@ -805,6 +832,66 @@ impl Store {
         let approved = parse_id_list(&list)?;
         Ok(Some(StoredApproval {
             approved,
+            signed_json: signed.unwrap_or_default(),
+            signature: signature.unwrap_or_default(),
+        }))
+    }
+
+    /// Stores the signed first-place tie decision of a closed stage 2 session
+    /// in that session's `approvals` row (the approved list copied,
+    /// `tie_decisions` and `reasons` set), with one `tie_decided` audit entry.
+    /// The position stays `s2_closed`; publishing applies the winner.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidReference`] when the session is not a closed,
+    /// unvoided stage 2 session with an unpublished tally and no earlier
+    /// decision, the reason is empty, fewer than two candidates are tied, the
+    /// winner is not among them or a name is not an approved candidate;
+    /// [`StoreError::PositionState`] when the position is not `s2_closed`.
+    pub async fn decide_tie(
+        &self,
+        session_id: i64,
+        decision: TieDecisionWrite,
+    ) -> Result<(), StoreError> {
+        self.writer
+            .session_command(|reply| crate::writer::SessionCommand::DecideTie {
+                session_id,
+                decision,
+                reply,
+            })
+            .await
+    }
+
+    /// The stored tie decision of a stage 2 session, if any.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or an unreadable stored decision.
+    pub async fn tie_decision(
+        &self,
+        session_id: i64,
+    ) -> Result<Option<StoredTieDecision>, StoreError> {
+        let row: Option<(Option<String>, Option<String>, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT a.tie_decisions, a.reasons, a.signature FROM approvals a
+             JOIN position_sessions s ON s.id = a.position_session_id
+             WHERE a.position_session_id = ? AND s.stage = 2",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        let Some((Some(recorded), signed, signature)) = row else {
+            return Ok(None);
+        };
+        let unreadable =
+            || StoreError::InvalidReference("the stored tie decision is unreadable".into());
+        let (winner, reason) = recorded
+            .strip_prefix("winner=")
+            .and_then(|rest| rest.split_once("; reason="))
+            .ok_or_else(unreadable)?;
+        Ok(Some(StoredTieDecision {
+            winner: winner.parse().map_err(|_| unreadable())?,
+            reason: reason.to_owned(),
             signed_json: signed.unwrap_or_default(),
             signature: signature.unwrap_or_default(),
         }))
@@ -1497,7 +1584,7 @@ async fn district_section_at_opening(
 }
 
 /// Parses a stored `[1,2,3]` nominee list.
-fn parse_id_list(list: &str) -> Result<Vec<i64>, StoreError> {
+pub(crate) fn parse_id_list(list: &str) -> Result<Vec<i64>, StoreError> {
     list.trim_matches(['[', ']'])
         .split(',')
         .filter(|part| !part.trim().is_empty())

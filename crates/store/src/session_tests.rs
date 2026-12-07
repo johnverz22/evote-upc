@@ -3702,3 +3702,146 @@ async fn a_stage_2_publish_cannot_start_a_top_3_review() {
             .published
     );
 }
+
+// ---- M7.4 group 4: the stage 2 first-place tie decision ---------------------
+
+fn tie_for(tied: Vec<i64>, winner: i64, reason: &str) -> TieDecisionWrite {
+    TieDecisionWrite {
+        tied,
+        winner,
+        reason: reason.to_owned(),
+        signed_json: r#"{"signed":"tie"}"#.to_owned(),
+        signature: vec![6_u8; 64],
+    }
+}
+
+/// A closed, tallied, unpublished stage 2 session after an approval of the
+/// first two nominees. Returns the stage 2 session and the nominee ids.
+async fn stage2_tallied(dir: &Path) -> (Store, i64, SessionFacts) {
+    let (store, session, facts) = in_review(dir).await;
+    store
+        .approve_top3(
+            session,
+            approval_for(vec![facts.nominee_ids[0], facts.nominee_ids[1]]),
+        )
+        .await
+        .unwrap();
+    let stage2 = store
+        .start_session(facts.position_id, Stage::Two, 60)
+        .await
+        .unwrap()
+        .session_id;
+    seed_session(dir, &store, stage2, &[], &[]).await;
+    store
+        .close_session(stage2, CloseTrigger::Operator)
+        .await
+        .unwrap();
+    store.seal_session_ballots(stage2).await.unwrap();
+    store.record_tally(stage2, tally_write()).await.unwrap();
+    (store, stage2, facts)
+}
+
+#[tokio::test]
+async fn a_tie_decision_is_stored_with_its_signature_and_one_audit_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, stage2, facts) = stage2_tallied(dir.path()).await;
+    let (first, second) = (facts.nominee_ids[0], facts.nominee_ids[1]);
+    assert!(store.tie_decision(stage2).await.unwrap().is_none());
+
+    store
+        .decide_tie(stage2, tie_for(vec![first, second], second, "  drew lots  "))
+        .await
+        .unwrap();
+
+    let stored = store.tie_decision(stage2).await.unwrap().unwrap();
+    assert_eq!(stored.winner, second);
+    assert_eq!(stored.reason, "drew lots");
+    assert_eq!(stored.signed_json, r#"{"signed":"tie"}"#);
+    assert_eq!(stored.signature, vec![6_u8; 64]);
+    assert_eq!(
+        entries_of(&store, "tie_decided").await,
+        vec![format!(
+            "session_id={stage2}; position_id={}; tied={first},{second}; winner={second}; \
+             reason=drew lots",
+            facts.position_id
+        )]
+    );
+    // The position waits for publish; nothing is elected yet.
+    assert_eq!(
+        position_row(&store, facts.position_id).await,
+        ("s2_closed".to_owned(), None, None)
+    );
+    // The stage 1 session has no tie decision, and a decision is made once.
+    assert!(store.tie_decision(stage2 - 1).await.unwrap().is_none());
+    assert!(matches!(
+        store
+            .decide_tie(stage2, tie_for(vec![first, second], first, "again"))
+            .await,
+        Err(StoreError::InvalidReference(_))
+    ));
+    assert_eq!(entries_of(&store, "tie_decided").await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_tie_decision_that_cannot_apply_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, stage2, facts) = stage2_tallied(dir.path()).await;
+    let (first, second) = (facts.nominee_ids[0], facts.nominee_ids[1]);
+    let outsider = facts.nominee_ids.iter().copied().max().unwrap() + 100;
+    for bad in [
+        // The winner is not among the tied.
+        tie_for(vec![first, second], outsider, "x"),
+        // Fewer than two tied.
+        tie_for(vec![first], first, "x"),
+        // A tied name that was never approved.
+        tie_for(vec![first, outsider], first, "x"),
+    ] {
+        assert!(matches!(
+            store.decide_tie(stage2, bad).await,
+            Err(StoreError::InvalidReference(_))
+        ));
+    }
+    assert!(matches!(
+        store
+            .decide_tie(stage2, tie_for(vec![first, second], first, "   "))
+            .await,
+        Err(StoreError::ReasonRequired)
+    ));
+    assert!(store.tie_decision(stage2).await.unwrap().is_none());
+    assert!(entries_of(&store, "tie_decided").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_tie_decision_needs_an_unpublished_stage_2_tally() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, stage2, facts) = stage2_tallied(dir.path()).await;
+    let (first, second) = (facts.nominee_ids[0], facts.nominee_ids[1]);
+    // A stage 1 session never takes a tie decision.
+    let stage1 = stage2 - 1;
+    assert!(matches!(
+        store
+            .decide_tie(stage1, tie_for(vec![first, second], first, "x"))
+            .await,
+        Err(StoreError::InvalidReference(_))
+    ));
+    // Once published, the result is final.
+    store
+        .publish_session(
+            stage2,
+            "counts match",
+            PublishDecision::Elected {
+                nominee_id: first,
+                reason: "stage2_plurality",
+            },
+            SpoolState::EMPTY,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .decide_tie(stage2, tie_for(vec![first, second], second, "late"))
+            .await,
+        Err(StoreError::InvalidReference(_))
+    ));
+    assert!(store.tie_decision(stage2).await.unwrap().is_none());
+}

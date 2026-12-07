@@ -33,7 +33,7 @@ use crate::publish::parse_counts;
 use crate::tally_route::LoopbackPeer;
 use crate::{AppState, escape_html, store_error_response, web};
 
-const PASSPHRASE_LIMIT_KEY: &str = "key-passphrase";
+pub(crate) const PASSPHRASE_LIMIT_KEY: &str = "key-passphrase";
 
 /// What the operator chose on the form.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -98,7 +98,7 @@ pub enum ApproveError {
 }
 
 impl ApproveError {
-    fn key_refusal_reason(&self) -> Option<&'static str> {
+    pub(crate) fn key_refusal_reason(&self) -> Option<&'static str> {
         match self {
             Self::Key(error) => Some(error.reason()),
             Self::SigningKeyMismatch => Some("signing_key_mismatch"),
@@ -152,8 +152,29 @@ pub struct ApprovalFacts {
     pub imported_signing_key_hex: Option<String>,
 }
 
-fn id_i64(id: NomineeId) -> Result<i64, ApproveError> {
+pub(crate) fn id_i64(id: NomineeId) -> Result<i64, ApproveError> {
     i64::try_from(id.0).map_err(|_| ApproveError::BadTally("nominee id out of range".into()))
+}
+
+/// Loads the signing key from the stick and checks it is the one imported for
+/// the election. Nothing is signed here; a mismatch drops the key.
+///
+/// # Errors
+///
+/// A key that cannot be loaded, no imported key, or a different key.
+pub(crate) fn load_imported_signing_key(
+    imported_hex: Option<&str>,
+    key_dir: &FsPath,
+    passphrase: &str,
+) -> Result<ed25519_dalek::SigningKey, ApproveError> {
+    let signing = load_signing_key(key_dir, passphrase)?;
+    let imported = imported_hex.ok_or(ApproveError::SigningKeyNotImported)?;
+    let imported =
+        parse_public_key_hex(imported).map_err(|_| ApproveError::SigningKeyNotImported)?;
+    if signing.verifying_key().to_bytes() != imported {
+        return Err(ApproveError::SigningKeyMismatch);
+    }
+    Ok(signing)
 }
 
 /// Loads the signing key, checks it is the imported one, signs the approval
@@ -168,16 +189,11 @@ pub fn compute_approval(
     key_dir: &FsPath,
     passphrase: &str,
 ) -> Result<ApprovalWrite, ApproveError> {
-    let signing = load_signing_key(key_dir, passphrase)?;
-    let imported = facts
-        .imported_signing_key_hex
-        .as_deref()
-        .ok_or(ApproveError::SigningKeyNotImported)?;
-    let imported =
-        parse_public_key_hex(imported).map_err(|_| ApproveError::SigningKeyNotImported)?;
-    if signing.verifying_key().to_bytes() != imported {
-        return Err(ApproveError::SigningKeyMismatch);
-    }
+    let signing = load_imported_signing_key(
+        facts.imported_signing_key_hex.as_deref(),
+        key_dir,
+        passphrase,
+    )?;
     let name_of = |id: NomineeId| -> Result<Candidate, ApproveError> {
         let wanted = id_i64(id)?;
         facts

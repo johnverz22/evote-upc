@@ -82,6 +82,7 @@ fn stage2_outcome(
     counts_json: &str,
     registered_count: u64,
     approved_ids: &[i64],
+    tie_decision: Option<(i64, &str)>,
 ) -> Result<PublishDecision, PublishError> {
     let counts = parse_counts(counts_json)?;
     let ids: Vec<NomineeId> = approved_ids
@@ -101,7 +102,18 @@ fn stage2_outcome(
                 .map_err(|_| PublishError::BadTally("nominee id out of range".into()))?,
             reason: "stage2_plurality",
         }),
-        Stage2Decision::Tie(_) => Err(PublishError::TieDecisionNeeded),
+        Stage2Decision::Tie(_) => {
+            let (winner, reason) = tie_decision.ok_or(PublishError::TieDecisionNeeded)?;
+            let winner = u64::try_from(winner)
+                .map(NomineeId)
+                .map_err(|_| PublishError::BadTally("nominee id out of range".into()))?;
+            let resolved = tally.resolve_tie(winner, reason)?;
+            Ok(PublishDecision::Elected {
+                nominee_id: i64::try_from(resolved.winner().0)
+                    .map_err(|_| PublishError::BadTally("nominee id out of range".into()))?,
+                reason: "stage2_tie_decision",
+            })
+        }
         Stage2Decision::AllAbstain | Stage2Decision::NoValidVotes => {
             Err(PublishError::NothingToRank)
         }
@@ -174,7 +186,13 @@ pub async fn publish(store: &Store, session_id: i64, reason: &str) -> Result<(),
                 .ok_or_else(|| {
                     PublishError::NotReady("the position has no signed top-3 approval".into())
                 })?;
-            stage2_outcome(&tally.counts_json, registered, &approved)?
+            let tie = store.tie_decision(session_id).await?;
+            stage2_outcome(
+                &tally.counts_json,
+                registered,
+                &approved,
+                tie.as_ref().map(|t| (t.winner, t.reason.as_str())),
+            )?
         }
     };
     let spool = store.spool_state(session_id, true).await?;
@@ -228,6 +246,22 @@ pub(crate) async fn publish_submit(
                         "<h1>Publishing blocked</h1><p>Reconciliation does not allow publishing \
                          yet: an R1 to R3 check failed, or an R4 flag is not acknowledged.</p>\
                          <p><a href=\"{}\">Open the reconciliation page</a></p>",
+                        escape_html(&here)
+                    ),
+                ),
+            )
+                .into_response()
+        }
+        Err(PublishError::TieDecisionNeeded) => {
+            let here = format!("/operator/elections/{election_id}/sessions/{session_id}/tie");
+            (
+                StatusCode::CONFLICT,
+                web::page(
+                    "Tie for first place",
+                    &format!(
+                        "<h1>Tie for first place</h1><p>The operator decides a tie for first \
+                         place and records a reason before this result can be published.</p>\
+                         <p><a href=\"{}\">Decide the tie</a></p>",
                         escape_html(&here)
                     ),
                 ),
@@ -298,7 +332,7 @@ mod tests {
     }
 
     fn decide2(counts: &str, registered: u64) -> Result<PublishDecision, PublishError> {
-        stage2_outcome(counts, registered, &[1, 3])
+        stage2_outcome(counts, registered, &[1, 3], None)
     }
 
     #[test]
@@ -323,6 +357,44 @@ mod tests {
     }
 
     #[test]
+    fn a_recorded_tie_decision_elects_the_chosen_candidate() {
+        let counts = r#"{"1":4,"3":4,"abstain":1,"invalid":0}"#;
+        let got = stage2_outcome(counts, 9, &[1, 3], Some((3, "drew lots"))).unwrap();
+        assert_eq!(
+            got,
+            PublishDecision::Elected {
+                nominee_id: 3,
+                reason: "stage2_tie_decision"
+            }
+        );
+        // A decision for a candidate who is not tied, or without a reason, is refused.
+        let counts = r#"{"1":4,"2":4,"3":1,"abstain":0,"invalid":0}"#;
+        let got = stage2_outcome(counts, 9, &[1, 2, 3], Some((3, "drew lots")));
+        assert!(
+            matches!(got, Err(PublishError::Rule(TallyError::TieChoiceNotTied))),
+            "{got:?}"
+        );
+        let got = stage2_outcome(counts, 9, &[1, 2, 3], Some((2, "  ")));
+        assert!(
+            matches!(got, Err(PublishError::Rule(TallyError::MissingTieReason))),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_tie_decision_does_not_change_a_clear_winner() {
+        let counts = r#"{"1":2,"3":5,"abstain":1,"invalid":0}"#;
+        let got = stage2_outcome(counts, 9, &[1, 3], Some((1, "ignored"))).unwrap();
+        assert_eq!(
+            got,
+            PublishDecision::Elected {
+                nominee_id: 3,
+                reason: "stage2_plurality"
+            }
+        );
+    }
+
+    #[test]
     fn stage_2_with_every_ballot_abstaining_is_void_and_re_run() {
         let got = decide2(r#"{"1":0,"3":0,"abstain":6,"invalid":0}"#, 9);
         assert!(matches!(got, Err(PublishError::NothingToRank)), "{got:?}");
@@ -337,7 +409,7 @@ mod tests {
             matches!(got, Err(PublishError::Rule(TallyError::UnknownNominee))),
             "{got:?}"
         );
-        let got = stage2_outcome(r#"{"abstain":1}"#, 9, &[]);
+        let got = stage2_outcome(r#"{"abstain":1}"#, 9, &[], None);
         assert!(matches!(got, Err(PublishError::NotReady(_))), "{got:?}");
     }
 
