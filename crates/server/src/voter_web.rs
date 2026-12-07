@@ -14,9 +14,7 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
 };
 use election_core::{audit::sha256_hex, pin::validate_pin};
-use roll::{
-    Voter, license_match_key, normalize_license, parse_birth_date_input, validate_voter,
-};
+use roll::{Voter, license_match_key, normalize_license, parse_birth_date_input, validate_voter};
 use serde::Deserialize;
 use store::{StagedCorrection, StoreError};
 

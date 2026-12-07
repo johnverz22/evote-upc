@@ -586,10 +586,27 @@ mod tests {
 
     #[test]
     fn birth_date_input_accepts_both_forms_and_rejects_the_rest() {
-        assert_eq!(parse_birth_date_input("19900115"), Some("1990-01-15".into()));
-        assert_eq!(parse_birth_date_input(" 1990-01-15 "), Some("1990-01-15".into()));
-        assert_eq!(parse_birth_date_input("1990 01 15"), Some("1990-01-15".into()));
-        for bad in ["", "1990115", "199001155", "19901301", "19900230", "abcdefgh", "1990/01/15"] {
+        assert_eq!(
+            parse_birth_date_input("19900115"),
+            Some("1990-01-15".into())
+        );
+        assert_eq!(
+            parse_birth_date_input(" 1990-01-15 "),
+            Some("1990-01-15".into())
+        );
+        assert_eq!(
+            parse_birth_date_input("1990 01 15"),
+            Some("1990-01-15".into())
+        );
+        for bad in [
+            "",
+            "1990115",
+            "199001155",
+            "19901301",
+            "19900230",
+            "abcdefgh",
+            "1990/01/15",
+        ] {
             assert_eq!(parse_birth_date_input(bad), None, "{bad}");
         }
     }
