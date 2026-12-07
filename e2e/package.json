@@ -9,6 +9,7 @@
     "test:operator": "playwright test --project=operator-desktop",
     "test:voter": "playwright test --project=voter-phone",
     "test:quality": "playwright test --project=voter-small --project=display-tv",
+    "demo": "playwright test --project=demo --workers=1",
     "report": "playwright show-report"
   },
   "devDependencies": {
