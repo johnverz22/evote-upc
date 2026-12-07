@@ -1902,7 +1902,9 @@ async fn stage_names_lock_when_voting_opens() {
         .unwrap();
 
     for status in ["open", "closed", "archived"] {
-        conn.execute(format!("UPDATE elections SET status = '{status}' WHERE id = 1").as_str())
+        let sql = format!("UPDATE elections SET status = '{status}' WHERE id = 1");
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .execute(&mut conn)
             .await
             .unwrap();
         assert!(

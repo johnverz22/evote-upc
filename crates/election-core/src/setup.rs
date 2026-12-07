@@ -348,7 +348,10 @@ mod tests {
 
     #[test]
     fn stage_names_are_trimmed_and_bounded() {
-        assert_eq!(validate_stage_name("  Nomination "), Ok("Nomination".into()));
+        assert_eq!(
+            validate_stage_name("  Nomination "),
+            Ok("Nomination".into())
+        );
         assert_eq!(validate_stage_name("   "), Err(StageNameError::Empty));
         assert_eq!(validate_stage_name(""), Err(StageNameError::Empty));
         assert_eq!(
