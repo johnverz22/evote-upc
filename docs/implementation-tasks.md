@@ -402,20 +402,159 @@ Decisions (settled here unless marked **needs sign-off**):
   - [x] Stage 2: M5 Start works from `s2_ready`; M6.3's candidate call returns the approved list; publish applies `Stage2Decision`; first-place tie needs the operator's choice and reason; all abstain shows "void and re-run"
   - [x] Vacate action and linked position (decision 12); remove the M5 decision 18 console note
   - [x] Tests: a stage 1 win at exactly `3N = 2R` and one vote short; a third-place tie, a disqualification with replacement, fewer than three nominees; stage 2 win, tie and all-abstain; every typed reason is required and audited; a vacancy chain of two rounds excludes the previous holders and keeps `R`; each outcome is an `election-core` call with no rule in a handler
-- [ ] M7.5 Publish, results pages, receipt inclusion check, printed results with binary hash and key fingerprint
+- [ ] M7.5 Publish, results pages, receipt inclusion check, printed results with binary hash and key fingerprint. *Packages M7.5-A to G and X0 are in "M7 remaining work" below*
   - [ ] Publish command (decision 13) and operator results page; `/results` and the venue display show published results only; allow-list test updated with the `result` block
   - Progress, group 1 (compiled and linted, not run: `cargo check --tests`, `clippy -D warnings` and `cargo fmt --check` pass on 1.97.0; `cargo test` left to the operator): published results reach the public. Store: `Store::published_results()` is the only public read, listing published, unvoided tallies oldest first with election, position and department names, the nominees in id order, the counts, the Merkle root, and the winner only when this session's own rule decided it (`stage1_two_thirds` for stage 1, `stage2_*` for stage 2; a stage 1 session that went to top-3 review shows none). Server (`results.rs`): `PublicResult::from_published` parses the stored counts (a tally that cannot be read whole is left out), orders candidates by votes with ties in nominee order, and feeds `result_json` (the exact `result` allow-list: `id`, `position_title`, `department`, `stage`, `winner`, `candidates[{name,votes}]`, `abstain`, `invalid`), `result_html` (escaped, no script) and `GET /results` (public, `no-store`, every published result, or "No results have been published yet"). `LiveSnapshot` gained `result`; the controller keeps the latest published result, `refresh_result()` runs at `recover` and after a successful publish POST, and a new result bumps the state version. `live::visible_result` decides who sees it: while no session is shown, or after a close of that very position and stage; never while a session is open, closing or paused. `/session/state` and the SSE stream carry `"result":null` or the block; `/display` renders the block on the server inside `#result-block` and `session-live.js` reloads the page when the result id changes (no markup built in script). The two exact-JSON live tests now end with `"result":null`. Tests: 2 in `session_tests.rs` (published only, winner and names; stage 1 to review has no winner), 5 pure ones and 3 router ones in `results.rs` (nothing public before publish; a published result on `/results`, state and display; a running session hides it while `/results` keeps it). Still open in this bullet: the operator results page (stored counts per session, the publish form already lives on the tally page), and the allow-list test is only partly done until the printed page and receipt check land. Known gap: the display reload is not covered by a browser test
   - [ ] Published ballot list per session with the Merkle root and count; two-request receipt check (decision 14)
   - [ ] Printed results page per position: each stage's tally, winner, vacancy history, Merkle roots, audit chain head hash, election and signing key fingerprints, binary hash, R5 block; print stylesheet embedded, no inline style
   - [ ] Tests: publish refused with a failed R1 to R3, an unacknowledged R4, a missing tally or an open session; nothing appears on `/results` or the display before publish; a code and a stamp from the same receipt each verify and a wrong one does not; the two lookups share no state and no request carries a voter id; printed page contains the fingerprints and the binary hash
-- [ ] M7.6 Audit log viewer and evidence export
+- [ ] M7.6 Audit log viewer and evidence export. *Packages M7.6-A to C below*
   - [ ] `GET /operator/audit`: paged, filter by action, chain status banner (verified up to the head hash); details shown as stored
   - [ ] Download of one session's evidence package and of the full audit chain as JSON; each export writes an audit entry
   - [ ] Tests: needs the operator session; a tampered row turns the banner red; the export verifies against the stored signature
-- [ ] M7.7 Encrypted backup at every session close, and restore (S10)
+- [ ] M7.7 Encrypted backup at every session close, and restore (S10). *Packages M7.7-A to E below*
   - [ ] Backup writer and triggers of decision 15; backup failure handling and the gate link
   - [ ] `server restore` of decision 16
   - [ ] Tests: backup then restore into an empty directory gives equal counts, the same audit head and a verifying chain, and R1 to R3 pass; a wrong passphrase, a flipped byte and a non-empty target directory are each refused; the backup file contains none of the invented plaintext values (scan); no `-wal`, no spool segment inside; a read-only backup directory writes `backup_failed` and blocks the next Start until fixed or overridden
+
+### M7 remaining work: packages for the implementing model
+
+The bullets above say *what* is left; this section cuts it into small packages so one package fits one working session. **Rules for every package:**
+
+- One package, one commit. Do not start the next package in the same commit. Packages in a group are ordered; groups can be done in the order shown (X0, then M7.5, M7.6, M7.7, then the checkpoint).
+- Read only the files in the package's **Read** line, plus `AGENTS.md`. Load `evote-ballot-secrecy` for any package touching ballots, receipts, the audit log, backups or logging, `evote-sqlite-writer` for `store` work, and `evote-web-htmx` for routes.
+- **Rule placement:** rules stay in `election-core`; handlers parse, call, render. All writes go through the store's writer (`Store::...`); a read-only query may use `main_read`/`ballots_read` inside `store`.
+- **Done** for a package = it compiles, `cargo fmt --all` is clean, clippy has no warnings, its listed tests exist and (when a toolchain is available) pass. Then add a `Progress, <package id>` line under the parent bullet saying what was added, the exact names, and any known gap. Tick a parent bullet only when `check.sh` is green on the pinned 1.97.0.
+- Every new page escapes every value with `escape_html`, uses no inline `style=` and no inline script, and carries `Cache-Control: no-store` when public.
+- Do not invent a rule. If a package says "check", read the named code and follow what it does; if the documents disagree, stop and ask.
+
+#### X0. Close the fixture gap (do first; every later route test uses it)
+
+The M7.1 to M7.4 route tests could not exercise tally, top-3, tie or publish end to end because the server tests had no closed session with votes. This package adds one.
+
+- **Read:** `crates/server/src/submit_tests.rs` (the `Harness`, `open_with_position`, `start_running` helpers), `crates/server/src/tally_route.rs` (its `setup`), `crates/server/tests/fixtures/` (the invented key pair).
+- **X0.1** New `#[cfg(test)]` module `crates/server/src/test_fixtures.rs` with `closed_voted_session(choices: &[Choice]) -> VotedSession { fixture, app, session_id, position_id, nominee_ids }`. It opens an election with the fixture election and signing public keys imported (as `tally_route::setup` does), starts stage 1, performs one **real** `POST /vote/submit` per entry through the router with the ballot sealed to the fixture election key by `crypto_box` (use `election_core::ballot::encode` for the plaintext, one voter per choice), then `close_now` and `tick`. Return the receipt code and stamp of each submit in `receipts: Vec<(String, String)>`.
+- **X0.2** One test of the helper itself: three choices (two for nominee A, one abstain) give `participation = 3`, `ballots = 3`, `R1` passes, the sealed root is recorded, and each receipt code hashes (`inclusion_hash`) to a row in `ballots_sorted`.
+- **X0.3** Use it once: add `a_tally_through_the_route_counts_real_ballots` in `tally_route.rs` (loopback peer, fixture passphrase) and assert counts `{A:2, B:0, abstain:1, invalid:0}`. This closes the known gap "non-empty counts through the route".
+- **Done when:** X0.2 and X0.3 pass; nothing in `tally_route.rs`'s existing tests changed.
+
+#### M7.5 remaining
+
+**M7.5-A. Operator results overview** (the unticked "operator results page")
+- **Read:** `crates/server/src/console.rs` (how a position row links to tally/top3/tie pages), `crates/store/src/sessions.rs` (`stored_tally`, `session_election_id`).
+- A1. Store read `Store::tally_overview(election_id) -> Vec<TallyOverviewRow { session_id, position_id, position_title, stage, closed, voided, tallied, published }>`, ordered by session id. Export it from `store/src/lib.rs`. Test: one row per session, `tallied` and `published` flip as in the existing publish tests, a voided session is marked.
+- A2. `GET /operator/elections/{id}/results` in `results.rs` (operator session required; 404 for an unknown election). A table: position, stage, status word (open, closed, tallied, published, voided) and the next link: reconciliation, tally, top-3 (position state `top3_review`), tie (published=false and stage 2 tie), publish form is already on the tally page so link to it. Status words, not colours alone.
+- A3. Link the page from the console header. Tests: needs the operator session (redirect without), one row per session, the right link per status, another election's session never appears.
+- **Done when:** A1 to A3 tests pass. Tick the first M7.5 bullet.
+
+**M7.5-B. Published ballot list**
+- **Read:** `Store::ballots_sorted`, `Store::recorded_sealed_root`, `Store::stored_tally` in `sessions.rs`; `SealedBallot` (it holds the payload: never return it here).
+- B1. `Store::published_ballots(session_id) -> Result<Option<PublishedBallots { root, count, hashes: Vec<[u8;32]> }>>`. `None` unless the session's tally is published and the session is not voided. It reads `ballots_sorted`, keeps `inclusion_hash` only (drop the payload at once) and the recorded root. Refuse (error) if the count read differs from the count in the `ballots_sealed` entry. Test: unpublished is `None`; published returns the sorted hashes, root equal to `recorded_sealed_root`, count equal to the ballots; a type-level check that the struct has no payload field.
+- B2. Public `GET /results/{session_id}/ballots` in `results.rs`: heading, count, root in hex, then one hash per row in hex in sorted order. 404 for `None`. `no-store`. Add a plain `GET /results/{session_id}/ballots.txt` (`text/plain`, one hash per line, root and count on the first two lines).
+- B3. On each position in `/results` link its published sessions to the list. Tests: the body holds the root and every hash, holds **no** sealed payload bytes (hex of a known payload is absent), unpublished and unknown sessions are 404, the `.txt` has `count` lines plus two.
+- **Done when:** B1 to B3 pass.
+
+**M7.5-C. Receipt check, code request** (decision 14, first of two separate requests)
+- **Read:** `election-core/src/ballot.rs` (`inclusion_hash`, the 32-hex-character code), `voter_web.rs` around line 1151 (how the submit parses a code), `crates/server/src/limits.rs` (`SlidingWindowLimiter`).
+- C1. Store read `Store::ballot_included(session_id, inclusion_hash: &[u8;32]) -> Result<bool>`: true only if the session is published and not voided and `ballots.db` has the hash for that session. Reads `ballots.db` only; it must not touch `participation`. Test: published session with a known hash is true, a wrong hash false, an unpublished session false even for a real hash.
+- C2. A global limiter `receipt_check_limiter` in `AppState` (one object shared by both check requests; 120 requests per minute, written as two constants with a comment). Test the limiter alone: the 121st request in a minute is refused.
+- C3. `GET` and `POST /results/{session_id}/check/code`. The form has one field, `code`. Parse exactly 32 hex characters (trim spaces, lowercase) else 400 with no lookup. Hash with `election_core::ballot::inclusion_hash`, call C1, answer one of two sentences: "This code is in the published ballot list" or "This code is not in the published ballot list". Add the sentence: "A match shows your ballot was counted in this session. It does not show what you chose." Limiter hit is 429 with `Retry-After`. The handler reads no cookie, writes no audit entry, logs nothing about the code, and has no voter id in its signature.
+- **Done when:** C1 to C3 tests pass (including a malformed code makes no store call: assert with a closed store or a counter).
+
+**M7.5-D. Receipt check, stamp request** (the second, separate request)
+- **Read:** `election-core/src/ballot.rs::receipt_stamp` (hex of an HMAC-SHA256, 64 hex characters), `participation` in `0006_voting.sql`.
+- D1. Store read `Store::stamp_recorded(session_id, stamp: &str) -> Result<bool>`: true only for a published, unvoided session and a `participation.receipt_stamp` equal to the argument. Reads `main.db` only and must not touch `ballots.db`. Test as in C1.
+- D2. `GET` and `POST /results/{session_id}/check/stamp`, field `stamp`; require exactly 64 hex characters else 400; same limiter object as C2; answer "This stamp is recorded for this session" or "is not recorded", plus "A match shows you took part in this session. It does not show what you chose."
+- D3. Put both forms on one page `GET /results/{session_id}/check` as two separate `<form>`s with two separate actions, and no script that combines them. Link it from the published session on `/results`.
+- **Done when:** D1 to D3 tests pass. The code handler and the stamp handler live in different functions and neither imports the other's store call (review by grep in the test: `ballot_included` appears only in the code handler, `stamp_recorded` only in the stamp handler).
+
+**M7.5-E. Receipt check tests with real receipts** (uses X0)
+- E1. `a_code_and_a_stamp_from_one_receipt_each_verify`: `closed_voted_session` with three voters, publish through the store (`publish_session` with `PublishDecision::Top3Review`), then each receipt's code answers "in the published ballot list" and its stamp "recorded". A flipped last character of each answers "not".
+- E2. `unpublished_sessions_answer_not_found`: same before publish, both checks answer not found (and not an error that reveals the session exists).
+- E3. `the_checks_leave_no_trace`: the audit log length is unchanged after ten checks, and the two request bodies in the test contain no voter id (assert the forms have only `code` and `stamp` fields).
+- E4. `the_two_checks_share_only_the_limiter`: exhaust the limiter with code requests and see the stamp request refused too, and confirm no other state is shared (the handlers take only `AppState`'s store and limiter).
+- **Done when:** E1 to E4 pass. Tick the second M7.5 bullet.
+
+**M7.5-F. Printed results page** (operator only, because it carries the audit head and fingerprints)
+- **Read:** `PublishedResult` (group 1), `Store::vacancies`, `Store::r5_notes`, `Store::recent_audit(1)`, `keys.rs` (`election_fingerprint`, `signing_fingerprint`), `tally.rs::TallyConfig` (`binary_hash`).
+- F1. Pure data and rendering, no I/O. In a new `printed.rs`: `PrintFacts { election_name, positions: Vec<PrintPosition>, audit_head_hash, election_fingerprint, signing_fingerprint, binary_hash }`, `PrintPosition { title, department, stages: Vec<PrintStage>, vacancy_history: Vec<String>, r5_notes: Vec<String> }`, `PrintStage { stage, rows, abstain, invalid, winner, merkle_root, ballot_count }`, and `render_print(&PrintFacts) -> String`. Sections per position: each stage's tally, the winner and the rule, the vacancy line ("Round 1 holder X vacated: reason"), the Merkle root, then a blank **R5** block (a bordered empty box with the line "Receipts issued equals receipts expected: ____") and the R5 notes. A footer with the audit head hash, both fingerprints and the binary hash. Unit tests on the pure function: the footer holds all four values, names are escaped, a position with two stages prints two tally tables, the R5 block is present even with no notes.
+- F2. Gather the facts: `Store::print_facts(election_id)` returning plain data from existing reads (published results grouped by position, vacancies, R5 notes, audit head from `recent_audit(1)`), and a helper that takes the two fingerprints from the stored public keys (`signing_public_key_hex` and the election public key) using the same fingerprint function `keygen` prints. Store test: only published results appear; a position with no published tally is listed with "not published".
+- F3. `GET /operator/elections/{id}/print` (operator session): calls F2, then F1. Test: needs the operator session; the page holds the two fingerprints and the binary hash from `TallyConfig`.
+- F4. Print stylesheet: new `crates/web-assets/assets/print.css` registered in `web-assets/src/lib.rs` (add an asset test: type is `text/css`, no `http`), linked with `media="print"` and also usable on screen. Rules: black on white, tables with borders, `page-break-after` between positions, the R5 box and footer visible. Test: the printed page contains no `style=` and no `<script`.
+- **Done when:** F1 to F4 pass. Tick the third M7.5 bullet.
+
+**M7.5-G. Publish and visibility tests** (the fourth M7.5 bullet; uses X0)
+- G1. Publish refused: a failed R1 to R3 (add an extra ballot row to `ballots.db` after the seal, as the existing reconcile tests do), an R4 flag not acknowledged, a missing tally, an open session. Each answers the existing status code and leaves `published_at` null and no `result_published` entry.
+- G2. Publish end to end with real counts: `closed_voted_session`, tally through the route, publish POST with a reason, then `/results`, `/session/state` and `/display` show the result and the position is `elected`.
+- G3. Nothing public before publish: after the tally and before the POST, `/results`, the state and the display hold no candidate name.
+- **Done when:** G1 to G3 pass. Tick the fourth bullet, then the M7.5 parent when all four are ticked and `check.sh` is green.
+
+#### M7.6 remaining
+
+**M7.6-A. Audit reads**
+- **Read:** `Store::recent_audit`, `Store::audit_entries`, `Store::verify_audit_chain` (returns the count or `StoreError::AuditChain`), `election-core/src/audit.rs` (`AuditRecord`, `verify_chain`, the failure type that carries the offending `id`).
+- A1. `Store::audit_page(action: Option<&str>, before_id: Option<i64>, limit: u32) -> Vec<AuditRecord>`: newest first, `limit` capped at 200, filter by exact action when given, `before_id` for the next page.
+- A2. `Store::audit_actions() -> Vec<String>`: the distinct actions, sorted, for the filter list.
+- A3. `Store::audit_status() -> AuditStatus { Verified { entries, head_hash }, Broken { first_bad_id } }`, built on `audit::verify_chain`. Tests for A1 to A3: paging has no gap or repeat, the filter returns only that action, a chain edited through a connection with the trigger dropped (copy the method used by the existing "an edited audit entry breaks the chain" test) gives `Broken` with the right id.
+
+**M7.6-B. Viewer page**
+- B1. `GET /operator/audit?action=&before=` in a new `audit_route.rs`, operator session only, 50 rows per page, a link "older" using the last id. Columns: id, time, actor, action, detail. Detail is shown exactly as stored but escaped.
+- B2. The banner: "Audit chain verified: N entries, head HASH" or "AUDIT CHAIN BROKEN at entry ID", with a CSS class and a text word so it is not colour only. Add the two classes to `app.css`.
+- B3. Link it from the console header. Tests: needs the operator session; a detail with `<script>` is escaped; the filter works; a tampered row shows the broken banner.
+- **Done when:** A1 to B3 pass. Tick the first M7.6 bullet.
+
+**M7.6-C. Exports**
+- **Read:** `Store::stored_tally` (`package` is the signed evidence JSON), `record_r5_note` in the writer (how a small audit-only command is written), `tests/evidence_signing.rs` (how a package is verified).
+- C1. A writer command and `Store::record_export(actor, kind, detail)` that appends one audit entry (`evidence_exported` or `audit_exported`, detail = `session=..` or `entries=..; head=..`, no content). Test: one entry, chain still verifies.
+- C2. `GET /operator/elections/{id}/sessions/{session_id}/evidence.json`: 404 unless tallied and the session belongs to the election; writes the C1 entry first, then returns the stored package bytes unchanged with `Content-Disposition: attachment` and a safe file name (`evidence-session-<id>.json`).
+- C3. `GET /operator/audit/chain.json`: the whole chain as a JSON array of records in id order (`id, at, actor, action, detail, prev_hash, hash`); C1 entry first, so the file ends one entry before the head it names.
+- C4. Tests: operator session needed; the downloaded package verifies against the stored signature and the imported signing key (reuse the signing test's verify helper); the chain file re-verifies with `audit::verify_chain` after parsing; each download adds exactly one entry.
+- **Done when:** C1 to C4 pass. Tick the second and third M7.6 bullets, then the parent.
+
+#### M7.7 remaining
+
+**M7.7-A. Dependencies and manifest** (no behaviour)
+- A1. Add `tar` to `[workspace.dependencies]` and to `server` with a one-line comment on why (the backup container; no other tar use). `age` and `rpassword` are already present. Refresh `Cargo.lock`.
+- A2. In a new `crates/server/src/backup.rs`: `Manifest { format: 1, election_id, session_id, audit_head_hash, audit_entries, main_sha256, ballots_sha256, binary_sha256, created_at }` with `to_json()` and `from_json()` (use `serde_json`; fixed key order). Unit tests: round trip, a changed field changes the JSON, unknown format version is refused.
+
+**M7.7-B. Snapshot**
+- **Read:** `crates/store/src/lib.rs` (how pools are opened, `main_read`, `ballots_read`), `finish_session_ballots` (the checkpoint).
+- B1. `Store::snapshot_to(dir) -> Result<SnapshotFiles { main_path, ballots_path }>` using `VACUUM INTO` for each database into `main.db` and `ballots.db` inside `dir` (a fresh directory; refuse a non-empty one). Verify first that `VACUUM INTO` runs on the read pool; if it does not, run it on a short-lived dedicated connection opened with the same options. No `-wal` or `-shm` file may exist in `dir`.
+- B2. Refuse the snapshot (typed error `BackupRefused`) while a session is open or suspended (`unfinished_session`) or while a final batch is queued (the controller exposes this as a method `drained()`; add it, one line, reading `final_batches`). Tests: a snapshot opens with `integrity_check = ok` and has the same row counts and audit head as the live store; it is refused with an open session; the target directory holds only the two files.
+
+**M7.7-C. Pack, encrypt, write**
+- C1. `backup::pack(manifest, main_path, ballots_path) -> Vec<u8>`: a tar with exactly `manifest.json`, `main.db`, `ballots.db` (fixed names, fixed order, mode 0600, mtime 0 so it is reproducible). Test: entry names and order.
+- C2. `backup::encrypt(bytes, recipient) -> Vec<u8>` with the `age` crate to the recipient from `Store::backup_recipient` (parse with `keys::parse_backup_recipient`). Test: decrypts with an invented identity; a wrong identity fails.
+- C3. `backup::write_atomic(dir, name, bytes)`: write `name.tmp`, `fsync` the file, rename, `fsync` the directory. File name `evote-<election>-s<session>-<audit head first 12>.tar.age`. Test: no `.tmp` left; a read-only directory returns an error and leaves nothing.
+- C4. `backup::run(store, backup_dir, election_id, session_id, binary_hash)` ties B1, A2, C1 to C3, and removes the snapshot directory on every exit path. Test with invented keys: the file exists, decrypts, the manifest hashes match the files in the tar.
+
+**M7.7-D. Triggers and the gate**
+- **Read:** `controller.rs::tick` (after `close_reconciliation`), `publish.rs::publish_submit`, `controller.rs::vacate`, `startup.rs` (`backup_present`, `backup_override`, `StartupGate`).
+- D1. A `BackupConfig { dir, recipient lookup, binary_hash }` held by the controller (the controller already has `backup_dir`; extend, do not add a second path setting). A method `backup_now(session_id)` that calls `backup::run` and writes one `backup_written` (name only, no content) or `backup_failed` (fixed reason word) audit entry. A failure never undoes the close, publish or vacancy that triggered it.
+- D2. Call it: after the final batch and reconciliation in `tick` for each closed session; after a successful publish; after a successful vacancy. It is skipped, not failed, when no backup directory is configured (the existing "missing" rule already blocks Start).
+- D3. Gate link: `StartupGate` gets `backup_failed: bool`, set by a failed backup and cleared by the next success; while set, `backup_present` is treated as false so the M5.5 override (typed reason) is the only way past. Tests: a read-only backup directory writes `backup_failed` and the next Start is refused with the backup message; a later successful backup (directory made writable) clears it; an override still works.
+- D4. Tests for D2: a close writes one backup file; a publish writes one more; a vacancy one more; each file's manifest names the right session and audit head.
+
+**M7.7-E. Restore command**
+- **Read:** `crates/server/src/main.rs` (how `keygen` and `backup-keygen` are dispatched, `rpassword` use), `keys.rs` (identity file decrypt), `Store::open`, `reconciliation_report`.
+- E1. Argument parsing for `server restore --from <file> --key-dir <dir> --data-dir <dir>`; a pure function `parse_restore_args` with tests (missing flag, unknown flag).
+- E2. `backup::open_backup(file, identity) -> (Manifest, main_bytes, ballots_bytes)`: age decrypt, untar accepting **only** the three fixed names (any other name or a path with `/` or `..` is an error), size limit per entry (say 2 GiB), check the manifest hashes against the bytes. Tests: a renamed member, a path-traversal name, a flipped byte (age rejects it) and a changed manifest hash each fail.
+- E3. `restore::run`: refuse a non-empty data directory; ask the passphrase (`rpassword`, never an argument); decrypt `backup.key.age` with it (reuse the key loader, zeroizing); call E2; write the two databases; open the store; `integrity_check` on both; `verify_audit_chain` and compare the head with the manifest; run `reconciliation_report` for the latest closed session and require R1 to R3 to pass; then append one `restore` audit entry naming the backup's head hash. On any failure remove what was written and exit non-zero.
+- E4. Tests: backup then restore into an empty directory gives equal counts, the same audit head plus the `restore` entry, a verifying chain, and R1 to R3 pass; a wrong passphrase, a flipped byte and a non-empty target are each refused with nothing written; the backup file bytes contain none of the invented plaintext values (scan for the invented nominee names and the invented passphrase); the tar holds no `-wal` and no spool segment.
+- **Done when:** A to E pass. Tick the three M7.7 bullets and the parent.
+
+#### Checkpoint `results_checkpoint` in six steps
+
+Build it as one test module `crates/server/src/results_checkpoint.rs` sharing a helper, one `#[tokio::test]` per step so a failure points at one step. Each step starts from the helper's state, so none depends on another test having run.
+
+- **CP0.** The helper: `election_with_keys()` (fixture keys, loopback peer, manual clock, an election with one national position, one section position and one position that will be vacated) and small functions `vote(position, choices)`, `close_and_tally(session)`, `publish(session, reason)`.
+- **CP1.** National position wins at stage 1 at exactly `3N = 2R`; publish; `/results` shows it; a backup file exists.
+- **CP2.** Section position goes to top-3 review with a third-place tie; approve (reason typed); stage 2 runs; a first-place tie is decided with a reason; publish.
+- **CP3.** The stage 1 winner is vacated; the new round runs and is elected; the vacancy line appears on the printed page.
+- **CP4.** Receipt check passes for a code and a stamp from a real submit; the printed page lists every result with both fingerprints and the binary hash; the evidence packages verify against the stored signing key; the audit chain verifies and lists the steps in order (`session_started`, `session_closed`, `reconciliation`, `ballots_sealed`, `tally_computed`, `result_published`, `top3_approved`, `tie_decided`, `position_vacated`, `backup_written`).
+- **CP5.** The latest backup restores into an empty directory and passes R1 to R3.
+- **CP6.** The three variants: a tampered ballot fails R3 and blocks the tally; an out-of-scope participant blocks publish until acknowledged; a wrong passphrase leaves exactly one `key_load_failed` entry and no other trace.
+- **Done when:** CP0 to CP6 pass; then tick M7.5, M7.6 and M7.7 if not yet ticked, and the M7 "Done when" line.
 
 **Done when:** a full mock election with a vacancy and a section position produces a printable result and passes reconciliation.
 
