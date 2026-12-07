@@ -48,11 +48,21 @@ fn cookie(name: &str, value: &str, secure: bool) -> String {
     cookie
 }
 
+/// Density class for `<body>`: operator pages get the desktop console sizing,
+/// everything else keeps the large voter sizing (`web-assets/styles/app.src.css`).
+fn ui_class(path: &str) -> &'static str {
+    if path == "/operator" || path.starts_with("/operator/") {
+        "ui-operator"
+    } else {
+        "ui-voter"
+    }
+}
+
 /// Renders `content` inside the embedded base template.
 ///
 /// Only the template parts around the content are substituted, so the content
-/// is never searched for placeholders. The `{{csrf}}` placeholder is filled by
-/// the CSRF middleware.
+/// is never searched for placeholders. The `{{csrf}}` and `{{ui}}`
+/// placeholders are filled by the CSRF middleware, which knows the route.
 pub(crate) fn page(title: &str, content: &str) -> Html<String> {
     let template = web_assets::template("base.html").unwrap_or("{{content}}");
     let (before, after) = template.split_once("{{content}}").unwrap_or((template, ""));
@@ -189,6 +199,7 @@ fn refused(message: &'static str) -> Response {
 pub(crate) async fn csrf(mut request: Request, next: Next) -> Response {
     let cookie_token = cookie_value(request.headers(), CSRF_COOKIE).filter(|t| is_valid_token(t));
     let token = cookie_token.clone().unwrap_or_else(new_token);
+    let ui = ui_class(request.uri().path());
 
     if is_unsafe(request.method()) {
         if !is_same_origin(request.headers()) {
@@ -238,6 +249,13 @@ pub(crate) async fn csrf(mut request: Request, next: Next) -> Response {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
         let html = inject_token(&String::from_utf8_lossy(&bytes), &token);
+        // Match the whole tag start: page text is escaped, so a title or name
+        // that spells `{{ui}}` can never stand in for the placeholder.
+        let html = html.replacen(
+            "<body class=\"{{ui}}\"",
+            &format!("<body class=\"{ui}\""),
+            1,
+        );
         parts.headers.remove(header::CONTENT_LENGTH);
         response = Response::from_parts(parts, Body::from(html));
     }
@@ -263,6 +281,7 @@ mod tests {
 
     use super::{
         CSRF_COOKIE, CSRF_HEADER, cookie, csrf, form_token, inject_token, is_valid_token, page,
+        ui_class,
     };
 
     fn token() -> String {
@@ -274,6 +293,10 @@ mod tests {
             .route(
                 "/form",
                 get(|| async { page("Test <page>", "<form method=post action=\"/echo\"></form>") }),
+            )
+            .route(
+                "/operator/form",
+                get(|| async { page("Operator", "<p>console</p>") }),
             )
             .route("/echo", post(|body: String| async move { body }))
             .layer(middleware::from_fn(csrf))
@@ -363,6 +386,39 @@ mod tests {
         assert!(html.contains(&format!("\"X-CSRF-Token\":\"{issued}\"")));
         assert!(html.contains("Test &lt;page&gt;"));
         assert!(!html.contains("{{"));
+    }
+
+    #[test]
+    fn operator_routes_get_the_operator_density_and_everything_else_the_voter_one() {
+        for path in [
+            "/operator",
+            "/operator/login",
+            "/operator/elections/1/console",
+        ] {
+            assert_eq!(ui_class(path), "ui-operator", "{path}");
+        }
+        for path in [
+            "/",
+            "/vote",
+            "/results",
+            "/display",
+            "/operatorish",
+            "/operators/x",
+        ] {
+            assert_eq!(ui_class(path), "ui-voter", "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_body_class_follows_the_route_and_no_placeholder_is_left() {
+        for (path, class) in [("/form", "ui-voter"), ("/operator/form", "ui-operator")] {
+            let html = text(send(Request::get(path).body(Body::empty()).unwrap()).await).await;
+            assert!(
+                html.contains(&format!("<body class=\"{class}\" ")),
+                "{path}: {html}"
+            );
+            assert!(!html.contains("{{"), "{path}");
+        }
     }
 
     #[tokio::test]

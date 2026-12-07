@@ -1,0 +1,43 @@
+/* Palette tokens (docs/ui-revision-plan.md section 3). Hand-edited source:
+   crates/web-assets/tests/contrast.rs reads this file and fails the build when
+   a pair drops below WCAG AA (4.5:1 text, 3:1 control outlines and focus).
+   Keep one declaration per line, hex values only. Dark values are derived from
+   the same palette: the navy becomes the page, the light blues carry actions. */
+
+:root {
+  --primary: #0f2c59; /* header bar, primary buttons, active nav item */
+  --on-primary: #ffffff;
+  --secondary: #1d5b9e; /* links, selected borders, focus ring */
+  --bg: #ffffff;
+  --surface: #f4f6f9; /* cards, table header rows, callouts */
+  --text: #111827;
+  --muted: #4b5563;
+  --border: #64748b; /* input and checkbox outlines (3:1) */
+  --divider: #cbd5e1; /* row dividers and card edges only */
+  --ok: #046c4e;
+  --ok-bg: #def7ec;
+  --warn: #92400e;
+  --warn-bg: #fef3c7;
+  --error: #9b1c1c;
+  --error-bg: #fde8e8;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --primary: #9cc0f0;
+    --on-primary: #0b1424;
+    --secondary: #7fb2eb;
+    --bg: #0b1424;
+    --surface: #141f36;
+    --text: #e8ecf3;
+    --muted: #a9b4c6;
+    --border: #8392a8;
+    --divider: #2a3955;
+    --ok: #6fd3a9;
+    --ok-bg: #0e2e23;
+    --warn: #f2c46d;
+    --warn-bg: #36270a;
+    --error: #f6a3a3;
+    --error-bg: #3a1515;
+  }
+}

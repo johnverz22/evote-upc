@@ -9,7 +9,7 @@
 <link rel="stylesheet" href="/assets/app.css">
 <script src="/assets/htmx.min.js" defer></script>
 </head>
-<body hx-headers='{"X-CSRF-Token":"{{csrf}}"}'>
+<body class="{{ui}}" hx-headers='{"X-CSRF-Token":"{{csrf}}"}'>
 <a class="skip-link" href="#main">Skip to main content</a>
 <main id="main" tabindex="-1">{{content}}</main>
 </body>

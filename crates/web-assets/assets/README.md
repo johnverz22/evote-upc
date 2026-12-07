@@ -1,5 +1,15 @@
 Static assets sent to phones. Local only: no CDNs or external fonts.
 
+## app.css is generated
+
+`app.css` is built by the standalone Tailwind CLI from `../styles/app.src.css`
+(which imports `../styles/tokens.css` and `../tailwind.config.js`). Do not edit
+it by hand. After changing a source, a Rust file that renders classes, or a
+template, run `./scripts/gen-css.sh` and commit the result; `scripts/check.sh`
+and CI fail when the committed file differs (`./scripts/gen-css.sh --check`).
+The CLI is downloaded once by `scripts/fetch-tailwind.sh` (pinned version,
+SHA-256 verified). `cargo build` needs no Tailwind or Node.
+
 ## Vendored sealing code (M6.2)
 
 Nothing here is fetched at run time. Three files seal a ballot in the browser

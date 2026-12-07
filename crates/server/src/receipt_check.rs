@@ -475,8 +475,9 @@ mod tests {
         assert!(body.contains(&format!("/results/{}/check/stamp", voted.session_id)));
         assert!(body.contains("name=code"));
         assert!(body.contains("name=stamp"));
-        // The forms carry only their own field: no voter id anywhere.
-        assert!(!body.contains("voter"));
+        // The forms carry only their own field: no voter id anywhere. The body
+        // class `ui-voter` is page styling, not data, so it is set aside.
+        assert!(!body.replace("class=\"ui-voter\"", "").contains("voter"));
     }
 
     /// The same string with its last hex digit changed.

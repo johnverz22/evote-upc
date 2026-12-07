@@ -10,6 +10,10 @@ for tool in cargo-deny cargo-audit; do
     fi
 done
 
+# The committed app.css must match its Tailwind sources (downloads the pinned,
+# checksum-verified CLI on first use).
+./scripts/gen-css.sh --check
+
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked

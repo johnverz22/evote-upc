@@ -1,6 +1,6 @@
 # UI revision plan
 
-Status: decisions confirmed 2026-12-07 (section 2); implementation starting with phase 1.
+Status: decisions confirmed 2026-12-07 (section 2); phases 1 and 2 done, phase 3 next.
 
 This plan covers three requested changes and a new color palette:
 
@@ -83,7 +83,15 @@ Done 2026-12-07: migration `0008_drop_departments.sql` (a `-- no-transaction` ta
 
 Risk: the public `/session/state` JSON loses a field. Only `session-live.js` reads it, so the change is contained, but the live tests in `live.rs` need updating together.
 
-### Phase 2: design tokens and Tailwind
+### Phase 2: design tokens and Tailwind (done)
+
+Done 2026-12-07. Tailwind CLI v4.3.5, `scripts/fetch-tailwind.sh` (pinned version, SHA-256 per platform, binaries in git-ignored `scripts/tailwind/`), `scripts/gen-css.sh [--check]`, which `scripts/check.sh` runs first. Sources are `crates/web-assets/styles/app.src.css` and `tokens.css` plus `tailwind.config.js`; the generated `assets/app.css` is committed. The CSRF middleware sets `ui-voter` or `ui-operator` on `<body>` from the route (`{{ui}}` in `base.html`). `crates/web-assets/tests/contrast.rs` fails below AA for every token pair in light and dark. Notes:
+
+- Tailwind v4 has no config file by default; `tailwind.config.js` is loaded with `@config`. Preflight is not imported (pages rely on browser defaults until phase 3); only theme and utilities are.
+- Existing pages are styled by element and class selectors in the base layer, written with `@apply` and the palette utilities. Utility classes in the Rust markup arrive with the components in phase 3. Scanning `*.rs` also emits a few stray utilities (`.hidden`, `.table`, `.fixed` and similar) because those words appear in the source; they are harmless unless an element carries that class.
+- The voter tap-area rule for plain links is kept but scoped to `.ui-voter`; the page-level top bar and the unscoped `p > a` rule are gone.
+- The selected ballot card now has a 3px secondary border and surface fill; the check mark and the word "Selected" come with phase 5.
+- The Playwright suite was not run for this phase.
 
 1. Add the standalone Tailwind CLI (decision 2) to `scripts/` with a pinned version and checksum; `tailwind.config` maps the palette above to theme colors.
 2. Two density modes, chosen by a class on `<body>` from the page shell:

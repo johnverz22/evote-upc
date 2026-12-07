@@ -195,6 +195,37 @@ mod tests {
     }
 
     #[test]
+    fn the_stylesheet_has_both_density_modes_and_dark_tokens_and_no_external_loads() {
+        let css = std::str::from_utf8(asset("app.css").unwrap().body).unwrap();
+        for needed in [
+            ".ui-operator",
+            "html:has(body.ui-operator)",
+            "prefers-color-scheme: dark",
+            "appearance: none",
+            "--primary: #0f2c59",
+        ] {
+            assert!(css.contains(needed), "{needed}");
+        }
+        // Voter-only hacks no longer apply to every page.
+        assert!(!css.contains("border-top: 0.5rem"));
+        assert_eq!(
+            css.matches("main > p > a").count(),
+            css.matches(".ui-voter main > p > a").count(),
+            "the plain-link tap area must stay scoped to voter pages"
+        );
+        // The licence banner names tailwindcss.com and the chevron's SVG needs
+        // its XML namespace; neither is fetched. Anything else would be.
+        let banner_end = css.find("*/").unwrap() + 2;
+        let body = css[banner_end..].replace("http://www.w3.org/2000/svg", "");
+        for forbidden in ["http://", "https://", "@import", "@font-face"] {
+            assert!(!body.contains(forbidden), "{forbidden}");
+        }
+        for url in body.match_indices("url(") {
+            assert!(body[url.0..].starts_with("url(\"data:image/svg+xml,"));
+        }
+    }
+
+    #[test]
     fn unknown_and_traversal_paths_are_absent() {
         assert!(asset("missing.js").is_none());
         assert!(asset("../Cargo.toml").is_none());
@@ -205,7 +236,7 @@ mod tests {
         let base = template("base.html").unwrap();
         assert!(base.contains("/assets/app.css"));
         assert!(base.contains("/assets/htmx.min.js"));
-        for placeholder in ["{{title}}", "{{csrf}}", "{{content}}"] {
+        for placeholder in ["{{title}}", "{{csrf}}", "{{ui}}", "{{content}}"] {
             assert!(base.contains(placeholder));
         }
         assert!(!base.contains("http://") && !base.contains("https://"));

@@ -4,8 +4,10 @@ FROM rust:1.97.0-slim AS rust-tools
 
 ENV DEBIAN_FRONTEND=noninteractive
 
+# curl and ca-certificates let scripts/fetch-tailwind.sh download the pinned
+# Tailwind CLI; libstdc++6 is needed by that standalone binary.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git \
+    && apt-get install -y --no-install-recommends git curl ca-certificates libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
 # Keep the repository check tools available in a cached, reproducible container.

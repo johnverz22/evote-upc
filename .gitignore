@@ -26,3 +26,6 @@
 # Local AI tool settings
 .claude/settings.local.json
 CLAUDE.local.md
+
+# Standalone Tailwind CLI binaries (scripts/fetch-tailwind.sh)
+/scripts/tailwind/

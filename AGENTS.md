@@ -18,6 +18,7 @@ Read the relevant sections before changing behavior. If the documents are unclea
 - Run Rust checks and release builds inside the pinned Rust 1.97.0 Docker toolchain; do not invoke these scripts directly on the host.
 - `./scripts/in-rust-container.sh ./scripts/check.sh`: format check, clippy with warnings denied, tests, cargo-deny and cargo-audit. Run before saying work is done.
 - `./scripts/in-rust-container.sh ./scripts/build-release.sh`: protected release build.
+- `./scripts/gen-css.sh`: regenerate `app.css` after changing `crates/web-assets/styles/`, templates or page markup classes.
 - `cargo run -p server`: serves on `127.0.0.1:8080` (override with `EVOTE_ADDR`).
 
 ## Architecture boundaries
@@ -28,7 +29,7 @@ Read the relevant sections before changing behavior. If the documents are unclea
 - `roll`: import, export, validation, preview.
 - `store`: the only crate that touches SQLite. All writes go through one writer task.
 - `server`: HTTP, auth, sessions. Rules belong in `election-core`, not in handlers or JavaScript.
-- `web-assets`: everything is embedded; no CDNs or external fonts.
+- `web-assets`: everything is embedded; no CDNs or external fonts. `assets/app.css` is generated from `styles/` by `./scripts/gen-css.sh` (committed; `check.sh` fails if stale).
 
 ## Invariants (never break these)
 

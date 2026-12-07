@@ -1,0 +1,248 @@
+/* Source of assets/app.css. Do not edit the generated file: run
+   ./scripts/gen-css.sh (CI fails when the committed file is out of date).
+
+   Embedded in the binary: no external fonts or CDNs, no inline styles (CSP is
+   style-src 'self'). Two density modes, chosen by a class on <body> that the
+   CSRF middleware sets from the route (see web.rs):
+
+   .ui-voter    phones, older voters: 20px root, 56px targets, full-width
+                buttons, one column, AAA-leaning sizes.
+   .ui-operator desktop console: 16px root, 40px controls, text-sized buttons,
+                content up to 72rem.
+
+   Tailwind's preflight is not imported: the server-rendered pages rely on
+   browser defaults (lists, tables, headings) until the component layer lands
+   in phase 3. Only the theme and the utilities are loaded. When preflight is
+   adopted, add `border-style: solid` to the base layer so the `border`
+   utility draws a line. */
+
+@layer theme, base, components, utilities;
+
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+@import "./tokens.css" layer(base);
+
+@config "../tailwind.config.js";
+
+/* Classes are collected from the Rust that renders pages and from templates. */
+@source "../../server/src/**/*.rs";
+@source "../templates/*.html";
+
+/* Voter density is the default, so a page without the body class still renders
+   as before. .ui-operator overrides these variables. */
+@layer base {
+  :root {
+    --radius: 0.75rem;
+    --shadow: 0 1px 2px rgb(17 24 39 / 0.12), 0 6px 18px rgb(17 24 39 / 0.1);
+    --target: 3.5rem;
+    --field-x: 0.9rem;
+    --field-y: 0.6rem;
+    --field-max: none;
+    --page-max: 40rem;
+    --text-h1: clamp(1.9rem, 7.5vw, 2.5rem);
+    --text-h2: 1.5rem;
+    --text-lede: 1.1rem;
+    --text-label: 1.05rem;
+    --label-gap: 1.5rem;
+    --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%234b5563' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 7.5l6 6 6-6'/%3E%3C/svg%3E");
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+    font-size: 125%; /* 20px; scales with the phone's own text-size setting */
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --shadow: 0 1px 2px rgb(0 0 0 / 0.5), 0 6px 18px rgb(0 0 0 / 0.4);
+      --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23a9b4c6' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 7.5l6 6 6-6'/%3E%3C/svg%3E");
+    }
+  }
+
+  /* Operator density: a desktop console, not a phone. The root size is set on
+     <html> because rem resolves against it; :has() reads the body class. */
+  html:has(body.ui-operator) { font-size: 100%; }
+  .ui-operator {
+    --radius: 0.5rem;
+    --target: 2.5rem;
+    --field-x: 0.75rem;
+    --field-y: 0.4rem;
+    --field-max: 36rem;
+    --page-max: 72rem;
+    --text-h1: 1.75rem;
+    --text-h2: 1.25rem;
+    --text-lede: 1rem;
+    --text-label: 0.95rem;
+    --label-gap: 1rem;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html { scroll-padding-bottom: 7rem; }
+
+  body {
+    @apply mx-auto max-w-page bg-bg text-text;
+    padding: 1rem 1rem 3rem;
+    line-height: 1.6;
+    overflow-wrap: anywhere; /* long names and codes never force sideways scroll */
+  }
+  @media (min-width: 48em) {
+    body { padding: 2rem 2rem 4rem; }
+  }
+  .ui-operator { line-height: 1.5; }
+
+  /* Type scale: page title > section title > lede > body > hint. */
+  h1, h2 { font-weight: 800; letter-spacing: -0.02em; }
+  h1 { @apply text-h1; line-height: 1.08; margin: 0.25rem 0 0.75rem; }
+  h2 { @apply text-h2; line-height: 1.2; margin: 2rem 0 0.75rem; }
+  h1 + p, .lede { @apply text-lede text-muted; margin-bottom: 1.5rem; }
+  .eyebrow { @apply text-primary; margin: 1rem 0 0; font-size: 0.9rem; font-weight: 700; letter-spacing: 0.02em; }
+  .eyebrow + h1 { margin-top: 0.15rem; }
+  p, ul, ol { margin: 0 0 1rem; }
+  strong { font-weight: 700; }
+
+  a { @apply text-secondary; text-decoration: underline; text-underline-offset: 0.2em; }
+  /* Voter pages: plain links get a comfortable tap area. Scoped to the voter
+     density so it no longer leaks into operator pages. */
+  .ui-voter p > a:only-child:not(.button),
+  .ui-voter main > p > a:not(.button) { display: inline-block; padding: 0.6rem 0; min-height: 2.75rem; }
+
+  /* Skip link for keyboard and switch users. */
+  .skip-link {
+    @apply bg-primary text-on-primary rounded-ui;
+    position: absolute; left: 0.5rem; top: -4rem; padding: 0.75rem 1rem; z-index: 10;
+  }
+  .skip-link:focus { top: 0.5rem; }
+
+  /* Focus is always visible, never colour-only. */
+  :focus-visible { outline: 3px solid var(--secondary); outline-offset: 2px; }
+  [tabindex="-1"]:focus { outline: none; }
+  [hidden] { display: none !important; }
+
+  /* Forms: a visible label above every field; 16px+ so iOS never zooms. */
+  form { margin: 1rem 0; }
+  label { @apply text-label; display: block; font-weight: 700; margin: var(--label-gap) 0 0; }
+  label input:not([type="radio"]):not([type="checkbox"]),
+  label select,
+  label textarea { margin-top: 0.4rem; font-weight: 400; }
+  input:not([type="radio"]):not([type="checkbox"]):not([type="hidden"]), select, textarea {
+    @apply min-h-target w-full max-w-field rounded-ui bg-bg text-text;
+    display: block; padding: var(--field-y) var(--field-x); font: inherit;
+    border: 2px solid var(--border);
+  }
+  .ui-operator input:not([type="radio"]):not([type="checkbox"]):not([type="hidden"]),
+  .ui-operator select,
+  .ui-operator textarea { border-width: 1px; }
+  input[readonly] { @apply bg-surface; }
+  input:focus-visible, select:focus-visible, textarea:focus-visible { border-color: var(--text); }
+  input[type="password"][inputmode="numeric"] {
+    letter-spacing: 0.5em; font-size: 1.75rem; text-align: center; font-weight: 700;
+  }
+  .hint { @apply text-muted; display: block; margin: 0.25rem 0 0; font-weight: 400; font-size: 0.9rem; }
+
+  /* Selects keep the native element (keyboard and screen reader behaviour is
+     unchanged) but draw their own chevron, 0.75rem from the right edge. The
+     data: URI is allowed by img-src. Forced-colors mode gets the native arrow. */
+  select {
+    appearance: none;
+    padding-inline-end: 2.5rem;
+    background-image: var(--chevron);
+    background-repeat: no-repeat;
+    background-position: right 0.75rem center;
+    background-size: 1.25rem 1.25rem;
+  }
+  select[multiple] { background-image: none; padding-inline-end: var(--field-x); }
+  @media (forced-colors: active) {
+    select { appearance: auto; background-image: none; padding-inline-end: var(--field-x); }
+  }
+
+  /* Buttons. Voter: full width on a phone, 56px tall, the text says what
+     happens. Operator: sized to the text, 40px tall. */
+  button, .button {
+    @apply min-h-target rounded-ui bg-primary text-on-primary;
+    display: block; width: 100%; margin: 1.25rem 0 0; padding: 0.75rem 1.25rem;
+    font: inherit; font-weight: 700; cursor: pointer; text-align: center;
+    border: 2px solid var(--primary);
+  }
+  a.button { text-decoration: none; display: block; line-height: 1.3; color: var(--on-primary); }
+  button { @apply shadow-raised; }
+  button.secondary { @apply bg-bg text-primary; box-shadow: none; }
+  button:disabled { @apply bg-surface text-muted border-border; opacity: 1; cursor: progress; }
+  button + button { margin-top: 0.75rem; }
+  @media (min-width: 48em) {
+    button, .button { width: auto; min-width: 14rem; display: inline-block; }
+    button + button { margin-top: 1.25rem; margin-left: 0.75rem; }
+  }
+  .ui-operator button, .ui-operator .button {
+    width: auto; min-width: 0; display: inline-block; margin: 1rem 0.5rem 0 0;
+    padding: 0.4rem 1rem; box-shadow: none; border-width: 1px;
+  }
+  .ui-operator button + button { margin-top: 1rem; margin-left: 0; }
+  @media (prefers-reduced-motion: no-preference) {
+    button, input { transition: background-color 0.15s, border-color 0.15s; }
+  }
+
+  /* The main action stays within thumb reach on a long candidate list. */
+  #ballot-choice > button[type="submit"] { position: sticky; bottom: 0.75rem; z-index: 2; }
+
+  /* Messages: never colour alone (a bold word and a thick edge). */
+  [role="alert"]:not(:empty), [role="status"]:not(:empty) {
+    @apply rounded-ui border-error bg-error-bg text-text;
+    margin: 1rem 0; padding: 0.9rem 1rem; border-width: 3px; border-style: solid; font-weight: 600;
+  }
+  ul[role="alert"] { padding-inline-start: 2rem; }
+  .notice { @apply rounded-ui bg-bg border-text; margin: 1.25rem 0; padding: 0.9rem 1rem; border-width: 2px; border-style: solid; font-weight: 600; }
+
+  /* Ballot: one big tappable card per nominee. */
+  fieldset { border: 0; margin: 1rem 0; padding: 0; min-width: 0; }
+  legend { font-weight: 700; padding: 0; margin-bottom: 0.5rem; }
+  .choice {
+    @apply rounded-ui bg-bg border-border shadow-raised;
+    display: flex; align-items: center; gap: 1rem;
+    min-height: 4.5rem; margin: 0.75rem 0; padding: 0.75rem 1rem;
+    font-weight: 600; cursor: pointer; border-width: 2px; border-style: solid;
+  }
+  .choice input[type="radio"] { flex: none; width: 1.75rem; height: 1.75rem; margin: 0; accent-color: var(--primary); }
+  /* Selected: a 3px secondary border (the check mark and the word "Selected"
+     arrive with the voter pass in phase 5). */
+  .choice.is-selected, .choice:has(input:checked) {
+    @apply bg-surface border-secondary;
+    box-shadow: none; border-width: 3px; padding: calc(0.75rem - 1px) calc(1rem - 1px);
+  }
+  .choice-abstain { margin-top: 1.75rem; border-style: dashed; box-shadow: none; }
+  .choice-text { @apply bg-surface border-secondary rounded-ui; font-size: 1.7rem; font-weight: 800; letter-spacing: -0.01em; line-height: 1.2; padding: 1rem; border-width: 3px; border-style: solid; }
+
+  /* Live session notice and countdown. */
+  #session-live { margin: 1rem 0; padding: 0.75rem 0 0.6rem; border-block: 2px solid var(--text); }
+  #session-live p:last-child { margin-bottom: 0; }
+  .timer { font-size: 2rem; font-weight: 800; letter-spacing: -0.02em; line-height: 1.1; font-variant-numeric: tabular-nums; }
+  [data-field="countdown"] { font-variant-numeric: tabular-nums; }
+
+  /* Receipt codes, inclusion codes and hashes: system monospace. */
+  #receipt-code, #receipt-stamp, code, kbd, samp {
+    font-family: ui-monospace, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums slashed-zero;
+  }
+  #receipt-code, #receipt-stamp { display: block; font-size: 1rem; word-break: break-all; }
+  #receipt-qr { max-width: 100%; height: auto; image-rendering: pixelated; background: #fff; border: 2px solid var(--text); }
+
+  /* Tables. Voter pages (tallies, results) scroll inside the table, never the
+     page. Operator tables use the full width and scroll only when the page is
+     narrower than their content. */
+  table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
+  th, td { padding: 0.5rem 0.75rem; text-align: left; border-bottom: 1px solid var(--divider); vertical-align: top; }
+  th { @apply bg-surface; }
+  td form { margin: 0; }
+  td button, td input { min-width: 0; width: auto; margin-top: 0.25rem; }
+  .ui-operator table { display: table; width: 100%; }
+  .ui-operator th, .ui-operator td { padding: 0.4rem 0.6rem; }
+  .ui-operator td button { margin: 0.25rem 0.5rem 0 0; padding: 0.25rem 0.75rem; min-height: 2rem; }
+
+  /* Audit viewer banner (M7.6-B): a text word plus a class, never colour alone. */
+  .audit-ok { @apply border-ok bg-ok-bg rounded-ui; border-width: 2px; border-style: solid; padding: 0.75rem; }
+  .audit-broken { @apply border-error bg-error-bg rounded-ui; border-width: 4px; border-style: solid; padding: 0.75rem; font-weight: bold; }
+
+  @media (forced-colors: active) {
+    .choice.is-selected, .choice:has(input:checked) { outline: 3px solid Highlight; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+  }
+}
