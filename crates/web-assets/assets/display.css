@@ -1,5 +1,5 @@
 html, body { min-height: 100%; }
-body { background: #101820; color: #fff; }
+body { background: #15130f; color: #f3ecdc; }
 body > main { max-width: none; margin: 0; padding: 2rem; }
 .venue-display { min-height: calc(100vh - 4rem); display: flex; flex-direction: column; justify-content: center; text-align: center; }
 .venue-display h1 { font-size: clamp(2rem, 5vw, 5rem); margin: 0 0 1rem; }
@@ -9,7 +9,20 @@ body > main { max-width: none; margin: 0; padding: 2rem; }
 .result { margin: 1.5rem auto; max-width: 48rem; text-align: left; }
 .result h2 { margin: 0 0 .25rem; }
 .result-table { width: 100%; border-collapse: collapse; font-size: 1.1rem; }
-.result-table th, .result-table td { padding: .4rem .6rem; border-bottom: 1px solid #3a4756; text-align: left; }
+.result-table th, .result-table td { padding: .4rem .6rem; border-bottom: 1px solid #5a5242; text-align: left; }
 .result-table th:last-child, .result-table td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
 .result-outcome { font-weight: bold; margin-top: .75rem; }
 .venue-display .result { font-size: clamp(1.2rem, 2.5vw, 2.4rem); }
+
+/* app.css sets phone-card styles; the venue display keeps its own look. */
+#session-live { background: transparent; border: 0; padding: 0; }
+.timer { font-size: inherit; }
+a { color: #f1e2a8; }
+.result-table { display: table; overflow: visible; }
+.result-table th, .result-table td { border-bottom: 1px solid #5a5242; }
+
+:root { font-size: 100%; }
+body { max-width: none; padding: 0; }
+html { border-top: 0; }
+button, .choice { box-shadow: none; }
+.eyebrow { color: #f1e2a8; }

@@ -2,13 +2,15 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
 <meta name="htmx-config" content='{"allowEval":false,"includeIndicatorStyles":false,"selfRequestsOnly":true}'>
 <title>{{title}}</title>
 <link rel="stylesheet" href="/assets/app.css">
 <script src="/assets/htmx.min.js" defer></script>
 </head>
 <body hx-headers='{"X-CSRF-Token":"{{csrf}}"}'>
-<main>{{content}}</main>
+<a class="skip-link" href="#main">Skip to main content</a>
+<main id="main" tabindex="-1">{{content}}</main>
 </body>
 </html>

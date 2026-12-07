@@ -265,7 +265,7 @@ pub fn live_block(snapshot: &LiveSnapshot, ballot_link: bool) -> String {
         _ => 1,
     };
     let mut out = format!(
-        "<div id=\"session-live\" data-ballot=\"{}\" data-version=\"{}\">",
+        "<div id=\"session-live\" data-ballot=\"{}\" data-version=\"{}\" aria-live=\"polite\">",
         u8::from(ballot_link),
         snapshot.state.version
     );
@@ -286,7 +286,7 @@ pub fn live_block(snapshot: &LiveSnapshot, ballot_link: bool) -> String {
     out.push_str(&section("waiting", "<p>No position is open.</p>"));
     out.push_str(&section(
         "open",
-        &format!("{announcement}<p>Time left: <span data-field=\"countdown\">&nbsp;</span></p>"),
+        &format!("{announcement}<p class=\"timer\">Time left: <span data-field=\"countdown\" aria-live=\"off\">&nbsp;</span></p>"),
     ));
     out.push_str(&section(
         "closing",
@@ -302,13 +302,15 @@ pub fn live_block(snapshot: &LiveSnapshot, ballot_link: bool) -> String {
     ));
     if ballot_link {
         out.push_str(
-            "<p id=\"ballot-link\" hidden><a href=\"/vote/ballot\">Open the ballot</a></p>",
+            "<p id=\"ballot-link\" hidden><a class=\"button\" href=\"/vote/ballot\">Open the ballot</a></p>",
         );
     }
     out.push_str("</div>");
-    out.push_str("<noscript><p><a href=\"/vote\">Refresh this page</a> to see changes.</p>");
+    out.push_str(
+        "<noscript><p><a class=\"button\" href=\"/vote\">Refresh this page</a> to see changes.</p>",
+    );
     if ballot_link {
-        out.push_str("<p><a href=\"/vote/ballot\">Open the ballot</a></p>");
+        out.push_str("<p><a class=\"button\" href=\"/vote/ballot\">Open the ballot</a></p>");
     }
     out.push_str("</noscript>");
     out.push_str("<script src=\"/assets/session-live.js\" defer></script>");

@@ -1,0 +1,20 @@
+{
+  "name": "evote-e2e",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "test:p0": "playwright test --grep @p0",
+    "test:operator": "playwright test --project=operator-desktop",
+    "test:voter": "playwright test --project=voter-phone",
+    "test:quality": "playwright test --project=voter-small --project=display-tv",
+    "report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "^4.10.2",
+    "@playwright/test": "^1.52.0",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

@@ -142,8 +142,8 @@ fn render_enroll_match(election_name: &str, error: Option<&str>) -> Html<String>
              {err_html}\
              <form method=\"post\" action=\"/enroll\">\
              <input type=\"hidden\" name=\"csrf\" value=\"{{{{csrf}}}}\">\
-             <label>License number <input type=\"text\" name=\"license_number\" required autocomplete=\"off\"></label><br>\
-             <label>Birthdate (YYYY-MM-DD) <input type=\"text\" name=\"birth_date\" placeholder=\"YYYY-MM-DD\" required autocomplete=\"off\"></label><br>\
+             <label>License number <span class=\"hint\">Type it exactly as printed on your license.</span> <input type=\"text\" name=\"license_number\" required autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\" enterkeyhint=\"next\"></label>\
+             <label>Birthdate <span class=\"hint\">Year-month-day, for example 1950-03-27 for March 27, 1950.</span> <input type=\"text\" name=\"birth_date\" placeholder=\"1950-03-27\" required autocomplete=\"off\" spellcheck=\"false\" enterkeyhint=\"go\"></label>\
              <button type=\"submit\">Continue</button>\
              </form>",
             escape_html(election_name),
@@ -273,12 +273,12 @@ fn render_confirm_page(
         let req = if required { " required" } else { "" };
         if is_pending {
             format!(
-                "<label>{label} <input type=\"text\" name=\"{name}\" value=\"{}\" readonly></label> <span>awaiting approval</span><br>",
+                "<label>{label} <input type=\"text\" name=\"{name}\" value=\"{}\" readonly> <span class=\"hint\">Waiting for operator approval. You cannot change this now.</span></label>",
                 escape_html(value)
             )
         } else {
             format!(
-                "<label>{label} <input type=\"text\" name=\"{name}\" value=\"{}\"{req}></label><br>",
+                "<label>{label} <input type=\"text\" name=\"{name}\" value=\"{}\"{req}></label>",
                 escape_html(value)
             )
         }
@@ -286,11 +286,11 @@ fn render_confirm_page(
 
     let body = format!(
         "<h1>Confirm Your Record</h1>\
-         <p>Confirm your details or update any errors before choosing your PIN.</p>\
+         <p>Please check each line. If something is wrong, correct it. Then press <strong>Save and continue</strong>.</p>\
          {err_html}\
          <form method=\"post\" action=\"/enroll/confirm\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{{{{csrf}}}}\">{}{}{}{}{}{}{}{}\
-         <button type=\"submit\">Confirm / Save changes and continue</button>\
+         <button type=\"submit\">Save and continue</button>\
          </form>",
         field_input("first_name", "First name", &voter.first_name, true),
         field_input(
@@ -511,12 +511,12 @@ fn render_pin_page(error: Option<&str>) -> Html<String> {
         "Choose PIN",
         &format!(
             "<h1>Choose a 4-Digit PIN</h1>\
-             <p>You will enter this PIN to unlock your device when voting.</p>\
+             <p>You will type this PIN on this phone to unlock voting. Remember it or write it down and keep it private.</p>\
              {err_html}\
              <form method=\"post\" action=\"/enroll/pin\">\
              <input type=\"hidden\" name=\"csrf\" value=\"{{{{csrf}}}}\">\
-             <label>PIN <input type=\"password\" name=\"pin\" inputmode=\"numeric\" maxlength=\"4\" required autocomplete=\"new-password\"></label><br>\
-             <label>Confirm PIN <input type=\"password\" name=\"pin_confirm\" inputmode=\"numeric\" maxlength=\"4\" required autocomplete=\"new-password\"></label><br>\
+             <label>PIN <span class=\"hint\">Four numbers. Do not use 1234, 1111 or your birthdate.</span> <input type=\"password\" name=\"pin\" inputmode=\"numeric\" pattern=\"[0-9]*\" minlength=\"4\" maxlength=\"4\" required autocomplete=\"new-password\" enterkeyhint=\"next\"></label>\
+             <label>Type the PIN again <input type=\"password\" name=\"pin_confirm\" inputmode=\"numeric\" pattern=\"[0-9]*\" minlength=\"4\" maxlength=\"4\" required autocomplete=\"new-password\" enterkeyhint=\"go\"></label>\
              <button type=\"submit\">Complete Enrollment</button>\
              </form>"
         ),
@@ -669,7 +669,7 @@ fn render_unlock_page(live: &str, error: Option<&str>) -> Html<String> {
              {err_html}\
              <form method=\"post\" action=\"/vote/unlock\">\
              <input type=\"hidden\" name=\"csrf\" value=\"{{{{csrf}}}}\">\
-             <label>4-digit PIN <input type=\"password\" name=\"pin\" inputmode=\"numeric\" maxlength=\"4\" required autocomplete=\"current-password\"></label><br>\
+             <label>Your 4-digit PIN <input type=\"password\" name=\"pin\" inputmode=\"numeric\" pattern=\"[0-9]*\" minlength=\"4\" maxlength=\"4\" required autocomplete=\"current-password\" enterkeyhint=\"go\"></label>\
              <button type=\"submit\">Unlock</button>\
              </form>{live}"
         ),
@@ -1036,30 +1036,31 @@ pub(crate) async fn vote_ballot_page(
     let mut choices = String::new();
     for nominee in &candidates {
         choices.push_str(&format!(
-            "<label><input type=\"radio\" name=\"choice\" value=\"{}\" data-name=\"{}\" required> {}</label><br>",
+            "<label class=\"choice\"><input type=\"radio\" name=\"choice\" value=\"{}\" data-name=\"{}\" required> <span>{}</span></label>",
             nominee.id, escape_html(&nominee.display_name), escape_html(&nominee.display_name)
         ));
     }
-    choices.push_str("<label><input type=\"radio\" name=\"choice\" value=\"0\" data-name=\"Abstain\" required> Abstain</label>");
+    choices.push_str("<label class=\"choice choice-abstain\"><input type=\"radio\" name=\"choice\" value=\"0\" data-name=\"Abstain\" required> <span>Abstain (choose nobody)</span></label>");
     let key = hex::encode(info.election_public_key);
     let body = format!(
         "<div id=\"ballot\" data-session=\"{}\" data-public-key=\"{key}\" data-csrf=\"{{{{csrf}}}}\">\
-         <h1>{}</h1><p>{}</p><p>Stage {} ballot</p><div id=\"ballot-content\">\
-         <form id=\"ballot-choice\">{choices}<button type=\"submit\">Review choice</button></form>\
-         <section id=\"ballot-review\" hidden><h2>Review your choice</h2><p>Your choice: <strong id=\"choice-text\"></strong></p>\
-         <button id=\"edit-choice\" type=\"button\">Change choice</button> <button id=\"submit-ballot\" type=\"button\">Submit ballot</button></section></div>\
-         <section id=\"receipt\" hidden><h2>Receipt</h2><p>This receipt proves inclusion, not your choice.</p>\
+         <p class=\"eyebrow\">Stage {} ballot</p><h1>{}</h1><p class=\"lede\">{}</p>{}<div id=\"ballot-content\">\
+         <form id=\"ballot-choice\"><fieldset><legend>Choose one, then press the button below.</legend>{choices}</fieldset><button type=\"submit\">Review my choice</button></form>\
+         <section id=\"ballot-review\" hidden><h2 id=\"review-heading\" tabindex=\"-1\">Check your choice</h2><p>You chose:</p><p class=\"choice-text\"><strong id=\"choice-text\"></strong></p>\
+         <p class=\"notice\">After you submit, you cannot change your vote.</p>\
+         <button id=\"submit-ballot\" type=\"button\">Yes, submit my ballot</button> <button id=\"edit-choice\" type=\"button\" class=\"secondary\">No, go back and change</button></section></div>\
+         <section id=\"receipt\" hidden><h2 id=\"receipt-heading\" tabindex=\"-1\">Your vote was recorded</h2><p>This receipt proves your ballot was counted. It does not show who you chose.</p>\
          <p>Inclusion code: <strong id=\"receipt-code\"></strong></p><p>Participation stamp: <strong id=\"receipt-stamp\"></strong></p>\
          <canvas id=\"receipt-qr\" role=\"img\" aria-label=\"Receipt QR code\"></canvas>\
-         <p>Save or print this receipt. This page will lock in a few seconds.</p></section>\
-         <p id=\"ballot-error\" role=\"status\"></p></div>{}\
+         <p>Take a screenshot or write down the inclusion code if you want to keep it.</p><button id=\"receipt-done\" type=\"button\">I am finished</button><p class=\"hint\">This phone locks itself after one minute.</p></section>\
+         <p id=\"ballot-error\" role=\"alert\"></p></div>\
          <script src=\"/assets/nacl-fast.min.js\" defer></script><script src=\"/assets/blake2b.js\" defer></script>\
          <script src=\"/assets/seal.js\" defer></script><script src=\"/assets/qrcodegen.js\" defer></script>\
          <script src=\"/assets/ballot.js\" defer></script>",
         current.id,
+        stage.number(),
         escape_html(&info.position.title),
         escape_html(&info.position.department_name),
-        stage.number(),
         live::live_block(&state.controller.live_snapshot(), false)
     );
     web::page("Ballot", &body).into_response()
@@ -2017,8 +2018,8 @@ pub(crate) mod tests {
         assert!(ballot_body.contains("id=\"receipt-code\""));
         assert!(ballot_body.contains("id=\"receipt-stamp\""));
         assert!(ballot_body.contains("id=\"receipt-qr\""));
-        assert!(ballot_body.contains("proves inclusion, not your choice"));
-        assert!(ballot_body.contains("Save or print this receipt"));
+        assert!(ballot_body.contains("proves your ballot was counted"));
+        assert!(ballot_body.contains("Take a screenshot or write down the inclusion code"));
         assert!(ballot_body.contains("data-session=\""));
         for forbidden in ["Ana", "LIC-100", "turnout", "Voters who have taken part"] {
             assert!(!ballot_body.contains(forbidden), "{forbidden}");

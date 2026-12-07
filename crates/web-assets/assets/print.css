@@ -50,3 +50,7 @@
   padding-top: 0.5em;
   font-size: 0.85em;
 }
+
+/* app.css makes tables scroll on phones; printed pages need real tables. */
+.print table.tally { display: table; overflow: visible; }
+.print table.tally th, .print table.tally td { border-bottom: 1px solid #000; }

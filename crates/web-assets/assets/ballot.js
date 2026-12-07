@@ -20,6 +20,22 @@
     form.hidden = true;
     return;
   }
+  // Move focus (and the screen reader) to the new step, and back to the top.
+  function focusHeading(id) {
+    var heading = document.getElementById(id);
+    if (heading) {
+      heading.focus();
+      if (heading.scrollIntoView) heading.scrollIntoView({ block: "start" });
+    }
+  }
+  // Highlight the chosen card even where CSS :has() is unsupported.
+  form.addEventListener("change", function () {
+    var cards = form.querySelectorAll(".choice");
+    for (var i = 0; i < cards.length; i += 1) {
+      var input = cards[i].querySelector("input");
+      cards[i].classList.toggle("is-selected", !!(input && input.checked));
+    }
+  });
   function selected() {
     var item = form.querySelector("input[name=choice]:checked");
     return item ? Number(item.value) : null;
@@ -65,7 +81,10 @@
     window.sessionStorage.removeItem(codeKey);
     window.sessionStorage.removeItem("evote-sealed-" + sessionId);
     code = null;
-    window.setTimeout(function () { window.location.assign("/vote/unlock"); }, 5000);
+    focusHeading("receipt-heading");
+    var lock = function () { window.location.assign("/vote/unlock"); };
+    document.getElementById("receipt-done").addEventListener("click", lock);
+    window.setTimeout(lock, 60000);
   }
   form.addEventListener("submit", function (event) {
     event.preventDefault();
@@ -74,16 +93,27 @@
       error.textContent = "Choose a nominee or abstain before continuing.";
       return;
     }
+    error.textContent = "";
     choiceText.textContent = nameFor(value);
     form.hidden = true;
     review.hidden = false;
     review.setAttribute("data-choice", String(value));
+    focusHeading("review-heading");
   });
   document.getElementById("edit-choice").addEventListener("click", function () {
     review.hidden = true;
     form.hidden = false;
+    error.textContent = "";
+    var checked = form.querySelector("input[name=choice]:checked");
+    if (checked) checked.focus();
   });
-  document.getElementById("submit-ballot").addEventListener("click", function () {
+  var submitButton = document.getElementById("submit-ballot");
+  function reenable() {
+    submitButton.disabled = false;
+    submitButton.textContent = "Yes, submit my ballot";
+  }
+  submitButton.addEventListener("click", function () {
+    if (submitButton.disabled) return;
     var value = Number(review.getAttribute("data-choice"));
     var sealed;
     try {
@@ -93,13 +123,18 @@
       return;
     }
     var body = new URLSearchParams({ csrf: csrf, inclusion_code: code, sealed_payload: sealed });
+    submitButton.disabled = true;
+    submitButton.textContent = "Sending your ballot...";
+    error.textContent = "";
     fetch("/vote/submit", { method: "POST", credentials: "same-origin", body: body })
       .then(function (response) {
         if (response.status === 200) {
           sealed = null;
           body = null;
           return response.json().then(showReceipt);
-        } else if (response.status === 409) {
+        }
+        if (response.status !== 503) reenable();
+        if (response.status === 409) {
           error.textContent = "A ballot has already been recorded for you in this session.";
         } else if (response.status === 403) {
           error.textContent = "You are not eligible to vote in this position.";
@@ -110,11 +145,14 @@
         } else if (response.status === 503) {
           var wait = response.headers.get("Retry-After") || "2";
           error.textContent = "The server is busy. Retrying in " + wait + " seconds.";
-          window.setTimeout(function () { document.getElementById("submit-ballot").click(); }, Number(wait) * 1000);
+          window.setTimeout(function () { reenable(); submitButton.click(); }, Number(wait) * 1000);
         } else {
           error.textContent = "The ballot could not be submitted. Your choice is still available; please try again.";
         }
       })
-      .catch(function () { error.textContent = "Connection lost. Submit again to retry with the same receipt code."; });
+      .catch(function () {
+        reenable();
+        error.textContent = "Connection lost. Press the button again to retry. Your vote will not be counted twice.";
+      });
   });
 })();
