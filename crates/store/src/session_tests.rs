@@ -3749,7 +3749,10 @@ async fn a_tie_decision_is_stored_with_its_signature_and_one_audit_entry() {
     assert!(store.tie_decision(stage2).await.unwrap().is_none());
 
     store
-        .decide_tie(stage2, tie_for(vec![first, second], second, "  drew lots  "))
+        .decide_tie(
+            stage2,
+            tie_for(vec![first, second], second, "  drew lots  "),
+        )
         .await
         .unwrap();
 

@@ -28,9 +28,7 @@ use evidence_format::{Candidate, SignedTieDecision, TieDecisionBody};
 use store::{Store, StoreError, TieDecisionWrite};
 use zeroize::Zeroizing;
 
-use crate::approve::{
-    ApproveError, PASSPHRASE_LIMIT_KEY, id_i64, load_imported_signing_key,
-};
+use crate::approve::{ApproveError, PASSPHRASE_LIMIT_KEY, id_i64, load_imported_signing_key};
 use crate::keys::KeyLoadError;
 use crate::limits::SlidingWindowLimiter;
 use crate::publish::parse_counts;
@@ -199,7 +197,9 @@ pub async fn run_tie_decision(
         .stage2_candidates(facts.position_id)
         .await
         .map_err(ApproveError::Store)?
-        .ok_or_else(|| ApproveError::NotReady("the position has no signed top-3 approval".into()))?;
+        .ok_or_else(|| {
+            ApproveError::NotReady("the position has no signed top-3 approval".into())
+        })?;
     let (tied, resolution) =
         resolution_of(&tally.counts_json, registered, &approved, winner, reason)?;
 
@@ -248,10 +248,7 @@ pub async fn run_tie_decision(
             return Err(error);
         }
     };
-    store
-        .decide_tie(session_id, write)
-        .await
-        .map_err(not_ready)
+    store.decide_tie(session_id, write).await.map_err(not_ready)
 }
 
 fn href(election_id: i64, session_id: i64) -> String {
@@ -338,7 +335,11 @@ pub(crate) async fn page(
     match state.store.tie_decision(session_id).await {
         Ok(None) => {}
         Ok(Some(_)) => {
-            return refusal(StatusCode::CONFLICT, "The tie is already decided.", &console);
+            return refusal(
+                StatusCode::CONFLICT,
+                "The tie is already decided.",
+                &console,
+            );
         }
         Err(error) => return store_error_response(error, &console),
     }

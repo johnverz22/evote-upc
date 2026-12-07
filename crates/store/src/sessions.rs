@@ -872,7 +872,8 @@ impl Store {
         &self,
         session_id: i64,
     ) -> Result<Option<StoredTieDecision>, StoreError> {
-        let row: Option<(Option<String>, Option<String>, Option<Vec<u8>>)> = sqlx::query_as(
+        type TieDecisionRow = (Option<String>, Option<String>, Option<Vec<u8>>);
+        let row: Option<TieDecisionRow> = sqlx::query_as(
             "SELECT a.tie_decisions, a.reasons, a.signature FROM approvals a
              JOIN position_sessions s ON s.id = a.position_session_id
              WHERE a.position_session_id = ? AND s.stage = 2",
