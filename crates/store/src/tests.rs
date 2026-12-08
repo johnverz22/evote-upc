@@ -2178,7 +2178,11 @@ async fn launch_data_lists_what_is_missing_and_plans_the_sessions() {
     let empty = store.launch_data(election_id).await.unwrap().unwrap();
     assert_eq!(empty.status, "draft");
     assert_eq!(
-        (empty.roll_voters, empty.enrolled_voters, empty.pending_approvals),
+        (
+            empty.roll_voters,
+            empty.enrolled_voters,
+            empty.pending_approvals
+        ),
         (0, 0, 0)
     );
     assert!(empty.positions.is_empty());

@@ -118,14 +118,16 @@ pub async fn load_all(store: &store::Store) -> Result<Vec<PublicResult>, store::
         let Some(result) = PublicResult::from_published(item) else {
             continue;
         };
-        if !names.contains_key(&item.election_id) {
-            let found = store
-                .stage_names(item.election_id)
-                .await?
-                .unwrap_or_default();
-            names.insert(item.election_id, found);
-        }
-        let stage_names = names.get(&item.election_id).cloned().unwrap_or_default();
+        let stage_names = match names.entry(item.election_id) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let found = store
+                    .stage_names(item.election_id)
+                    .await?
+                    .unwrap_or_default();
+                entry.insert(found).clone()
+            }
+        };
         results.push(result.with_stage_names(stage_names));
     }
     Ok(results)

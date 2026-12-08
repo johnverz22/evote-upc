@@ -176,10 +176,7 @@ async fn live_html(
     };
     let election_open = election.status == "open";
     let positions = store.positions(election_id).await?;
-    let names = store
-        .stage_names(election_id)
-        .await?
-        .unwrap_or_default();
+    let names = store.stage_names(election_id).await?.unwrap_or_default();
     let session = store.unfinished_session().await?;
     let session = session.filter(|s| s.election_id == election_id);
     let turnout = match &session {

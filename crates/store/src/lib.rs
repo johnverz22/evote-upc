@@ -1244,12 +1244,11 @@ impl Store {
     ) -> Result<i64, StoreError> {
         let min_license_rank = match preset.min_license_level {
             Some(name) => {
-                let row: Option<(i64,)> = sqlx::query_as(
-                    "SELECT rank FROM license_levels WHERE name = ? COLLATE NOCASE",
-                )
-                .bind(name)
-                .fetch_optional(&self.main_read)
-                .await?;
+                let row: Option<(i64,)> =
+                    sqlx::query_as("SELECT rank FROM license_levels WHERE name = ? COLLATE NOCASE")
+                        .bind(name)
+                        .fetch_optional(&self.main_read)
+                        .await?;
                 row.map(|(rank,)| rank)
             }
             None => None,
