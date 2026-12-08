@@ -2083,3 +2083,219 @@ async fn license_lookup_ignores_dashes_spaces_and_case() {
         .unwrap();
     assert_eq!(stored.voter.license_number, "L-0001");
 }
+
+fn plain_position(title: &str, s1_seconds: i64, s2_seconds: i64) -> crate::PositionInput {
+    crate::PositionInput {
+        title: title.into(),
+        scope: ElectionScope::National,
+        min_license_rank: None,
+        min_age: None,
+        max_age: None,
+        sex_rule: "any".into(),
+        s1_seconds,
+        s2_seconds,
+    }
+}
+
+async fn audit_count(store: &Store, action: &str) -> usize {
+    store
+        .audit_entries()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.action == action)
+        .count()
+}
+
+#[tokio::test]
+async fn one_duration_applies_to_both_stages_of_every_position() {
+    let (dir, store) = open_temp().await;
+    let election_id = draft_election(dir.path()).await;
+    for (title, s1, s2) in [("A", 60, 90), ("B", 45, 45)] {
+        store
+            .create_position(election_id, plain_position(title, s1, s2))
+            .await
+            .unwrap();
+    }
+    let before = store.launch_data(election_id).await.unwrap().unwrap();
+    assert_eq!(before.common_stage_seconds, None, "the durations differ");
+
+    store
+        .set_all_stage_durations(election_id, 120)
+        .await
+        .unwrap();
+    let positions = store.positions(election_id).await.unwrap();
+    assert!(
+        positions
+            .iter()
+            .all(|p| p.s1_seconds == 120 && p.s2_seconds == 120)
+    );
+    let after = store.launch_data(election_id).await.unwrap().unwrap();
+    assert_eq!(after.common_stage_seconds, Some(120));
+    assert_eq!(audit_count(&store, "stage_durations_set").await, 1);
+
+    // An unchanged save writes nothing.
+    store
+        .set_all_stage_durations(election_id, 120)
+        .await
+        .unwrap();
+    assert_eq!(audit_count(&store, "stage_durations_set").await, 1);
+
+    // Outside 10 to 3600 seconds is refused and changes nothing.
+    for bad in [9_u32, 3601] {
+        assert!(matches!(
+            store.set_all_stage_durations(election_id, bad).await,
+            Err(StoreError::InvalidPositionRule(_))
+        ));
+    }
+    assert!(matches!(
+        store.set_all_stage_durations(99, 60).await,
+        Err(StoreError::ElectionState)
+    ));
+    assert_eq!(audit_count(&store, "stage_durations_set").await, 1);
+
+    // Locked once voting opens.
+    let mut conn = raw(dir.path(), MAIN_DB).await;
+    conn.execute("UPDATE elections SET status = 'open' WHERE id = 1")
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.set_all_stage_durations(election_id, 30).await,
+        Err(StoreError::ElectionState)
+    ));
+    let positions = store.positions(election_id).await.unwrap();
+    assert!(positions.iter().all(|p| p.s1_seconds == 120));
+}
+
+#[tokio::test]
+async fn launch_data_lists_what_is_missing_and_plans_the_sessions() {
+    use election_core::setup::{MissingItem, PlanError};
+
+    let (dir, store) = open_temp().await;
+    let election_id = draft_election(dir.path()).await;
+    assert!(store.launch_data(99).await.unwrap().is_none());
+
+    let empty = store.launch_data(election_id).await.unwrap().unwrap();
+    assert_eq!(empty.status, "draft");
+    assert_eq!(
+        (empty.roll_voters, empty.enrolled_voters, empty.pending_approvals),
+        (0, 0, 0)
+    );
+    assert!(empty.positions.is_empty());
+    assert_eq!(
+        empty.missing_items(true),
+        vec![
+            MissingItem::NoPositions,
+            MissingItem::EmptyRoll,
+            MissingItem::NoPublicKey,
+            MissingItem::NoSigningKey,
+            MissingItem::NoBackupRecipient,
+        ]
+    );
+
+    store
+        .add_roll_voter(election_id, test_voter(1))
+        .await
+        .unwrap();
+    store
+        .create_position(election_id, plain_position("Presbyter", 60, 60))
+        .await
+        .unwrap();
+    let data = store.launch_data(election_id).await.unwrap().unwrap();
+    assert_eq!(data.roll_voters, 1);
+    assert_eq!(
+        data.missing_items(false),
+        vec![
+            MissingItem::NoEnrolledVoters,
+            MissingItem::NoPublicKey,
+            MissingItem::NoSigningKey,
+            MissingItem::NoBackupRecipient,
+            MissingItem::StartupChecksFailing,
+        ]
+    );
+    let plan = data.plan(90).unwrap();
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].title, "Presbyter");
+    assert_eq!(plan[0].registered, 0, "nobody has enrolled a device yet");
+    assert_eq!((plan[0].stage1_seconds, plan[0].stage2_seconds), (90, 90));
+    assert_eq!(data.plan(5), Err(PlanError::DurationOutOfRange));
+}
+
+#[tokio::test]
+async fn a_preset_creates_an_ordinary_position_and_blanks_a_missing_level() {
+    use election_core::domain::SexRule;
+    use election_core::setup::{COMMON_POSITIONS, PositionPreset};
+
+    let (dir, store) = open_temp().await;
+    let election_id = draft_election(dir.path()).await;
+    let find = |positions: Vec<crate::PositionRecord>, id: i64| {
+        positions.into_iter().find(|p| p.id == id).unwrap()
+    };
+
+    // A blank title falls back to the preset's own.
+    let men = store
+        .create_position_from_preset(
+            election_id,
+            &COMMON_POSITIONS[2],
+            "  ",
+            ElectionScope::National,
+        )
+        .await
+        .unwrap();
+    let men = find(store.positions(election_id).await.unwrap(), men);
+    assert_eq!(men.title, "Apostolic Men's Department President");
+    assert_eq!(men.sex_rule, "M");
+    assert_eq!((men.s1_seconds, men.s2_seconds), (60, 60));
+    assert_eq!(audit_count(&store, "position_created").await, 1);
+
+    // A level the managed list does not have is left blank.
+    let preset = PositionPreset {
+        title: "Elder",
+        min_license_level: Some("Senior"),
+        min_age: Some(25),
+        max_age: Some(70),
+        sex: SexRule::Any,
+    };
+    let missing = store
+        .create_position_from_preset(
+            election_id,
+            &preset,
+            "Section One Elder",
+            ElectionScope::National,
+        )
+        .await
+        .unwrap();
+    let missing = find(store.positions(election_id).await.unwrap(), missing);
+    assert_eq!(missing.title, "Section One Elder");
+    assert_eq!(missing.min_license_rank, None);
+    assert_eq!((missing.min_age, missing.max_age), (Some(25), Some(70)));
+
+    // Once the level exists the name resolves to its rank.
+    store.create_license_level("Junior").await.unwrap();
+    store.create_license_level("Senior").await.unwrap();
+    let found = store
+        .create_position_from_preset(election_id, &preset, "", ElectionScope::National)
+        .await
+        .unwrap();
+    let found = find(store.positions(election_id).await.unwrap(), found);
+    assert_eq!(found.title, "Elder");
+    assert_eq!(found.min_license_rank, Some(2));
+}
+
+#[tokio::test]
+async fn common_license_levels_load_only_into_an_empty_list() {
+    use election_core::setup::COMMON_LICENSE_LEVELS;
+
+    let (_dir, store) = open_temp().await;
+    let added = store.seed_common_license_levels().await.unwrap();
+    assert_eq!(added, COMMON_LICENSE_LEVELS.len());
+    let levels = store.roll_reference_data().await.unwrap().license_levels;
+    let levels: Vec<&str> = levels.iter().map(String::as_str).collect();
+    assert_eq!(levels.as_slice(), COMMON_LICENSE_LEVELS);
+
+    // A list that has entries is never touched again.
+    store.create_license_level("Added later").await.unwrap();
+    assert_eq!(store.seed_common_license_levels().await.unwrap(), 0);
+    let after = store.roll_reference_data().await.unwrap().license_levels;
+    assert_eq!(after.len(), COMMON_LICENSE_LEVELS.len() + 1);
+}

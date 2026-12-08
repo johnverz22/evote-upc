@@ -161,6 +161,11 @@ enum Command {
         stage2: String,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
+    SetAllStageDurations {
+        election_id: i64,
+        seconds: u32,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
     FinishBallots {
         position_session_id: i64,
         reply: oneshot::Sender<Result<BallotTotals, StoreError>>,
@@ -614,6 +619,18 @@ impl WriterHandle {
         })
         .await
     }
+    pub(crate) async fn set_all_stage_durations(
+        &self,
+        election_id: i64,
+        seconds: u32,
+    ) -> Result<(), StoreError> {
+        self.reference_command(|reply| Command::SetAllStageDurations {
+            election_id,
+            seconds,
+            reply,
+        })
+        .await
+    }
     pub(crate) async fn record_participation(
         &self,
         entries: Vec<ParticipationEntry>,
@@ -986,6 +1003,14 @@ async fn run(mut conn: SqliteConnection, mut side: BallotSide, mut rx: mpsc::Rec
                 reply,
             } => {
                 let result = set_stage_names(&mut conn, election_id, &stage1, &stage2).await;
+                let _ = reply.send(result);
+            }
+            Command::SetAllStageDurations {
+                election_id,
+                seconds,
+                reply,
+            } => {
+                let result = set_all_stage_durations(&mut conn, election_id, seconds).await;
                 let _ = reply.send(result);
             }
             Command::RecordParticipation { entries, reply } => {
@@ -3383,6 +3408,54 @@ async fn set_stage_names(
             names.stage1(),
             names.stage2()
         ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn set_all_stage_durations(
+    conn: &mut SqliteConnection,
+    election_id: i64,
+    seconds: u32,
+) -> Result<(), StoreError> {
+    let seconds = election_core::setup::validate_stage_seconds(seconds)
+        .map_err(|error| StoreError::InvalidPositionRule(error.to_string()))?;
+    let seconds = i64::from(seconds);
+    let mut tx = conn.begin().await?;
+    let status: Option<(String,)> = sqlx::query_as("SELECT status FROM elections WHERE id = ?")
+        .bind(election_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some((status,)) = status else {
+        return Err(StoreError::ElectionState);
+    };
+    if !matches!(status.as_str(), "draft" | "registration") {
+        return Err(StoreError::ElectionState);
+    }
+    let (changing,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM positions
+         WHERE election_id = ? AND (s1_seconds <> ? OR s2_seconds <> ?)",
+    )
+    .bind(election_id)
+    .bind(seconds)
+    .bind(seconds)
+    .fetch_one(&mut *tx)
+    .await?;
+    if changing == 0 {
+        return Ok(());
+    }
+    sqlx::query("UPDATE positions SET s1_seconds = ?, s2_seconds = ? WHERE election_id = ?")
+        .bind(seconds)
+        .bind(seconds)
+        .bind(election_id)
+        .execute(&mut *tx)
+        .await?;
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "stage_durations_set",
+        &format!("election_id={election_id}; seconds={seconds}; positions_changed={changing}"),
     )
     .await?;
     tx.commit().await?;

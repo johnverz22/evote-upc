@@ -2615,6 +2615,48 @@ async fn evidence_facts_hold_the_session_and_no_choice() {
 }
 
 #[tokio::test]
+async fn evidence_facts_and_the_audit_chain_do_not_depend_on_the_stage_names() {
+    use election_core::ballot::Choice;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = closed_sealed(
+        dir.path(),
+        &[Choice::Nominee(1), Choice::Abstain, Choice::Nominee(1)],
+        &[],
+    )
+    .await;
+    let facts_before = store.evidence_facts(session).await.unwrap();
+    let audit_before = store.audit_entries().await.unwrap();
+    let head_before = store.verify_audit_chain().await.unwrap();
+
+    // The names are locked once voting opens, so a direct write stands in for an
+    // election that was set up with other names. Only the display columns change.
+    let mut conn = raw(dir.path()).await;
+    sqlx::query("UPDATE elections SET stage1_name = ?, stage2_name = ? WHERE id = ?")
+        .bind("Nominate <b>")
+        .bind("Final vote")
+        .bind(facts_before.election_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let names = store
+        .stage_names(facts_before.election_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (names.stage1(), names.stage2()),
+        ("Nominate <b>", "Final vote")
+    );
+
+    let facts_after = store.evidence_facts(session).await.unwrap();
+    assert_eq!(facts_before, facts_after);
+    assert_eq!(audit_before, store.audit_entries().await.unwrap());
+    assert_eq!(head_before, store.verify_audit_chain().await.unwrap());
+    let text = format!("{facts_after:?}");
+    assert!(!text.contains("Nominate") && !text.contains("Final vote"));
+}
+
+#[tokio::test]
 async fn evidence_facts_are_refused_for_an_open_or_unknown_session() {
     let dir = tempfile::tempdir().unwrap();
     let (store, session, _) = started_first_session(dir.path()).await;

@@ -35,6 +35,8 @@ pub struct PublicResult {
     pub invalid: u64,
     /// The winner this session decided, if any.
     pub winner: Option<String>,
+    /// The election's stage names, for the label shown with the stage number.
+    pub stage_names: election_core::setup::StageNames,
 }
 
 impl PublicResult {
@@ -65,7 +67,20 @@ impl PublicResult {
             abstain: counts.abstain,
             invalid: counts.invalid,
             winner: published.winner.as_ref().map(|(_, name, _)| name.clone()),
+            stage_names: election_core::setup::StageNames::defaults(),
         })
+    }
+
+    /// The same result with the election's own stage names.
+    #[must_use]
+    pub fn with_stage_names(mut self, stage_names: election_core::setup::StageNames) -> Self {
+        self.stage_names = stage_names;
+        self
+    }
+
+    /// This result's stage with its name, for example "Stage 1: Nomination".
+    fn stage_label(&self) -> String {
+        self.stage_names.label_for(self.stage)
     }
 
     fn stage_number(&self) -> u8 {
@@ -79,9 +94,10 @@ impl PublicResult {
     fn outcome_text(&self) -> String {
         match (&self.winner, self.stage) {
             (Some(name), _) => format!("Elected: {name}"),
-            (None, Stage::One) => {
-                "No candidate reached two thirds. The top three go to stage 2.".to_owned()
-            }
+            (None, Stage::One) => format!(
+                "No candidate reached two thirds. The top three go to {}.",
+                self.stage_names.label_for(Stage::Two)
+            ),
             (None, Stage::Two) => "No winner is recorded for this stage.".to_owned(),
         }
     }
@@ -94,12 +110,25 @@ impl PublicResult {
 ///
 /// Fails if the database cannot be read.
 pub async fn load_all(store: &store::Store) -> Result<Vec<PublicResult>, store::StoreError> {
-    Ok(store
-        .published_results()
-        .await?
-        .iter()
-        .filter_map(PublicResult::from_published)
-        .collect())
+    let published = store.published_results().await?;
+    let mut names: std::collections::BTreeMap<i64, election_core::setup::StageNames> =
+        std::collections::BTreeMap::new();
+    let mut results = Vec::with_capacity(published.len());
+    for item in &published {
+        let Some(result) = PublicResult::from_published(item) else {
+            continue;
+        };
+        if !names.contains_key(&item.election_id) {
+            let found = store
+                .stage_names(item.election_id)
+                .await?
+                .unwrap_or_default();
+            names.insert(item.election_id, found);
+        }
+        let stage_names = names.get(&item.election_id).cloned().unwrap_or_default();
+        results.push(result.with_stage_names(stage_names));
+    }
+    Ok(results)
 }
 
 fn json_string(text: &str) -> String {
@@ -120,11 +149,12 @@ pub fn result_json(result: &PublicResult) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\"id\":{},\"position_title\":{},\"stage\":{},\"winner\":{winner},\
+        "{{\"id\":{},\"position_title\":{},\"stage\":{},\"stage_label\":{},\"winner\":{winner},\
          \"candidates\":[{rows}],\"abstain\":{},\"invalid\":{}}}",
         result.session_id,
         json_string(&result.title),
         result.stage_number(),
+        json_string(&result.stage_label()),
         result.abstain,
         result.invalid,
     )
@@ -134,10 +164,10 @@ pub fn result_json(result: &PublicResult) -> String {
 #[must_use]
 pub fn result_html(result: &PublicResult) -> String {
     let mut out = format!(
-        "<article class=\"result\"><h2>{}</h2><p>Stage {}</p><table class=\"result-table\">\
+        "<article class=\"result\"><h2>{}</h2><p>{}</p><table class=\"result-table\">\
          <thead><tr><th>Candidate</th><th>Votes</th></tr></thead><tbody>",
         escape_html(&result.title),
-        result.stage_number(),
+        escape_html(&result.stage_label()),
     );
     for (name, votes) in &result.rows {
         out.push_str(&format!(
@@ -388,6 +418,10 @@ pub(crate) async fn results_overview(
         Ok(positions) => positions,
         Err(error) => return store_error_response(error, &back),
     };
+    let names = match state.store.stage_names(election_id).await {
+        Ok(names) => names.unwrap_or_default(),
+        Err(error) => return store_error_response(error, &back),
+    };
     let state_of = |position_id: i64| {
         positions
             .iter()
@@ -406,10 +440,7 @@ pub(crate) async fn results_overview(
         body.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             escape_html(&row.position_title),
-            match row.stage {
-                Stage::One => 1,
-                Stage::Two => 2,
-            },
+            escape_html(&names.label_for(row.stage)),
             status_word(row),
             next_link(election_id, row, state_of(row.position_id), tie_pending),
         ));
@@ -496,7 +527,7 @@ mod tests {
         let r = PublicResult::from_published(&p).unwrap();
         assert_eq!(
             result_json(&r),
-            "{\"id\":7,\"position_title\":\"President\",\"stage\":1,\
+            "{\"id\":7,\"position_title\":\"President\",\"stage\":1,\"stage_label\":\"Stage 1: Nomination\",\
              \"winner\":\"A\\\"<b>\",\"candidates\":[{\"name\":\"A\\\"<b>\",\"votes\":2},\
              {\"name\":\"Ben\",\"votes\":1}],\"abstain\":0,\"invalid\":0}"
         );
@@ -513,7 +544,7 @@ mod tests {
             Stage::One,
         ))
         .unwrap();
-        assert!(result_html(&r).contains("go to stage 2"));
+        assert!(result_html(&r).contains("go to Stage 2: Election"));
         assert_eq!(result_json(&r).matches("\"winner\":null").count(), 1);
     }
 

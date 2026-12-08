@@ -50,6 +50,16 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // A fresh install gets the common license levels; a list that already has
+    // entries is left alone (docs/ui-revision-plan.md, decision 16).
+    let seeded = store
+        .seed_common_license_levels()
+        .await
+        .context("cannot load the common license levels")?;
+    if seeded > 0 {
+        tracing::info!(levels = seeded, "loaded the common license levels");
+    }
+
     // The app prints its binary hash at start and records it in the audit log
     // (docs/software-plan.md sections 8 and 11.3).
     let binary_hash = binary_hash().context("cannot hash the running binary")?;

@@ -49,18 +49,13 @@ pub struct PrintPosition {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PrintFacts {
     pub election_name: String,
+    /// The election's stage names, for the heading of each stage's tally.
+    pub stage_names: election_core::setup::StageNames,
     pub positions: Vec<PrintPosition>,
     pub audit_head_hash: String,
     pub election_fingerprint: String,
     pub signing_fingerprint: String,
     pub binary_hash: String,
-}
-
-fn stage_number(stage: Stage) -> u8 {
-    match stage {
-        Stage::One => 1,
-        Stage::Two => 2,
-    }
 }
 
 fn shown(value: &str) -> String {
@@ -89,9 +84,9 @@ pub fn render_print(facts: &PrintFacts) -> String {
         }
         for stage in &position.stages {
             out.push_str(&format!(
-                "<h3>Stage {}</h3><table class=\"tally\">\
+                "<h3>{}</h3><table class=\"tally\">\
                  <thead><tr><th>Candidate</th><th>Votes</th></tr></thead><tbody>",
-                stage_number(stage.stage)
+                escape_html(&facts.stage_names.label_for(stage.stage))
             ));
             for (name, votes) in &stage.rows {
                 out.push_str(&format!(
@@ -235,8 +230,13 @@ pub(crate) async fn print_page(
         .map_or_else(String::new, |bytes| {
             election_core::audit::sha256_hex(&bytes)
         });
+    let stage_names = match state.store.stage_names(election_id).await {
+        Ok(names) => names.unwrap_or_default(),
+        Err(error) => return store_error_response(error, &back),
+    };
     let facts = PrintFacts {
         election_name: source.election_name,
+        stage_names,
         positions: source.positions.iter().map(print_position).collect(),
         audit_head_hash: source.audit_head_hash,
         election_fingerprint,
@@ -261,11 +261,14 @@ pub(crate) async fn print_page(
 mod tests {
     use election_core::session::Stage;
 
+    use election_core::setup::StageNames;
+
     use super::{PrintFacts, PrintPosition, PrintStage, render_print};
 
     fn facts() -> PrintFacts {
         PrintFacts {
             election_name: "Test election".to_owned(),
+            stage_names: StageNames::defaults(),
             positions: vec![PrintPosition {
                 title: "President".to_owned(),
                 stages: vec![PrintStage {
@@ -329,8 +332,27 @@ mod tests {
         });
         let html = render_print(&f);
         assert_eq!(html.matches("class=\"tally\"").count(), 2);
-        assert!(html.contains("Stage 1"));
-        assert!(html.contains("Stage 2"));
+        assert!(html.contains("<h3>Stage 1: Nomination</h3>"));
+        assert!(html.contains("<h3>Stage 2: Election</h3>"));
+    }
+
+    #[test]
+    fn stage_names_in_the_headings_are_the_elections_and_are_escaped() {
+        let mut f = facts();
+        f.stage_names = StageNames::new("Nominate <b>", "Final vote").unwrap();
+        f.positions[0].stages.push(PrintStage {
+            stage: Stage::Two,
+            rows: vec![("Cy".to_owned(), 4)],
+            abstain: 0,
+            invalid: 0,
+            winner: None,
+            merkle_root: "ef".repeat(32),
+            ballot_count: 4,
+        });
+        let html = render_print(&f);
+        assert!(html.contains("<h3>Stage 1: Nominate &lt;b&gt;</h3>"));
+        assert!(html.contains("<h3>Stage 2: Final vote</h3>"));
+        assert!(!html.contains("<b>"));
     }
 
     #[test]

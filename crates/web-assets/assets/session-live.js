@@ -112,7 +112,9 @@
       }
       setText("title", state.position_title);
       setText("scope", state.scope);
-      setText("stage", String(state.stage));
+      if (state.stage_label !== null) {
+        setText("stage_label", state.stage_label);
+      }
     }
     showCountdown();
     updateBallot(state);

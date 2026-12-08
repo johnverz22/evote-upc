@@ -78,6 +78,8 @@ pub struct PublicInfo {
     pub title: String,
     /// Who may vote, in words.
     pub scope: String,
+    /// The election's two stage names, for the label shown with the stage number.
+    pub stage_names: election_core::setup::StageNames,
 }
 
 /// The public state together with the display facts of the running position.
@@ -291,8 +293,17 @@ async fn load_info(store: &Store, election_id: i64, position_id: i64) -> Arc<Pub
         .ok()
         .and_then(|rows| rows.into_iter().find(|e| e.id == election_id))
         .map_or_else(String::new, |e| e.name);
+    let stage_names = match store.stage_names(election_id).await {
+        Ok(Some(names)) => names,
+        Ok(None) => election_core::setup::StageNames::defaults(),
+        Err(error) => {
+            tracing::warn!(%error, "cannot read the stage names for the public state");
+            election_core::setup::StageNames::defaults()
+        }
+    };
     Arc::new(found.map_or_else(PublicInfo::default, |p| PublicInfo {
         election,
+        stage_names,
         scope: crate::live::scope_text(
             &p.scope_kind,
             p.scope_district.as_deref(),

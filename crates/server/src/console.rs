@@ -10,6 +10,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
 };
 use election_core::session::Stage;
+use election_core::setup::StageNames;
 use store::{PositionRecord, SessionRecord, StoreError};
 
 use election_core::rules::PositionState;
@@ -79,19 +80,24 @@ fn mm_ss(milliseconds: u64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-fn state_label(state: &str) -> &'static str {
+/// A position's state in words. A state that belongs to a stage names it with its
+/// label ("Stage 1: Nomination (open)"); the label is plain text and is escaped by
+/// the caller.
+fn state_label(state: &str, names: &StageNames) -> String {
+    let one = names.label_for(Stage::One);
+    let two = names.label_for(Stage::Two);
     match state {
-        "draft" => "draft",
-        "ready" => "ready",
-        "s1_open" => "stage 1 open",
-        "s1_closed" => "stage 1 closed",
-        "top3_review" => "top-3 review",
-        "s2_ready" => "stage 2 ready",
-        "s2_open" => "stage 2 open",
-        "s2_closed" => "stage 2 closed",
-        "elected" => "elected",
-        "vacated" => "vacated",
-        _ => "unknown",
+        "draft" => "draft".to_owned(),
+        "ready" => "ready".to_owned(),
+        "s1_open" => format!("{one} (open)"),
+        "s1_closed" => format!("{one} (closed)"),
+        "top3_review" => "top-3 review".to_owned(),
+        "s2_ready" => format!("{two} (ready)"),
+        "s2_open" => format!("{two} (open)"),
+        "s2_closed" => format!("{two} (closed)"),
+        "elected" => "elected".to_owned(),
+        "vacated" => "vacated".to_owned(),
+        _ => "unknown".to_owned(),
     }
 }
 
@@ -100,6 +106,7 @@ fn session_panel(
     titles: &[PositionRecord],
     controller: &SessionController,
     turnout: i64,
+    names: &StageNames,
 ) -> String {
     let Some(session) = session else {
         return "<p>No session is running.</p>".to_owned();
@@ -109,10 +116,11 @@ fn session_panel(
         .find(|p| p.id == session.position_id)
         .map_or_else(String::new, |p| escape_html(&p.title));
     let stage = if session.stage == Stage::Two.number() {
-        2
+        Stage::Two
     } else {
-        1
+        Stage::One
     };
+    let stage_label = escape_html(&names.label_for(stage));
     let public = controller.public_state();
     let status = if session.suspended_at.is_some() {
         "paused (suspended by a restart)".to_owned()
@@ -146,7 +154,7 @@ fn session_panel(
         void
     };
     format!(
-        "<p><strong>{title}</strong>, stage {stage}</p>\
+        "<p><strong>{title}</strong>, {stage_label}</p>\
          <p>Status: {status}</p>\
          <p>Voters who have taken part: <strong>{turnout}</strong></p>\
          <p>{actions}</p>"
@@ -168,6 +176,10 @@ async fn live_html(
     };
     let election_open = election.status == "open";
     let positions = store.positions(election_id).await?;
+    let names = store
+        .stage_names(election_id)
+        .await?
+        .unwrap_or_default();
     let session = store.unfinished_session().await?;
     let session = session.filter(|s| s.election_id == election_id);
     let turnout = match &session {
@@ -204,6 +216,7 @@ async fn live_html(
         &positions,
         controller,
         turnout,
+        &names,
     ));
 
     out.push_str(
@@ -259,7 +272,7 @@ async fn live_html(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{r}</td><td>{}</td><td>{start}</td></tr>",
             escape_html(&position.title),
             escape_html(&position.scope_label),
-            state_label(&position.state),
+            escape_html(&state_label(&position.state, &names)),
             position.nominee_count,
         ));
     }
@@ -571,9 +584,9 @@ pub(crate) mod tests {
             .unwrap();
         let (_, live) = fetch(&fixture, &format!("{}/live", console(&fixture))).await;
         assert!(!live.contains("<html"));
-        assert!(live.contains("Position 0</strong>, stage 1"));
+        assert!(live.contains("Position 0</strong>, Stage 1: Nomination"));
         assert!(live.contains("open, time left 1:30"));
-        assert!(live.contains("<td>stage 1 open</td>"));
+        assert!(live.contains("<td>Stage 1: Nomination (open)</td>"));
         assert!(live.contains("Close now") && live.contains(">Extend</a>"));
         assert!(live.contains("/void\">Void</a>"));
         assert!(live.contains("another position is unfinished"));

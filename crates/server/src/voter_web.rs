@@ -1024,6 +1024,10 @@ pub(crate) async fn vote_ballot_page(
     } else {
         election_core::session::Stage::One
     };
+    let stage_label = match state.store.stage_names(current.election_id).await {
+        Ok(names) => names.unwrap_or_default().label_for(stage),
+        Err(error) => return store_error_response(error, "/vote"),
+    };
     let candidates = match state
         .store
         .ballot_candidates(current.position_id, stage)
@@ -1050,7 +1054,7 @@ pub(crate) async fn vote_ballot_page(
     let key = hex::encode(info.election_public_key);
     let body = format!(
         "<div id=\"ballot\" data-session=\"{}\" data-public-key=\"{key}\" data-csrf=\"{{{{csrf}}}}\">\
-         <p class=\"eyebrow\">Stage {} ballot</p><h1>{}</h1>{}<div id=\"ballot-content\">\
+         <p class=\"eyebrow\">Ballot, {}</p><h1>{}</h1>{}<div id=\"ballot-content\">\
          <form id=\"ballot-choice\"><fieldset><legend>Choose one, then press the button below.</legend>{choices}</fieldset><button type=\"submit\">Review my choice</button></form>\
          <section id=\"ballot-review\" hidden><h2 id=\"review-heading\" tabindex=\"-1\">Check your choice</h2><p>You chose:</p><p class=\"choice-text\"><strong id=\"choice-text\"></strong></p>\
          <p class=\"notice\">After you submit, you cannot change your vote.</p>\
@@ -1064,7 +1068,7 @@ pub(crate) async fn vote_ballot_page(
          <script src=\"/assets/seal.js\" defer></script><script src=\"/assets/qrcodegen.js\" defer></script>\
          <script src=\"/assets/ballot.js\" defer></script>",
         current.id,
-        stage.number(),
+        escape_html(&stage_label),
         escape_html(&info.position.title),
         live::live_block(&state.controller.live_snapshot(), false)
     );

@@ -262,6 +262,70 @@ pub struct PositionInput {
     pub s2_seconds: i64,
 }
 
+/// Everything the launch step needs in one read: the counts behind the readiness
+/// checklist and the inputs of the session plan. The page only renders it.
+#[derive(Clone, Debug)]
+pub struct LaunchData {
+    /// The election's status (`draft`, `registration`, `open`, ...).
+    pub status: String,
+    pub roll_voters: u64,
+    /// Voters with an active device.
+    pub enrolled_voters: u64,
+    /// Devices waiting for operator approval.
+    pub pending_approvals: u64,
+    pub has_public_key: bool,
+    pub has_signing_key: bool,
+    pub has_backup_recipient: bool,
+    /// Positions in running order.
+    pub positions: Vec<election_core::setup::PlanPosition>,
+    /// Voters with an active device, with the attributes scope matching needs.
+    pub enrolled_attributes: Vec<election_core::domain::VoterAttributes>,
+    pub geography: election_core::domain::Geography,
+    /// The one duration, in seconds, when every position has the same stage 1 and
+    /// stage 2 duration; `None` when they differ or there are no positions.
+    pub common_stage_seconds: Option<u32>,
+}
+
+impl LaunchData {
+    /// The readiness input. The start-up checks come from the server, not the store.
+    #[must_use]
+    pub fn readiness(&self, startup_checks_ok: bool) -> election_core::setup::ReadinessInput {
+        election_core::setup::ReadinessInput {
+            position_count: u64::try_from(self.positions.len()).unwrap_or(u64::MAX),
+            roll_voters: self.roll_voters,
+            enrolled_voters: self.enrolled_voters,
+            pending_approvals: self.pending_approvals,
+            has_public_key: self.has_public_key,
+            has_signing_key: self.has_signing_key,
+            has_backup_recipient: self.has_backup_recipient,
+            startup_checks_ok,
+        }
+    }
+
+    /// The items that still block opening, in checklist order.
+    #[must_use]
+    pub fn missing_items(&self, startup_checks_ok: bool) -> Vec<election_core::setup::MissingItem> {
+        election_core::setup::missing_items(&self.readiness(startup_checks_ok))
+    }
+
+    /// The session plan for one uniform duration.
+    ///
+    /// # Errors
+    ///
+    /// [`election_core::setup::PlanError::DurationOutOfRange`] outside 10 to 3600 seconds.
+    pub fn plan(
+        &self,
+        stage_seconds: u32,
+    ) -> Result<Vec<election_core::setup::PlannedSession>, election_core::setup::PlanError> {
+        election_core::setup::plan_sessions(
+            &self.positions,
+            &self.enrolled_attributes,
+            &self.geography,
+            stage_seconds,
+        )
+    }
+}
+
 /// A stored position for an election.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PositionRecord {
@@ -1036,6 +1100,202 @@ impl Store {
         ids: Vec<i64>,
     ) -> Result<(), StoreError> {
         self.writer.reorder_positions(election_id, ids).await
+    }
+
+    /// Sets one duration on both stages of every position of an election
+    /// (decision 14). Allowed in `draft` and `registration`; positions keep their
+    /// own `s1_seconds` and `s2_seconds`, so the Positions page can still change one
+    /// afterwards. An unchanged save writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidPositionRule`] outside 10 to 3600 seconds and
+    /// [`StoreError::ElectionState`] when the election does not exist or has opened.
+    pub async fn set_all_stage_durations(
+        &self,
+        election_id: i64,
+        seconds: u32,
+    ) -> Result<(), StoreError> {
+        self.writer
+            .set_all_stage_durations(election_id, seconds)
+            .await
+    }
+
+    /// Reads what the launch step shows: readiness counts, the positions in running
+    /// order and the voters with an active device. `None` when the election does
+    /// not exist.
+    pub async fn launch_data(&self, election_id: i64) -> Result<Option<LaunchData>, StoreError> {
+        let status: Option<(String,)> = sqlx::query_as("SELECT status FROM elections WHERE id = ?")
+            .bind(election_id)
+            .fetch_optional(&self.main_read)
+            .await?;
+        let Some((status,)) = status else {
+            return Ok(None);
+        };
+        let count = |value: i64| u64::try_from(value).unwrap_or(0);
+        let (roll_voters,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM voters WHERE election_id = ?")
+                .bind(election_id)
+                .fetch_one(&self.main_read)
+                .await?;
+        let (enrolled_voters,): (i64,) = sqlx::query_as(
+            "SELECT count(DISTINCT voter_id) FROM devices WHERE election_id = ? AND status = 'active'",
+        )
+        .bind(election_id)
+        .fetch_one(&self.main_read)
+        .await?;
+        let (pending_approvals,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM devices WHERE election_id = ? AND status = 'pending_approval'",
+        )
+        .bind(election_id)
+        .fetch_one(&self.main_read)
+        .await?;
+        let has_public_key = self.election_public_key(election_id).await?.is_some();
+        let has_signing_key = self.signing_public_key_hex(election_id).await?.is_some();
+        let has_backup_recipient = self.backup_recipient(election_id).await?.is_some();
+
+        type PositionRow = (i64, String, i64, String, Option<i64>, Option<i64>, i64, i64);
+        let position_rows: Vec<PositionRow> = sqlx::query_as(
+            "SELECT id, title, sort_order, scope_kind, scope_district_id, scope_section_id,
+                    s1_seconds, s2_seconds
+             FROM positions WHERE election_id = ? ORDER BY sort_order, id",
+        )
+        .bind(election_id)
+        .fetch_all(&self.main_read)
+        .await?;
+        let mut positions = Vec::with_capacity(position_rows.len());
+        let mut durations = std::collections::BTreeSet::new();
+        for (id, title, sort_order, kind, district_id, section_id, s1, s2) in position_rows {
+            positions.push(election_core::setup::PlanPosition {
+                id: election_core::domain::PositionId(u64::try_from(id).unwrap_or(0)),
+                title,
+                scope: writer::to_core_scope(&kind, district_id, section_id)?,
+                sort_order,
+            });
+            durations.insert(s1);
+            durations.insert(s2);
+        }
+        let common_stage_seconds = if durations.len() == 1 {
+            durations
+                .iter()
+                .next()
+                .and_then(|seconds| u32::try_from(*seconds).ok())
+        } else {
+            None
+        };
+
+        type AttrRow = (i64, String, String, i64, i64, Option<i64>);
+        let attr_rows: Vec<AttrRow> = sqlx::query_as(
+            "SELECT v.id, v.birth_date, v.sex, v.district_id, v.section_id, ll.rank
+             FROM voters v
+             LEFT JOIN license_levels ll ON ll.id = v.license_level_id
+             WHERE v.election_id = ?
+               AND EXISTS (SELECT 1 FROM devices dv WHERE dv.voter_id = v.id AND dv.status = 'active')
+             ORDER BY v.id",
+        )
+        .bind(election_id)
+        .fetch_all(&self.main_read)
+        .await?;
+        let mut enrolled_attributes = Vec::with_capacity(attr_rows.len());
+        for (id, birth_date, sex, district_id, section_id, rank) in attr_rows {
+            enrolled_attributes.push(build_voter_attrs(
+                id,
+                &birth_date,
+                &sex,
+                district_id,
+                section_id,
+                rank,
+            )?);
+        }
+        let mut connection = self.main_read.acquire().await?;
+        let geography = writer::load_geography(&mut connection).await?;
+
+        Ok(Some(LaunchData {
+            status,
+            roll_voters: count(roll_voters),
+            enrolled_voters: count(enrolled_voters),
+            pending_approvals: count(pending_approvals),
+            has_public_key,
+            has_signing_key,
+            has_backup_recipient,
+            positions,
+            enrolled_attributes,
+            geography,
+            common_stage_seconds,
+        }))
+    }
+
+    /// Creates a position from a preset through [`Store::create_position`], so there
+    /// is no second way to make a position. `title` is the operator's text (for
+    /// example the prefilled "Section Alpha Presbyter"); a blank one falls back to
+    /// the preset's title. The minimum license level is looked up by name in the
+    /// managed list and left blank when it is not there. Both stage durations come
+    /// from the settings defaults.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`Store::create_position`] returns.
+    pub async fn create_position_from_preset(
+        &self,
+        election_id: i64,
+        preset: &election_core::setup::PositionPreset,
+        title: &str,
+        scope: ElectionScope,
+    ) -> Result<i64, StoreError> {
+        let min_license_rank = match preset.min_license_level {
+            Some(name) => {
+                let row: Option<(i64,)> = sqlx::query_as(
+                    "SELECT rank FROM license_levels WHERE name = ? COLLATE NOCASE",
+                )
+                .bind(name)
+                .fetch_optional(&self.main_read)
+                .await?;
+                row.map(|(rank,)| rank)
+            }
+            None => None,
+        };
+        let (s1_seconds, s2_seconds) = self.default_stage_durations().await?;
+        let title = if title.trim().is_empty() {
+            preset.title
+        } else {
+            title
+        };
+        self.create_position(
+            election_id,
+            PositionInput {
+                title: title.to_owned(),
+                scope,
+                min_license_rank,
+                min_age: preset.min_age.map(i64::from),
+                max_age: preset.max_age.map(i64::from),
+                sex_rule: preset.sex_rule_code().to_owned(),
+                s1_seconds,
+                s2_seconds,
+            },
+        )
+        .await
+    }
+
+    /// Loads [`election_core::setup::COMMON_LICENSE_LEVELS`] into the managed list
+    /// when that list is empty (a fresh install), lowest first (decision 16). Does
+    /// nothing when the list already has entries, so renames, reordering and
+    /// removals made on the settings page are never undone. Returns how many levels
+    /// were added.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`Store::create_license_level`] returns.
+    pub async fn seed_common_license_levels(&self) -> Result<usize, StoreError> {
+        let (existing,): (i64,) = sqlx::query_as("SELECT count(*) FROM license_levels")
+            .fetch_one(&self.main_read)
+            .await?;
+        if existing > 0 {
+            return Ok(0);
+        }
+        for name in election_core::setup::COMMON_LICENSE_LEVELS {
+            self.create_license_level(name).await?;
+        }
+        Ok(election_core::setup::COMMON_LICENSE_LEVELS.len())
     }
 
     pub async fn nominees(&self, position_id: i64) -> Result<Vec<NomineeRecord>, StoreError> {

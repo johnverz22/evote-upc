@@ -162,10 +162,17 @@ pub fn state_json(snapshot: &LiveSnapshot) -> String {
         (Some(info), phase) if phase != PublicPhase::Waiting => json_string(&info.election),
         _ => "null".to_owned(),
     };
+    // The stage with its name, "Stage 1: Nomination". The number in `stage` stays.
+    let stage_label = match (&snapshot.info, state.stage, state.phase) {
+        (Some(info), Some(stage), phase) if phase != PublicPhase::Waiting => {
+            json_string(&info.stage_names.label_for(stage))
+        }
+        _ => "null".to_owned(),
+    };
     let result = visible_result(snapshot).map_or_else(|| "null".to_owned(), result_json);
     format!(
         "{{\"version\":{},\"phase\":\"{}\",\"election\":{election},\"position_title\":{title},\
-         \"scope\":{scope},\"stage\":{stage},\"remaining_ms\":{},\"ballot_delay_max_seconds\":{},\
+         \"scope\":{scope},\"stage\":{stage},\"stage_label\":{stage_label},\"remaining_ms\":{},\"ballot_delay_max_seconds\":{},\
          \"result\":{result}}}",
         state.version,
         phase_name(state.phase),
@@ -253,9 +260,14 @@ pub fn live_block(snapshot: &LiveSnapshot, ballot_link: bool) -> String {
         |info| (escape_html(&info.title), escape_html(&info.scope)),
     );
     let stage = match snapshot.state.stage {
-        Some(Stage::Two) => 2,
-        _ => 1,
+        Some(Stage::Two) => Stage::Two,
+        _ => Stage::One,
     };
+    let stage_label = snapshot.info.as_ref().map_or_else(
+        || election_core::setup::StageNames::defaults().label_for(stage),
+        |info| info.stage_names.label_for(stage),
+    );
+    let stage_label = escape_html(&stage_label);
     let mut out = format!(
         "<div id=\"session-live\" data-ballot=\"{}\" data-version=\"{}\" aria-live=\"polite\">",
         u8::from(ballot_link),
@@ -270,8 +282,8 @@ pub fn live_block(snapshot: &LiveSnapshot, ballot_link: bool) -> String {
         format!("<section data-phase=\"{name}\"{hidden}>{body}</section>")
     };
     let announcement = format!(
-        "<p><strong data-field=\"title\">{title}</strong>, stage \
-         <span data-field=\"stage\">{stage}</span></p>\
+        "<p><strong data-field=\"title\">{title}</strong>, \
+         <span data-field=\"stage_label\">{stage_label}</span></p>\
          <p>Who may vote: <span data-field=\"scope\">{scope}</span></p>"
     );
     out.push_str(&section("waiting", "<p>No position is open.</p>"));
@@ -375,7 +387,7 @@ mod tests {
         let mut stream = response.into_body().into_data_stream();
         let first = next_event(&mut stream).await;
         let waiting = "{\"version\":0,\"phase\":\"waiting\",\"election\":null,\"position_title\":null,\
-                       \"scope\":null,\"stage\":null,\"remaining_ms\":0,\"ballot_delay_max_seconds\":20,\"result\":null}";
+                       \"scope\":null,\"stage\":null,\"stage_label\":null,\"remaining_ms\":0,\"ballot_delay_max_seconds\":20,\"result\":null}";
         assert_eq!(first, waiting);
 
         let (status, polled) = fetch(&f, "/session/state").await;
@@ -395,7 +407,7 @@ mod tests {
         let (_, polled) = fetch(&f, "/session/state").await;
         assert_eq!(pushed, polled);
         let open = "{\"version\":1,\"phase\":\"open\",\"election\":\"Test\",\"position_title\":\"Position 0\",\
-                    \"scope\":\"All registered voters\",\"stage\":1,\"remaining_ms\":59000,\
+                    \"scope\":\"All registered voters\",\"stage\":1,\"stage_label\":\"Stage 1: Nomination\",\"remaining_ms\":59000,\
                     \"ballot_delay_max_seconds\":20,\"result\":null}";
         // The payload is an exact allow-list: nothing else (no R, turnout,
         // nominees or voter data) can be in it.

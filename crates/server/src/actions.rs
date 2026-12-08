@@ -99,16 +99,21 @@ pub(crate) async fn start_page(
     } else {
         String::new()
     };
+    let stage_label = match state.store.stage_names(election_id).await {
+        Ok(Some(names)) => names.label_for(stage),
+        Ok(None) => return not_found(),
+        Err(error) => return store_error_response(error, &console_href(election_id)),
+    };
     web::page(
         "Start a position",
         &format!(
-            "<h1>Start {}</h1><p>Stage {}. Voting opens at once for every unlocked voter.</p>{warning}\
+            "<h1>Start {}</h1><p>{}. Voting opens at once for every unlocked voter.</p>{warning}\
              <form method=post action=\"/operator/elections/{election_id}/positions/{position_id}/start\">\
              <label>Duration in seconds ({} to {}) \
              <input name=seconds type=number min={} max={} value=\"{seconds}\" required></label>\
              <button>Start</button></form><p><a href=\"{}\">Cancel</a></p>",
             escape_html(&position.title),
-            stage.number(),
+            escape_html(&stage_label),
             session::MIN_DURATION_SECONDS,
             session::MAX_DURATION_SECONDS,
             session::MIN_DURATION_SECONDS,

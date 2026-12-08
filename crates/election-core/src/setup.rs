@@ -7,17 +7,76 @@
 
 use thiserror::Error;
 
-use crate::domain::{Geography, PositionId, Scope, VoterAttributes, registered_voter_count};
+use crate::domain::{
+    Geography, PositionId, Scope, SexRule, VoterAttributes, registered_voter_count,
+};
+use crate::session::Stage;
 
-/// Titles offered as tick boxes in setup step 2, in display order. A ticked title
-/// is copied into an ordinary position that the operator can rename, so changing
-/// this list later affects no existing election.
-pub const COMMON_POSITIONS: [&str; 4] = [
-    "Presbyter",
-    "Secretary",
-    "Apostolic Men's Department President",
-    "Apostolic Men's Secretary",
+/// A common position and the requirements it seeds. A ticked preset is copied into
+/// an ordinary position that the operator can edit, so changing this list later
+/// affects no existing election. Every requirement is optional and advisory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PositionPreset {
+    pub title: &'static str,
+    /// Name of the minimum license level. It is looked up in the managed list when
+    /// the position is created and left blank when the name is not there.
+    pub min_license_level: Option<&'static str>,
+    pub min_age: Option<u32>,
+    pub max_age: Option<u32>,
+    pub sex: SexRule,
+}
+
+impl PositionPreset {
+    /// The code the store keeps for the sex requirement: `any`, `F` or `M`.
+    #[must_use]
+    pub fn sex_rule_code(&self) -> &'static str {
+        match self.sex {
+            SexRule::Any => "any",
+            SexRule::FemaleOnly => "F",
+            SexRule::MaleOnly => "M",
+        }
+    }
+}
+
+/// Presets offered as tick boxes in setup step 2, in display order. The license
+/// levels and ages are not supplied yet (`docs/ui-revision-plan.md`, section 4), so
+/// they stay empty and mean "no requirement"; only the sex rule of the two men's
+/// positions follows from their names.
+pub const COMMON_POSITIONS: [PositionPreset; 4] = [
+    PositionPreset {
+        title: "Presbyter",
+        min_license_level: None,
+        min_age: None,
+        max_age: None,
+        sex: SexRule::Any,
+    },
+    PositionPreset {
+        title: "Secretary",
+        min_license_level: None,
+        min_age: None,
+        max_age: None,
+        sex: SexRule::Any,
+    },
+    PositionPreset {
+        title: "Apostolic Men's Department President",
+        min_license_level: None,
+        min_age: None,
+        max_age: None,
+        sex: SexRule::MaleOnly,
+    },
+    PositionPreset {
+        title: "Apostolic Men's Secretary",
+        min_license_level: None,
+        min_age: None,
+        max_age: None,
+        sex: SexRule::MaleOnly,
+    },
 ];
+
+/// License levels loaded into the managed list when it is empty (a fresh install),
+/// lowest to highest (decision 16). The list is not supplied yet, so nothing is
+/// loaded; fill it in and the start-up seeding picks it up.
+pub const COMMON_LICENSE_LEVELS: &[&str] = &[];
 
 /// How an election's scope is named when a common title is prefilled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,6 +151,12 @@ pub struct StageNames {
     stage2: String,
 }
 
+impl Default for StageNames {
+    fn default() -> Self {
+        Self::defaults()
+    }
+}
+
 impl StageNames {
     /// Builds a validated pair.
     ///
@@ -122,6 +187,16 @@ impl StageNames {
     #[must_use]
     pub fn stage2(&self) -> &str {
         &self.stage2
+    }
+
+    /// The label of a stage, for example "Stage 2: Election". Every page that names
+    /// a stage uses this, so the number and the name always appear together.
+    #[must_use]
+    pub fn label_for(&self, stage: Stage) -> String {
+        match stage {
+            Stage::One => format!("Stage 1: {}", self.stage1),
+            Stage::Two => format!("Stage 2: {}", self.stage2),
+        }
     }
 
     /// The name shown with its number, for example "Stage 1: Nomination". A
@@ -318,12 +393,50 @@ mod tests {
     #[test]
     fn common_positions_are_unique_and_not_empty() {
         let mut seen = BTreeSet::new();
-        for title in COMMON_POSITIONS {
+        for preset in COMMON_POSITIONS {
+            let title = preset.title;
             assert!(!title.trim().is_empty());
             assert_eq!(title, title.trim());
             assert!(seen.insert(title.to_lowercase()), "duplicate {title}");
         }
         assert_eq!(seen.len(), COMMON_POSITIONS.len());
+    }
+
+    #[test]
+    fn preset_ages_are_not_inverted_and_levels_are_in_the_list() {
+        for preset in COMMON_POSITIONS {
+            if let (Some(min), Some(max)) = (preset.min_age, preset.max_age) {
+                assert!(min <= max, "{} has an inverted age range", preset.title);
+            }
+            if let Some(level) = preset.min_license_level {
+                assert!(
+                    COMMON_LICENSE_LEVELS
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(level)),
+                    "{} names a level that is not in the list: {level}",
+                    preset.title
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn common_license_levels_are_unique_trimmed_and_not_empty() {
+        let mut seen = BTreeSet::new();
+        for name in COMMON_LICENSE_LEVELS {
+            assert!(!name.trim().is_empty());
+            assert_eq!(*name, name.trim());
+            assert!(seen.insert(name.to_lowercase()), "duplicate {name}");
+        }
+    }
+
+    #[test]
+    fn preset_sex_rule_codes_match_the_store() {
+        let codes: Vec<&str> = COMMON_POSITIONS
+            .iter()
+            .map(PositionPreset::sex_rule_code)
+            .collect();
+        assert_eq!(codes, ["any", "any", "M", "M"]);
     }
 
     #[test]
