@@ -9,16 +9,16 @@ use axum::{
 use maud::{Markup, html};
 use store::{ElectionSummary, PositionRecord, Store};
 
-use crate::store_error_response;
+use crate::operator_error_response;
 use crate::ui::{self, ButtonKind, Field, Tone};
 
 const LIST: &str = "/operator/elections";
 
-async fn election(store: &Store, id: i64) -> Result<ElectionSummary, Response> {
+pub(crate) async fn election(store: &Store, id: i64) -> Result<ElectionSummary, Response> {
     store
         .elections()
         .await
-        .map_err(|error| store_error_response(error, LIST))?
+        .map_err(|error| operator_error_response(error, LIST))?
         .into_iter()
         .find(|e| e.id == id)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "No such election").into_response())
@@ -135,15 +135,15 @@ pub(crate) async fn positions_page(
     };
     let positions = match store.positions(election_id).await {
         Ok(rows) => rows,
-        Err(error) => return store_error_response(error, LIST),
+        Err(error) => return operator_error_response(error, LIST),
     };
     let levels = match store.roll_reference_data().await {
         Ok(refs) => refs.license_levels,
-        Err(error) => return store_error_response(error, LIST),
+        Err(error) => return operator_error_response(error, LIST),
     };
     let defaults = match store.default_stage_durations().await {
         Ok(defaults) => defaults,
-        Err(error) => return store_error_response(error, LIST),
+        Err(error) => return operator_error_response(error, LIST),
     };
     let ids: Vec<i64> = positions.iter().map(|p| p.id).collect();
     let base = format!("/operator/elections/{election_id}/positions");
@@ -203,11 +203,11 @@ pub(crate) async fn nominees_page(
     };
     let nominees = match store.nominees(position_id).await {
         Ok(rows) => rows,
-        Err(error) => return store_error_response(error, &back),
+        Err(error) => return operator_error_response(error, &back),
     };
     let voters = match store.eligible_roll_voters_for_position(position_id).await {
         Ok(rows) => rows,
-        Err(error) => return store_error_response(error, &back),
+        Err(error) => return operator_error_response(error, &back),
     };
     let base = format!("{back}/{position_id}");
     let rows: Vec<Vec<Markup>> = nominees

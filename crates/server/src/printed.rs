@@ -15,7 +15,7 @@ use election_core::session::Stage;
 use store::PrintPositionFacts;
 
 use crate::publish::parse_counts;
-use crate::{AppState, escape_html, store_error_response};
+use crate::{AppState, escape_html, operator_error_response};
 
 /// One published stage of a position on the printed page.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -212,15 +212,15 @@ pub(crate) async fn print_page(
     let source = match state.store.print_facts(election_id).await {
         Ok(Some(source)) => source,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(error) => return store_error_response(error, &back),
+        Err(error) => return operator_error_response(error, &back),
     };
     let election_key = match state.store.election_public_key(election_id).await {
         Ok(key) => key,
-        Err(error) => return store_error_response(error, &back),
+        Err(error) => return operator_error_response(error, &back),
     };
     let signing_hex = match state.store.signing_public_key_hex(election_id).await {
         Ok(hex) => hex,
-        Err(error) => return store_error_response(error, &back),
+        Err(error) => return operator_error_response(error, &back),
     };
     let election_fingerprint = election_key
         .as_deref()
@@ -232,7 +232,7 @@ pub(crate) async fn print_page(
         });
     let stage_names = match state.store.stage_names(election_id).await {
         Ok(names) => names.unwrap_or_default(),
-        Err(error) => return store_error_response(error, &back),
+        Err(error) => return operator_error_response(error, &back),
     };
     let facts = PrintFacts {
         election_name: source.election_name,

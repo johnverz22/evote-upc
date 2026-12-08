@@ -19,7 +19,7 @@ use serde::Deserialize;
 use store::{ElectionScope, ElectionSummary, LaunchData, PositionInput, PositionRecord};
 
 use crate::ui::{self, ButtonKind, Field, Step, Tone};
-use crate::{AppState, ElectionInput, election_scope, store_error_response};
+use crate::{AppState, ElectionInput, election_scope, operator_error_response};
 
 const LIST: &str = "/operator/elections";
 const STEPS: [(&str, &str); 6] = [
@@ -44,7 +44,7 @@ struct Setup {
 impl Setup {
     /// Redirects to the console once voting has opened.
     async fn load(state: &AppState, id: i64) -> Result<Self, Response> {
-        let fail = |error| store_error_response(error, LIST);
+        let fail = |error| operator_error_response(error, LIST);
         let election = state
             .store
             .elections()
@@ -169,7 +169,7 @@ pub(crate) async fn new_submit(
         .await
     {
         Ok(id) => Redirect::to(&step_url(id, "positions")).into_response(),
-        Err(error) => store_error_response(error, "/operator/elections/new"),
+        Err(error) => operator_error_response(error, "/operator/elections/new"),
     }
 }
 
@@ -199,7 +199,7 @@ pub(crate) async fn positions_page(State(state): State<AppState>, Path(id): Path
     };
     let positions = match state.store.positions(id).await {
         Ok(rows) => rows,
-        Err(error) => return store_error_response(error, LIST),
+        Err(error) => return operator_error_response(error, LIST),
     };
     let scope = event_scope(&setup.election.scope);
     let label = match &scope {
@@ -292,7 +292,7 @@ pub(crate) async fn move_submit(
     }
     let positions = match state.store.positions(id).await {
         Ok(rows) => rows,
-        Err(error) => return store_error_response(error, &back),
+        Err(error) => return operator_error_response(error, &back),
     };
     let mut ids: Vec<i64> = positions.iter().map(|p| p.id).collect();
     let Some(at) = ids.iter().position(|p| *p == form.position_id) else {
@@ -312,7 +312,7 @@ pub(crate) async fn move_submit(
     };
     match result {
         Ok(()) => Redirect::to(&back).into_response(),
-        Err(error) => store_error_response(error, &back),
+        Err(error) => operator_error_response(error, &back),
     }
 }
 
@@ -339,14 +339,14 @@ pub(crate) async fn positions_submit(
             .create_position_from_preset(id, preset, title, scope.clone())
             .await
         {
-            return store_error_response(error, &back);
+            return operator_error_response(error, &back);
         }
     }
     let custom = form.get("custom").map_or("", |title| title.trim());
     if !custom.is_empty() {
         let (s1_seconds, s2_seconds) = match state.store.default_stage_durations().await {
             Ok(durations) => durations,
-            Err(error) => return store_error_response(error, &back),
+            Err(error) => return operator_error_response(error, &back),
         };
         let input = PositionInput {
             title: custom.to_owned(),
@@ -359,7 +359,7 @@ pub(crate) async fn positions_submit(
             s2_seconds,
         };
         if let Err(error) = state.store.create_position(id, input).await {
-            return store_error_response(error, &back);
+            return operator_error_response(error, &back);
         }
     }
     Redirect::to(&back).into_response()
@@ -454,11 +454,11 @@ pub(crate) async fn requirements_page(
     }
     let positions = match state.store.positions(id).await {
         Ok(rows) => rows,
-        Err(error) => return store_error_response(error, LIST),
+        Err(error) => return operator_error_response(error, LIST),
     };
     let refs = match state.store.roll_reference_data().await {
         Ok(refs) => refs,
-        Err(error) => return store_error_response(error, LIST),
+        Err(error) => return operator_error_response(error, LIST),
     };
     let body = html! {
         p { "All requirements are optional and advisory. Save each position you change." }
@@ -550,7 +550,7 @@ pub(crate) async fn requirements_submit(
     }
     let positions = match state.store.positions(id).await {
         Ok(rows) => rows,
-        Err(error) => return store_error_response(error, &back),
+        Err(error) => return operator_error_response(error, &back),
     };
     let position_id = form.position_id;
     let input = match requirements_input(form, &positions) {
@@ -559,13 +559,13 @@ pub(crate) async fn requirements_submit(
     };
     match state.store.update_position(position_id, input).await {
         Ok(()) => Redirect::to(&back).into_response(),
-        Err(error) => store_error_response(error, &back),
+        Err(error) => operator_error_response(error, &back),
     }
 }
 
 // Step 4: voters.
 
-fn reception_card(id: i64, step: &str) -> Markup {
+pub(crate) fn reception_card(id: i64, step: &str) -> Markup {
     let text = |label, name, required| {
         ui::field(Field {
             label,
@@ -612,7 +612,7 @@ pub(crate) async fn voters_page(State(state): State<AppState>, Path(id): Path<i6
     }
     let voters = match state.store.roll_voters(id).await {
         Ok(rows) => rows,
-        Err(error) => return store_error_response(error, LIST),
+        Err(error) => return operator_error_response(error, LIST),
     };
     let districts: std::collections::BTreeSet<&str> =
         voters.iter().map(|v| v.district.as_str()).collect();
@@ -626,16 +626,7 @@ pub(crate) async fn voters_page(State(state): State<AppState>, Path(id): Path<i6
             ("Districts", html! { (districts.len()) }),
             ("Sections", html! { (sections.len()) }),
         ]))
-        p { a href="/operator/roll/template.xlsx" { "Download the Excel template" } }
-        (ui::card(Some("Upload a workbook"), html! {
-            form method="post" enctype="multipart/form-data"
-                action={ "/operator/elections/" (id) "/roll/import-xlsx/preview" } {
-                label { "Workbook" input type="file" name="file" accept=".xlsx" required; }
-                (ui::checkbox("Update license matches", "update_matches", false))
-                (ui::checkbox("Confirm new districts and sections", "confirm_new_references", false))
-                (ui::button("Preview workbook", ButtonKind::Primary))
-            }
-        }))
+        (crate::roll_route::workbook_card(id))
         (reception_card(id, "voters"))
         (next_link(id, "enrollment", if voters.is_empty() { "Skip for now" } else { "Continue" }))
     };
@@ -681,7 +672,7 @@ pub(crate) async fn enrollment_page(
     }
     let settings = match state.store.admin_settings().await {
         Ok(settings) => settings,
-        Err(error) => return store_error_response(error, LIST),
+        Err(error) => return operator_error_response(error, LIST),
     };
     let data = &setup.data;
     let approval = if settings.approve_enrollments {
@@ -724,7 +715,7 @@ pub(crate) async fn enrollment_submit(
     let back = step_url(id, "enrollment");
     match state.store.start_registration(id).await {
         Ok(()) => Redirect::to(&back).into_response(),
-        Err(error) => store_error_response(error, &back),
+        Err(error) => operator_error_response(error, &back),
     }
 }
 
@@ -803,15 +794,15 @@ pub(crate) async fn launch_page(State(state): State<AppState>, Path(id): Path<i6
     }
     let names = match state.store.stage_names(id).await {
         Ok(names) => names.unwrap_or_else(StageNames::defaults),
-        Err(error) => return store_error_response(error, LIST),
+        Err(error) => return operator_error_response(error, LIST),
     };
     let default_seconds = match state.store.default_stage_durations().await {
         Ok((s1, _)) => u32::try_from(s1).unwrap_or(60),
-        Err(error) => return store_error_response(error, LIST),
+        Err(error) => return operator_error_response(error, LIST),
     };
     let startup_ok = match state.controller.startup_status().await {
         Ok(status) => status.blocker().is_none(),
-        Err(error) => return store_error_response(error, LIST),
+        Err(error) => return operator_error_response(error, LIST),
     };
     let data = &setup.data;
     let seconds = data.common_stage_seconds.unwrap_or(default_seconds);
@@ -923,11 +914,11 @@ pub(crate) async fn launch_submit(
         .set_stage_names(id, &form.stage1_name, &form.stage2_name)
         .await
     {
-        return store_error_response(error, &back);
+        return operator_error_response(error, &back);
     }
     match state.store.set_all_stage_durations(id, form.seconds).await {
         Ok(()) => Redirect::to(&back).into_response(),
-        Err(error) => store_error_response(error, &back),
+        Err(error) => operator_error_response(error, &back),
     }
 }
 

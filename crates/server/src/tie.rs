@@ -33,7 +33,7 @@ use crate::keys::KeyLoadError;
 use crate::limits::SlidingWindowLimiter;
 use crate::publish::parse_counts;
 use crate::tally_route::LoopbackPeer;
-use crate::{AppState, escape_html, store_error_response, web};
+use crate::{AppState, escape_html, operator_error_response, web};
 
 /// What the signature covers besides the resolution.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -283,14 +283,14 @@ pub(crate) async fn page(
     match state.store.session_election_id(session_id).await {
         Ok(Some(id)) if id == election_id => {}
         Ok(_) => return refusal(StatusCode::NOT_FOUND, "Not found.", &console),
-        Err(error) => return store_error_response(error, &console),
+        Err(error) => return operator_error_response(error, &console),
     }
     let facts = match state.store.session_facts(session_id).await {
         Ok(facts) => facts,
         Err(StoreError::InvalidReference(reason)) => {
             return refusal(StatusCode::CONFLICT, &reason, &console);
         }
-        Err(error) => return store_error_response(error, &console),
+        Err(error) => return operator_error_response(error, &console),
     };
     if facts.stage != Stage::Two || facts.position_state != PositionState::Stage2Closed {
         return refusal(
@@ -301,7 +301,7 @@ pub(crate) async fn page(
     }
     let tally = match state.store.stored_tally(session_id).await {
         Ok(tally) => tally.filter(|tally| !tally.published),
-        Err(error) => return store_error_response(error, &console),
+        Err(error) => return operator_error_response(error, &console),
     };
     let (Some(tally), Some(registered)) = (tally, facts.registered_count) else {
         return refusal(
@@ -319,7 +319,7 @@ pub(crate) async fn page(
                 &console,
             );
         }
-        Err(error) => return store_error_response(error, &console),
+        Err(error) => return operator_error_response(error, &console),
     };
     let stage2 = match stage2_tally(&tally.counts_json, registered, &approved) {
         Ok(stage2) => stage2,
@@ -341,11 +341,11 @@ pub(crate) async fn page(
                 &console,
             );
         }
-        Err(error) => return store_error_response(error, &console),
+        Err(error) => return operator_error_response(error, &console),
     }
     let nominees = match state.store.nominees(facts.position_id).await {
         Ok(nominees) => nominees,
-        Err(error) => return store_error_response(error, &console),
+        Err(error) => return operator_error_response(error, &console),
     };
     let mut rows = String::new();
     for id in &tied {
@@ -391,7 +391,7 @@ pub(crate) async fn submit(
     match state.store.session_election_id(session_id).await {
         Ok(Some(id)) if id == election_id => {}
         Ok(_) => return refusal(StatusCode::NOT_FOUND, "Not found.", &console),
-        Err(error) => return store_error_response(error, &console),
+        Err(error) => return operator_error_response(error, &console),
     }
     if passphrase.is_empty() {
         return refusal(StatusCode::BAD_REQUEST, "Type the key passphrase.", &back);
@@ -419,7 +419,7 @@ pub(crate) async fn submit(
     .await
     {
         Ok(()) => Redirect::to(&console).into_response(),
-        Err(ApproveError::Store(error)) => store_error_response(error, &console),
+        Err(ApproveError::Store(error)) => operator_error_response(error, &console),
         Err(ApproveError::Locked(wait)) => {
             let mut response = refusal(
                 StatusCode::TOO_MANY_REQUESTS,

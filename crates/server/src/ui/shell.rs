@@ -3,6 +3,8 @@
 use axum::response::Html;
 use maud::{Markup, html};
 
+use store::ElectionSummary;
+
 use crate::web;
 
 /// The top bar section a page belongs to.
@@ -63,6 +65,23 @@ impl<'a> Shell<'a> {
             breadcrumbs: &[],
             actions: None,
         }
+    }
+}
+
+impl<'a> Shell<'a> {
+    /// A page inside one election: the election tab row with `current` marked.
+    pub(crate) fn for_election(
+        title: &'a str,
+        election: &'a ElectionSummary,
+        current: Tab,
+    ) -> Self {
+        let mut shell = Self::new(title, Section::Elections);
+        shell.election = Some(ElectionNav {
+            id: election.id,
+            status: &election.status,
+            current,
+        });
+        shell
     }
 }
 

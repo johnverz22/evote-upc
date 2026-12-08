@@ -31,7 +31,7 @@ use crate::keys::{KeyLoadError, load_signing_key, parse_public_key_hex};
 use crate::limits::SlidingWindowLimiter;
 use crate::publish::parse_counts;
 use crate::tally_route::LoopbackPeer;
-use crate::{AppState, escape_html, store_error_response, web};
+use crate::{AppState, escape_html, operator_error_response, web};
 
 pub(crate) const PASSPHRASE_LIMIT_KEY: &str = "key-passphrase";
 
@@ -377,14 +377,14 @@ pub(crate) async fn page(
     match state.store.session_election_id(session_id).await {
         Ok(Some(id)) if id == election_id => {}
         Ok(_) => return refusal(StatusCode::NOT_FOUND, "Not found.", &console),
-        Err(error) => return store_error_response(error, &console),
+        Err(error) => return operator_error_response(error, &console),
     }
     let facts = match state.store.session_facts(session_id).await {
         Ok(facts) => facts,
         Err(StoreError::InvalidReference(reason)) => {
             return refusal(StatusCode::CONFLICT, &reason, &console);
         }
-        Err(error) => return store_error_response(error, &console),
+        Err(error) => return operator_error_response(error, &console),
     };
     if facts.stage != Stage::One
         || facts.position_state != election_core::rules::PositionState::Top3Review
@@ -398,7 +398,7 @@ pub(crate) async fn page(
     let (Some(tally), Some(registered)) = (
         match state.store.stored_tally(session_id).await {
             Ok(tally) => tally.filter(|tally| tally.published),
-            Err(error) => return store_error_response(error, &console),
+            Err(error) => return operator_error_response(error, &console),
         },
         facts.registered_count,
     ) else {
@@ -410,7 +410,7 @@ pub(crate) async fn page(
     };
     let nominees = match state.store.nominees(facts.position_id).await {
         Ok(nominees) => nominees,
-        Err(error) => return store_error_response(error, &console),
+        Err(error) => return operator_error_response(error, &console),
     };
     let proposal = match parse_counts(&tally.counts_json)
         .map_err(|error| ApproveError::BadTally(error.to_string()))
@@ -492,7 +492,7 @@ pub(crate) async fn submit(
     match state.store.session_election_id(session_id).await {
         Ok(Some(id)) if id == election_id => {}
         Ok(_) => return refusal(StatusCode::NOT_FOUND, "Not found.", &console),
-        Err(error) => return store_error_response(error, &console),
+        Err(error) => return operator_error_response(error, &console),
     }
     if passphrase.is_empty() {
         return refusal(StatusCode::BAD_REQUEST, "Type the key passphrase.", &back);
@@ -516,7 +516,7 @@ pub(crate) async fn submit(
     .await
     {
         Ok(()) => Redirect::to(&console).into_response(),
-        Err(ApproveError::Store(error)) => store_error_response(error, &console),
+        Err(ApproveError::Store(error)) => operator_error_response(error, &console),
         Err(ApproveError::Locked(wait)) => {
             let mut response = refusal(
                 StatusCode::TOO_MANY_REQUESTS,

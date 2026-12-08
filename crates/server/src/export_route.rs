@@ -10,7 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use crate::{AppState, live::json_string, store_error_response};
+use crate::{AppState, live::json_string, operator_error_response};
 
 /// The actor recorded for export entries.
 const ACTOR: &str = "operator";
@@ -51,12 +51,12 @@ pub(crate) async fn evidence_json(
     match state.store.session_election_id(session_id).await {
         Ok(Some(id)) if id == election_id => {}
         Ok(_) => return not_found(),
-        Err(error) => return store_error_response(error, &back),
+        Err(error) => return operator_error_response(error, &back),
     }
     let tally = match state.store.stored_tally(session_id).await {
         Ok(Some(tally)) => tally,
         Ok(None) => return not_found(),
-        Err(error) => return store_error_response(error, &back),
+        Err(error) => return operator_error_response(error, &back),
     };
     // The export entry is written before the bytes leave.
     if let Err(error) = state
@@ -64,7 +64,7 @@ pub(crate) async fn evidence_json(
         .record_export(ACTOR, "evidence_exported", &format!("session={session_id}"))
         .await
     {
-        return store_error_response(error, &back);
+        return operator_error_response(error, &back);
     }
     attachment(
         &format!("evidence-session-{session_id}.json"),
@@ -79,7 +79,7 @@ pub(crate) async fn chain_json(State(state): State<AppState>) -> Response {
     let back = "/operator/audit";
     let before = match state.store.audit_entries().await {
         Ok(entries) => entries,
-        Err(error) => return store_error_response(error, back),
+        Err(error) => return operator_error_response(error, back),
     };
     let head = before.last().map_or_else(
         || election_core::audit::GENESIS_HASH.to_owned(),
@@ -95,11 +95,11 @@ pub(crate) async fn chain_json(State(state): State<AppState>) -> Response {
         )
         .await
     {
-        return store_error_response(error, back);
+        return operator_error_response(error, back);
     }
     let entries = match state.store.audit_entries().await {
         Ok(entries) => entries,
-        Err(error) => return store_error_response(error, back),
+        Err(error) => return operator_error_response(error, back),
     };
     let mut out = String::from("[");
     for (index, entry) in entries.iter().enumerate() {

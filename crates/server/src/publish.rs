@@ -18,7 +18,7 @@ use election_core::session::Stage;
 use serde::Deserialize;
 use store::{PublishCheck, PublishDecision, PublishResult, Store, StoreError};
 
-use crate::{AppState, escape_html, require_reason, store_error_response, web};
+use crate::{AppState, escape_html, operator_error_response, require_reason, web};
 
 /// Why a session could not be published.
 #[derive(Debug, thiserror::Error)]
@@ -227,7 +227,7 @@ pub(crate) async fn publish_submit(
             )
                 .into_response();
         }
-        Err(error) => return store_error_response(error, &console),
+        Err(error) => return operator_error_response(error, &console),
     }
     let reason = match require_reason(&form.reason) {
         Ok(reason) => reason,
@@ -278,7 +278,7 @@ pub(crate) async fn publish_submit(
             )
                 .into_response()
         }
-        Err(PublishError::Store(error)) => store_error_response(error, &console),
+        Err(PublishError::Store(error)) => operator_error_response(error, &console),
         Err(error @ (PublishError::BadTally(_) | PublishError::Rule(_))) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             web::page(

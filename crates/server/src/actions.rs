@@ -19,7 +19,7 @@ use store::PositionRecord;
 
 use crate::controller::ControllerError;
 use crate::session::AuthenticatedOperator;
-use crate::{AppState, escape_html, require_reason, store_error_response, web};
+use crate::{AppState, escape_html, operator_error_response, require_reason, web};
 
 fn console_href(election_id: i64) -> String {
     format!("/operator/elections/{election_id}/console")
@@ -29,7 +29,7 @@ fn console_href(election_id: i64) -> String {
 fn refusal(error: ControllerError, election_id: i64) -> Response {
     let back = console_href(election_id);
     match error {
-        ControllerError::Store(error) => store_error_response(error, &back),
+        ControllerError::Store(error) => operator_error_response(error, &back),
         other => (
             StatusCode::CONFLICT,
             Html(format!(
@@ -52,7 +52,7 @@ async fn position_of(
 ) -> Result<Option<PositionRecord>, Response> {
     match state.store.positions(election_id).await {
         Ok(rows) => Ok(rows.into_iter().find(|p| p.id == position_id)),
-        Err(error) => Err(store_error_response(error, &console_href(election_id))),
+        Err(error) => Err(operator_error_response(error, &console_href(election_id))),
     }
 }
 
@@ -102,7 +102,7 @@ pub(crate) async fn start_page(
     let stage_label = match state.store.stage_names(election_id).await {
         Ok(Some(names)) => names.label_for(stage),
         Ok(None) => return not_found(),
-        Err(error) => return store_error_response(error, &console_href(election_id)),
+        Err(error) => return operator_error_response(error, &console_href(election_id)),
     };
     web::page(
         "Start a position",
@@ -226,7 +226,7 @@ async fn suspended_session(
         Ok(found) => Ok(found.filter(|s| {
             s.id == session_id && s.election_id == election_id && s.suspended_at.is_some()
         })),
-        Err(error) => Err(store_error_response(error, &console_href(election_id))),
+        Err(error) => Err(operator_error_response(error, &console_href(election_id))),
     }
 }
 

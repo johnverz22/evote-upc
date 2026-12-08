@@ -17,7 +17,7 @@ use election_core::rules::PositionState;
 
 use crate::controller::{PublicPhase, SessionController};
 use crate::startup::GateRefusal;
-use crate::{escape_html, store_error_response, web};
+use crate::{escape_html, operator_error_response, web};
 
 const AUDIT_ROWS: u32 = 10;
 const BACK: &str = "/operator/elections";
@@ -304,7 +304,7 @@ pub(crate) async fn page(
             ),
         )
         .into_response(),
-        Err(error) => store_error_response(error, BACK),
+        Err(error) => operator_error_response(error, BACK),
     }
 }
 
@@ -315,7 +315,7 @@ pub(crate) async fn live(
     match live_html(&controller, election_id).await {
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Ok(Some(body)) => Html(body).into_response(),
-        Err(error) => store_error_response(error, BACK),
+        Err(error) => operator_error_response(error, BACK),
     }
 }
 

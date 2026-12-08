@@ -18,7 +18,7 @@ use election_core::session::Stage;
 use store::{PublishedResult, TallyOverviewRow};
 
 use crate::publish::parse_counts;
-use crate::{AppState, escape_html, store_error_response, web};
+use crate::{AppState, escape_html, operator_error_response, web};
 
 /// One published position session, ready to show.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -407,22 +407,22 @@ pub(crate) async fn results_overview(
     let back = format!("/operator/elections/{election_id}/console");
     let elections = match state.store.elections().await {
         Ok(elections) => elections,
-        Err(error) => return store_error_response(error, &back),
+        Err(error) => return operator_error_response(error, &back),
     };
     if !elections.iter().any(|e| e.id == election_id) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let rows = match state.store.tally_overview(election_id).await {
         Ok(rows) => rows,
-        Err(error) => return store_error_response(error, &back),
+        Err(error) => return operator_error_response(error, &back),
     };
     let positions = match state.store.positions(election_id).await {
         Ok(positions) => positions,
-        Err(error) => return store_error_response(error, &back),
+        Err(error) => return operator_error_response(error, &back),
     };
     let names = match state.store.stage_names(election_id).await {
         Ok(names) => names.unwrap_or_default(),
-        Err(error) => return store_error_response(error, &back),
+        Err(error) => return operator_error_response(error, &back),
     };
     let state_of = |position_id: i64| {
         positions

@@ -26,7 +26,7 @@ use zeroize::Zeroizing;
 
 use crate::keys::KeyLoadError;
 use crate::tally::{TallyError, TallyOutcome, run_tally};
-use crate::{AppState, escape_html, store_error_response, web};
+use crate::{AppState, escape_html, operator_error_response, web};
 
 /// Passes only a request whose peer address is a loopback address.
 ///
@@ -84,7 +84,7 @@ pub(crate) async fn tally_page(
     let back = console_href(election_id);
     let stored = match state.store.stored_tally(session_id).await {
         Ok(stored) => stored,
-        Err(error) => return store_error_response(error, &back),
+        Err(error) => return operator_error_response(error, &back),
     };
     let body = if let Some(tally) = stored {
         let status = if tally.published {
@@ -198,7 +198,7 @@ fn error_response(error: TallyError, election_id: i64, session_id: i64) -> Respo
     let message = error.to_string();
     match error {
         TallyError::Store(store_error) => {
-            store_error_response(store_error, &console_href(election_id))
+            operator_error_response(store_error, &console_href(election_id))
         }
         TallyError::Locked(wait) => {
             let mut response = refusal(StatusCode::TOO_MANY_REQUESTS, &message, &back);

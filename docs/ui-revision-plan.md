@@ -1,6 +1,6 @@
 # UI revision plan
 
-Status: all decisions confirmed 2026-12-07 (section 2); the answers to the earlier open questions are recorded in section 7; phases 1, 2 and 3A done, phase 3B code complete, not yet run; phase 3 and phase 4 batch 1 written, tests not yet run (items 1 to 5 done; item 6 is built but the preset values are still to be supplied).
+Status: all decisions confirmed 2026-12-07 (section 2); the answers to the earlier open questions are recorded in section 7; phases 1, 2 and 3A done, phase 3B code complete, not yet run; phase 3 and phase 4 batches 1 to 4 written, tests not yet run (items 1 to 5 done; item 6 is built but the preset values are still to be supplied). Next: phase 4 batch 5.
 
 This plan covers four requested changes and a new color palette:
 
@@ -233,6 +233,8 @@ New module `crates/server/src/ui/` using `maud` (decision 3) (or a small `web-ui
 Navigation: a top bar with Elections, Settings, Start-up checks and Audit log. On narrow screens it collapses into a disclosure menu (`<details>`, or a small script served from `/assets`). Inside an election, a tab row: Setup (only while the election is `draft` or `registration`, and first), Console, Positions, Roll, Registration, Corrections, Results, Print. The current page is marked with `aria-current`.
 
 ### Phase 4: migrate operator pages in batches
+
+Batch 4 (roll and enrollment pages) built, not compiled or tested: `crates/server/src/roll_route.rs` renders the Roll tab (counts, reception form, workbook and CSV import, exports), the import preview and result, the reference data page, the corrections queue and the enrollments list, all inside the operator shell with the election tab row. The wizard's voters step now shares `workbook_card` and `reception_card` with the Roll tab. Operator error pages (`operator_error_response`, `operator_message_response` in `lib.rs`) replace the bare `<p>...Back</a>` fragment for every operator module and for the key-import result pages; voter routes keep `store_error_response`. Form actions, field names and button labels that the e2e specs use are unchanged. No new CSS classes were used, so `app.css` does not need regenerating. Differences: the XLSX commit still asks for the same workbook again (the server keeps no upload); the commit form is hidden when the preview has no new or changed rows; the corrections page keeps the old wording of the post-opening warning.
 
 Batch 3 (positions and nominees) built, not tested: `crates/server/src/positions_route.rs`. Reordering is by Move up and Move down buttons instead of the typed ID list, and the edit form picks the license level by name.
 

@@ -10,7 +10,7 @@ use axum::{
 use serde::Deserialize;
 use store::AuditStatus;
 
-use crate::{AppState, escape_html, store_error_response, web};
+use crate::{AppState, escape_html, operator_error_response, web};
 
 /// Rows per page.
 const PAGE: u32 = 50;
@@ -55,7 +55,7 @@ pub(crate) async fn audit_page(
         state.store.audit_actions(),
     ) {
         Ok(parts) => parts,
-        Err(error) => return store_error_response(error, back),
+        Err(error) => return operator_error_response(error, back),
     };
 
     let mut options = String::from("<option value=\"\">all actions</option>");

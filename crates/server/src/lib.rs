@@ -43,6 +43,7 @@ pub mod restore;
 pub mod results;
 #[cfg(test)]
 mod results_checkpoint;
+mod roll_route;
 #[cfg(test)]
 mod secrecy_tests;
 mod session;
@@ -328,7 +329,7 @@ fn router(state: AppState) -> Router {
         )
         .route(
             "/operator/elections/{id}/corrections",
-            get(corrections_page),
+            get(roll_route::corrections_page),
         )
         .route(
             "/operator/elections/{id}/corrections/{correction_id}/approve",
@@ -340,14 +341,14 @@ fn router(state: AppState) -> Router {
         )
         .route(
             "/operator/elections/{id}/roll",
-            get(reception_form).post(add_voter),
+            get(roll_route::roll_page).post(add_voter),
         )
         .route("/operator/elections/{id}/roll.csv", get(export_csv))
         .route("/operator/elections/{id}/roll.xlsx", get(export_excel))
         .route("/operator/roll/template.xlsx", get(excel_template))
         .route(
             "/operator/roll/references",
-            get(reference_page).post(edit_reference),
+            get(roll_route::reference_page).post(edit_reference),
         )
         .route(
             "/operator/elections/{id}/roll/import-preview",
@@ -367,7 +368,7 @@ fn router(state: AppState) -> Router {
         )
         .route(
             "/operator/elections/{id}/enrollments",
-            get(voter_web::enrollments_page),
+            get(roll_route::enrollments_page),
         )
         .route(
             "/operator/elections/{id}/enrollments/{device_id}/approve",
@@ -739,14 +740,11 @@ async fn create_election(State(store): State<Store>, Form(input): Form<ElectionI
             [(header::LOCATION, "/operator/elections")],
         )
             .into_response(),
-        Err(error) => (
+        Err(error) => operator_message_response(
             StatusCode::BAD_REQUEST,
-            Html(format!(
-                "<p>{}</p><a href=\"/operator/elections\">Back</a>",
-                escape_html(&error.to_string())
-            )),
-        )
-            .into_response(),
+            &error.to_string(),
+            "/operator/elections",
+        ),
     }
 }
 
@@ -761,7 +759,7 @@ struct SettingsForm {
 async fn settings_page(State(store): State<Store>) -> Response {
     let s = match store.admin_settings().await {
         Ok(s) => s,
-        Err(error) => return store_error_response(error, "/operator/elections"),
+        Err(error) => return operator_error_response(error, "/operator/elections"),
     };
     let s1 = s.s1_default_seconds.to_string();
     let s2 = s.s2_default_seconds.to_string();
@@ -824,11 +822,11 @@ async fn update_settings(
         Ok(()) => {
             // Publish the new delay to every open page.
             if let Err(error) = controller.refresh_ballot_delay().await {
-                return store_error_response(error, "/operator/settings");
+                return operator_error_response(error, "/operator/settings");
             }
             Redirect::to("/operator/settings").into_response()
         }
-        Err(error) => store_error_response(error, "/operator/settings"),
+        Err(error) => operator_error_response(error, "/operator/settings"),
     }
 }
 
@@ -877,7 +875,7 @@ async fn open_election(
             Redirect::to(&format!("/operator/elections/{id}/console")).into_response()
         }
         Ok(_) => Redirect::to("/operator/elections").into_response(),
-        Err(error) => store_error_response(error, "/operator/elections"),
+        Err(error) => operator_error_response(error, "/operator/elections"),
     }
 }
 
@@ -892,61 +890,8 @@ async fn close_election(
     };
     match state.store.close_election(id, reason).await {
         Ok(()) => Redirect::to("/operator/elections").into_response(),
-        Err(error) => store_error_response(error, "/operator/elections"),
+        Err(error) => operator_error_response(error, "/operator/elections"),
     }
-}
-
-async fn corrections_page(State(store): State<Store>, Path(election_id): Path<i64>) -> Response {
-    let back = "/operator/elections";
-    let corrections = match store.corrections(election_id).await {
-        Ok(rows) => rows,
-        Err(error) => return store_error_response(error, back),
-    };
-    let rows = corrections
-        .iter()
-        .map(|c| {
-            let risk = if c.high_risk {
-                " <strong>HIGH RISK</strong>"
-            } else {
-                ""
-            };
-            let warning = if c.post_opening_r_warning {
-                " <em>Post-opening warning: approving a district or section change updates the voter record but does not change R.</em>"
-            } else {
-                ""
-            };
-            let actions = if c.status == "pending" {
-                format!(
-                    "<form method=post action=\"/operator/elections/{election_id}/corrections/{}/approve\">\
-                     <input name=reason placeholder=\"Reason to approve\" required>\
-                     <button>Approve</button></form>\
-                     <form method=post action=\"/operator/elections/{election_id}/corrections/{}/reject\">\
-                     <input name=reason placeholder=\"Reason to reject\" required>\
-                     <button>Reject</button></form>",
-                    c.id, c.id
-                )
-            } else {
-                format!(
-                    "<span>{} ({})</span>",
-                    escape_html(&c.status),
-                    escape_html(c.decided_at.as_deref().unwrap_or(""))
-                )
-            };
-            format!(
-                "<li><strong>{}</strong> — {} : \"{}\" → \"{}\"{risk}{warning} {actions}</li>",
-                escape_html(&c.voter_name),
-                escape_html(&c.field),
-                escape_html(c.old_value.as_deref().unwrap_or("")),
-                escape_html(c.new_value.as_deref().unwrap_or("")),
-            )
-        })
-        .collect::<String>();
-    let body = format!(
-        "<h1>Corrections queue</h1>\
-         <p><a href=\"/operator/elections\">Elections</a></p>\
-         <ul>{rows}</ul>"
-    );
-    web::page("Corrections queue", &body).into_response()
 }
 
 async fn approve_correction(
@@ -965,7 +910,7 @@ async fn approve_correction(
         .await
     {
         Ok(()) => Redirect::to(&next).into_response(),
-        Err(error) => store_error_response(error, &next),
+        Err(error) => operator_error_response(error, &next),
     }
 }
 
@@ -985,7 +930,7 @@ async fn reject_correction(
         .await
     {
         Ok(()) => Redirect::to(&next).into_response(),
-        Err(error) => store_error_response(error, &next),
+        Err(error) => operator_error_response(error, &next),
     }
 }
 
@@ -1004,14 +949,11 @@ async fn import_public_key(
     let key_bytes = match keys::parse_public_key_hex(&form.public_key_hex) {
         Ok(k) => k,
         Err(error) => {
-            return (
+            return operator_message_response(
                 StatusCode::BAD_REQUEST,
-                Html(format!(
-                    "<p>{}</p><a href=\"/operator/elections\">Back</a>",
-                    escape_html(&error.to_string())
-                )),
-            )
-                .into_response();
+                &error.to_string(),
+                &key_back(id, form.setup.as_deref()),
+            );
         }
     };
     let actual_fp = election_core::audit::sha256_hex(&key_bytes);
@@ -1022,15 +964,15 @@ async fn import_public_key(
         .filter(|s| !s.is_empty())
         && !expected.eq_ignore_ascii_case(&actual_fp)
     {
-        return (
+        return operator_message_response(
             StatusCode::BAD_REQUEST,
-            Html("<p>Public key fingerprint does not match.</p><a href=\"/operator/elections\">Back</a>"),
-        )
-            .into_response();
+            "Public key fingerprint does not match.",
+            &key_back(id, form.setup.as_deref()),
+        );
     }
     match store.import_election_public_key(id, &key_bytes).await {
         Ok(_) => Redirect::to(&key_back(id, form.setup.as_deref())).into_response(),
-        Err(error) => store_error_response(error, &key_back(id, form.setup.as_deref())),
+        Err(error) => operator_error_response(error, &key_back(id, form.setup.as_deref())),
     }
 }
 
@@ -1050,24 +992,17 @@ fn key_back(id: i64, setup: Option<&str>) -> String {
 }
 
 fn key_imported_page(what: &str, fingerprint: &str, back: &str) -> Response {
-    Html(format!(
-        "<p>{} imported. Fingerprint: <code>{}</code></p><a href=\"{}\">Back</a>",
-        escape_html(what),
-        escape_html(fingerprint),
-        escape_html(back)
-    ))
-    .into_response()
+    let body = maud::html! {
+        (ui::alert(ui::Tone::Success, &format!("{what} imported.")))
+        (ui::definition_list(&[("Fingerprint", maud::html! { code { (fingerprint) } })]))
+        p { (ui::link_button("Back", back)) }
+    };
+    let shell = ui::Shell::new("Key imported", ui::Section::Elections);
+    ui::operator_shell(shell, body).into_response()
 }
 
-fn bad_key_response(error: &anyhow::Error) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Html(format!(
-            "<p>{}</p><a href=\"/operator/elections\">Back</a>",
-            escape_html(&error.to_string())
-        )),
-    )
-        .into_response()
+fn bad_key_response(error: &anyhow::Error, back: &str) -> Response {
+    operator_message_response(StatusCode::BAD_REQUEST, &error.to_string(), back)
 }
 
 /// Imports `signing.pub` once per election (M7 decision 6). Public material
@@ -1079,7 +1014,7 @@ async fn import_signing_key(
 ) -> Response {
     let key_bytes = match keys::parse_public_key_hex(form.value.trim()) {
         Ok(k) => k,
-        Err(error) => return bad_key_response(&error),
+        Err(error) => return bad_key_response(&error, &key_back(id, form.setup.as_deref())),
     };
     match store.import_signing_public_key(id, &key_bytes).await {
         Ok(fingerprint) => key_imported_page(
@@ -1087,7 +1022,7 @@ async fn import_signing_key(
             &fingerprint,
             &key_back(id, form.setup.as_deref()),
         ),
-        Err(error) => store_error_response(error, &key_back(id, form.setup.as_deref())),
+        Err(error) => operator_error_response(error, &key_back(id, form.setup.as_deref())),
     }
 }
 
@@ -1099,7 +1034,7 @@ async fn import_backup_recipient(
 ) -> Response {
     let recipient = match keys::parse_backup_recipient(form.value.trim()) {
         Ok(r) => r,
-        Err(error) => return bad_key_response(&error),
+        Err(error) => return bad_key_response(&error, &key_back(id, form.setup.as_deref())),
     };
     match store.import_backup_recipient(id, &recipient).await {
         Ok(fingerprint) => key_imported_page(
@@ -1107,7 +1042,7 @@ async fn import_backup_recipient(
             &fingerprint,
             &key_back(id, form.setup.as_deref()),
         ),
-        Err(error) => store_error_response(error, &key_back(id, form.setup.as_deref())),
+        Err(error) => operator_error_response(error, &key_back(id, form.setup.as_deref())),
     }
 }
 
@@ -1141,8 +1076,8 @@ struct PositionForm {
     s2_seconds: i64,
 }
 
-pub(crate) fn store_error_response(error: StoreError, back_href: &str) -> Response {
-    let status = match error {
+fn store_error_status(error: &StoreError) -> StatusCode {
+    match error {
         StoreError::Busy => StatusCode::SERVICE_UNAVAILABLE,
         StoreError::PositionSessionStarted
         | StoreError::ElectionState
@@ -1169,9 +1104,13 @@ pub(crate) fn store_error_response(error: StoreError, back_href: &str) -> Respon
         | StoreError::SessionRule(_)
         | StoreError::NoNominees => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
+    }
+}
+
+/// The plain error page, for voter-facing routes.
+pub(crate) fn store_error_response(error: StoreError, back_href: &str) -> Response {
     (
-        status,
+        store_error_status(&error),
         Html(format!(
             "<p>{}</p><a href=\"{}\">Back</a>",
             escape_html(&error.to_string()),
@@ -1179,6 +1118,25 @@ pub(crate) fn store_error_response(error: StoreError, back_href: &str) -> Respon
         )),
     )
         .into_response()
+}
+
+/// The error page for operator routes: inside the operator shell, with the
+/// message in an alert and a way back. Same status codes as the plain page.
+pub(crate) fn operator_error_response(error: StoreError, back_href: &str) -> Response {
+    operator_message_response(store_error_status(&error), &error.to_string(), back_href)
+}
+
+pub(crate) fn operator_message_response(
+    status: StatusCode,
+    message: &str,
+    back_href: &str,
+) -> Response {
+    let body = maud::html! {
+        (ui::alert(ui::Tone::Error, message))
+        p { (ui::link_button("Back", back_href)) }
+    };
+    let shell = ui::Shell::new("Could not complete that", ui::Section::Elections);
+    (status, ui::operator_shell(shell, body)).into_response()
 }
 
 fn parse_id_list(raw: &str) -> Result<Vec<i64>, ()> {
@@ -1240,7 +1198,7 @@ async fn create_position(
     };
     match store.create_position(election_id, input).await {
         Ok(_) => Redirect::to(&back).into_response(),
-        Err(error) => store_error_response(error, &back),
+        Err(error) => operator_error_response(error, &back),
     }
 }
 
@@ -1256,7 +1214,7 @@ async fn update_position(
     };
     match store.update_position(position_id, input).await {
         Ok(()) => Redirect::to(&back).into_response(),
-        Err(error) => store_error_response(error, &back),
+        Err(error) => operator_error_response(error, &back),
     }
 }
 
@@ -1271,7 +1229,7 @@ async fn reorder_positions(
     };
     match store.reorder_positions(election_id, ids).await {
         Ok(()) => Redirect::to(&back).into_response(),
-        Err(error) => store_error_response(error, &back),
+        Err(error) => operator_error_response(error, &back),
     }
 }
 
@@ -1299,7 +1257,7 @@ async fn add_roll_nominee(
         .await
     {
         Ok(_) => Redirect::to(&back).into_response(),
-        Err(error) => store_error_response(error, &back),
+        Err(error) => operator_error_response(error, &back),
     }
 }
 
@@ -1319,7 +1277,7 @@ async fn add_outside_nominee(
         .await
     {
         Ok(_) => Redirect::to(&back).into_response(),
-        Err(error) => store_error_response(error, &back),
+        Err(error) => operator_error_response(error, &back),
     }
 }
 
@@ -1330,7 +1288,7 @@ async fn remove_nominee(
     let back = format!("/operator/elections/{election_id}/positions/{position_id}/nominees");
     match store.remove_nominee(nominee_id).await {
         Ok(()) => Redirect::to(&back).into_response(),
-        Err(error) => store_error_response(error, &back),
+        Err(error) => operator_error_response(error, &back),
     }
 }
 
@@ -1341,7 +1299,7 @@ async fn mark_position_ready(
     let back = format!("/operator/elections/{election_id}/positions/{position_id}/nominees");
     match store.mark_position_ready(position_id).await {
         Ok(()) => Redirect::to(&back).into_response(),
-        Err(error) => store_error_response(error, &back),
+        Err(error) => operator_error_response(error, &back),
     }
 }
 
@@ -1370,28 +1328,6 @@ impl From<ReceptionInput> for Voter {
     }
 }
 
-async fn reception_form(Path(id): Path<i64>) -> Html<String> {
-    Html(format!(
-        "<!doctype html><html><meta charset=utf-8><title>Reception roll</title><h1>Reception form</h1><form method=post action=\"/operator/elections/{id}/roll\">\
-    <label>First name <input name=first_name required></label><label>Middle name <input name=middle_name></label>\
-    <label>Last name <input name=last_name required></label><label>License number <input name=license_number required></label>\
-    <label>Birth date <input name=birth_date type=date required></label><label>Sex <select name=sex required><option value=M>M</option><option value=F>F</option></select></label>\
-    <label>District <input name=district required></label><label>Section <input name=section required></label>\
-    <label>License level <input name=license_level></label><button>Add voter</button></form>\
-    <h2>Import CSV</h2><form method=post action=\"/operator/elections/{id}/roll/import-preview\">\
-    <label>CSV data<textarea name=csv required></textarea></label>\
-    <label><input type=checkbox name=update_matches value=true>Update license matches</label>\
-    <label><input type=checkbox name=confirm_new_references value=true>Confirm new districts and sections</label>\
-    <button>Preview import</button></form>\
-    <h2>Import Excel workbook</h2><form method=post enctype=multipart/form-data action=\"/operator/elections/{id}/roll/import-xlsx/preview\">\
-    <label>Workbook <input type=file name=file accept=\".xlsx\" required></label>\
-    <label><input type=checkbox name=update_matches value=true>Update license matches</label>\
-    <label><input type=checkbox name=confirm_new_references value=true>Confirm new districts and sections</label>\
-    <button>Preview workbook</button></form>\
-    <p><a href=\"/operator/elections/{id}/roll.csv\">Export CSV</a> · <a href=\"/operator/elections/{id}/roll.xlsx\">Export Excel</a></p></html>"
-    ))
-}
-
 async fn add_voter(
     State(store): State<Store>,
     Path(id): Path<i64>,
@@ -1404,14 +1340,11 @@ async fn add_voter(
     };
     match store.add_roll_voter(id, input.into()).await {
         Ok(()) => (StatusCode::SEE_OTHER, [(header::LOCATION, next)]).into_response(),
-        Err(error) => (
+        Err(error) => operator_message_response(
             StatusCode::BAD_REQUEST,
-            Html(format!(
-                "<p>Could not add voter: {}</p><a href=\"/operator/elections/{id}/roll\">Back</a>",
-                escape_html(&error.to_string())
-            )),
-        )
-            .into_response(),
+            &format!("Could not add voter: {error}"),
+            &next,
+        ),
     }
 }
 
@@ -1477,24 +1410,6 @@ async fn excel_template() -> Response {
     }
 }
 
-async fn reference_page(State(store): State<Store>) -> Response {
-    match store.roll_reference_data().await {
-        Ok(data) => Html(format!("<h1>Roll reference data</h1><p>Districts: {}</p><p>Sections: {}</p><p>License levels: {}</p>\
-            <form method=post><input type=hidden name=action value=district><label>District <input name=name required></label><button>Add district</button></form>\
-            <form method=post><input type=hidden name=action value=section><label>District <input name=district required></label><label>Section <input name=name required></label><button>Add section</button></form>\
-            <form method=post><input type=hidden name=action value=level><label>License level <input name=name required></label><button>Add level</button></form>\
-            <form method=post><input type=hidden name=action value=remove_level><label>Remove license level <input name=name required></label><button>Remove level</button></form>\
-            <form method=post><input type=hidden name=action value=rename_district><label>Current district <input name=old_name required></label><label>New district <input name=name required></label><button>Rename</button></form>\
-            <form method=post><input type=hidden name=action value=rename_section><label>District <input name=district required></label><label>Current section <input name=old_name required></label><label>New section <input name=name required></label><button>Rename</button></form>\
-            <form method=post><input type=hidden name=action value=rename_level><label>Current level <input name=old_name required></label><label>New level <input name=name required></label><button>Rename</button></form>\
-            <form method=post><input type=hidden name=action value=reorder_levels><label>License levels, lowest to highest (comma-separated) <input name=levels required></label><button>Save order</button></form>\
-            <a href=\"/operator/roll/template.xlsx\">Download Excel template</a>",
-            escape_html(&data.districts.join(", ")), escape_html(&data.sections.iter().map(|(district, section)| format!("{district}/{section}")).collect::<Vec<_>>().join(", ")),
-            escape_html(&data.license_levels.join(", ")))).into_response(),
-        Err(error) => (StatusCode::BAD_REQUEST, escape_html(&error.to_string())).into_response(),
-    }
-}
-
 async fn edit_reference(State(store): State<Store>, Form(input): Form<ReferenceInput>) -> Response {
     let name = input.name.as_deref().unwrap_or_default();
     let old_name = input.old_name.as_deref().unwrap_or_default();
@@ -1533,7 +1448,13 @@ async fn edit_reference(State(store): State<Store>, Form(input): Form<ReferenceI
                 )
                 .await
         }
-        _ => return (StatusCode::BAD_REQUEST, "unknown reference action").into_response(),
+        _ => {
+            return operator_message_response(
+                StatusCode::BAD_REQUEST,
+                "Unknown reference action.",
+                "/operator/roll/references",
+            );
+        }
     };
     match result {
         Ok(()) => (
@@ -1541,15 +1462,65 @@ async fn edit_reference(State(store): State<Store>, Form(input): Form<ReferenceI
             [(header::LOCATION, "/operator/roll/references")],
         )
             .into_response(),
-        Err(error) => (
+        Err(error) => operator_message_response(
             StatusCode::BAD_REQUEST,
-            Html(format!(
-                "<p>{}</p><a href=\"/operator/roll/references\">Back</a>",
-                escape_html(&error.to_string())
-            )),
-        )
-            .into_response(),
+            &error.to_string(),
+            "/operator/roll/references",
+        ),
     }
+}
+
+/// Where the import pages send the operator back to.
+fn roll_back(id: i64) -> String {
+    format!("/operator/elections/{id}/roll")
+}
+
+/// Parses the CSV and classifies its rows against the current roll.
+async fn csv_preview(
+    store: &Store,
+    id: i64,
+    input: &ImportInput,
+) -> Result<Vec<roll::PreviewRow>, Response> {
+    let back = roll_back(id);
+    let rows = roll::read_csv(&input.csv).map_err(|error| {
+        operator_message_response(
+            StatusCode::BAD_REQUEST,
+            &format!("CSV could not be read: {error:?}"),
+            &back,
+        )
+    })?;
+    classify_rows(
+        store,
+        id,
+        rows,
+        input.update_matches(),
+        input.confirm_new_references(),
+    )
+    .await
+    .map_err(|error| operator_message_response(StatusCode::BAD_REQUEST, &error, &back))
+}
+
+/// Parses the workbook upload and classifies its rows.
+async fn workbook_preview(
+    store: &Store,
+    id: i64,
+    multipart: &mut Multipart,
+) -> Result<(Vec<roll::PreviewRow>, bool, bool), Response> {
+    let back = roll_back(id);
+    let (bytes, update_matches, confirm_new_references) = read_excel_upload(multipart)
+        .await
+        .map_err(|error| operator_message_response(StatusCode::BAD_REQUEST, &error, &back))?;
+    let rows = roll::read_excel(&bytes).map_err(|error| {
+        operator_message_response(
+            StatusCode::BAD_REQUEST,
+            &format!("Workbook could not be read: {error:?}"),
+            &back,
+        )
+    })?;
+    let preview = classify_rows(store, id, rows, update_matches, confirm_new_references)
+        .await
+        .map_err(|error| operator_message_response(StatusCode::BAD_REQUEST, &error, &back))?;
+    Ok((preview, update_matches, confirm_new_references))
 }
 
 async fn import_preview(
@@ -1557,52 +1528,24 @@ async fn import_preview(
     Path(id): Path<i64>,
     Form(input): Form<ImportInput>,
 ) -> Response {
-    let rows = match roll::read_csv(&input.csv) {
-        Ok(rows) => rows,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Html(format!("<p>CSV could not be read: {error:?}</p>")),
-            )
-                .into_response();
+    let election = match positions_route::election(&store, id).await {
+        Ok(election) => election,
+        Err(response) => return response,
+    };
+    let preview = match csv_preview(&store, id, &input).await {
+        Ok(preview) => preview,
+        Err(response) => return response,
+    };
+    let commit = maud::html! {
+        form method="post" action={ "/operator/elections/" (id) "/roll/import-commit" } {
+            textarea name="csv" hidden { (input.csv) }
+            input type="hidden" name="update_matches" value=(input.update_matches());
+            input type="hidden" name="confirm_new_references"
+                value=(input.confirm_new_references());
+            (ui::button("Commit valid rows atomically", ui::ButtonKind::Primary))
         }
     };
-    let current = match store.roll_voters(id).await {
-        Ok(rows) => rows,
-        Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
-    };
-    let existing = ExistingRoll::from_iter(
-        current
-            .into_iter()
-            .map(|v| (roll::normalize_license(&v.license_number), v)),
-    );
-    let mut references = match store.roll_reference_data().await {
-        Ok(data) => data,
-        Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
-    };
-    add_confirmed_references(&mut references, &rows, input.confirm_new_references());
-    let preview = preview_import(rows, &existing, &references, input.update_matches());
-    let counts = [
-        RowStatus::New,
-        RowStatus::Changed,
-        RowStatus::Unchanged,
-        RowStatus::Rejected,
-    ]
-    .map(|status| preview.iter().filter(|row| row.status == status).count());
-    let mut html = format!(
-        "<h1>Import preview</h1><p>New: {}; changed: {}; unchanged: {}; rejected: {}</p><table><tr><th>Row</th><th>Status</th><th>Reason</th></tr>",
-        counts[0], counts[1], counts[2], counts[3]
-    );
-    for row in preview {
-        html.push_str(&format!(
-            "<tr><td>{}</td><td>{:?}</td><td>{}</td></tr>",
-            row.source_row,
-            row.status,
-            escape_html(&row.reasons.join("; "))
-        ));
-    }
-    html.push_str(&format!("</table><form method=post action=\"/operator/elections/{id}/roll/import-commit\"><textarea hidden name=csv>{}</textarea><input type=hidden name=update_matches value={}><input type=hidden name=confirm_new_references value={}><button>Commit valid rows atomically</button></form>", escape_html(&input.csv), input.update_matches(), input.confirm_new_references()));
-    Html(html).into_response()
+    roll_route::preview_page(&election, &preview, commit)
 }
 
 async fn import_commit(
@@ -1610,47 +1553,18 @@ async fn import_commit(
     Path(id): Path<i64>,
     Form(input): Form<ImportInput>,
 ) -> Response {
-    let rows = match roll::read_csv(&input.csv) {
-        Ok(rows) => rows,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("CSV could not be read: {error:?}"),
-            )
-                .into_response();
-        }
+    let preview = match csv_preview(&store, id, &input).await {
+        Ok(preview) => preview,
+        Err(response) => return response,
     };
-    let current = match store.roll_voters(id).await {
-        Ok(rows) => rows,
-        Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
-    };
-    let existing = ExistingRoll::from_iter(
-        current
-            .into_iter()
-            .map(|v| (roll::normalize_license(&v.license_number), v)),
-    );
-    let mut references = match store.roll_reference_data().await {
-        Ok(data) => data,
-        Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
-    };
-    add_confirmed_references(&mut references, &rows, input.confirm_new_references());
-    let preview = preview_import(rows, &existing, &references, input.update_matches());
-    let valid: Vec<Voter> = preview
-        .into_iter()
-        .filter(|row| matches!(row.status, RowStatus::New | RowStatus::Changed))
-        .map(|row| row.voter)
-        .collect();
-    if valid.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            "There are no new or changed valid rows to commit.",
-        )
-            .into_response();
-    }
-    match store.commit_roll(id, valid, input.update_matches(), input.confirm_new_references()).await {
-        Ok((new, changed)) => Html(format!("<p>Import committed atomically: {new} new, {changed} updated.</p><a href=\"/operator/elections/{id}/roll\">Return</a>")).into_response(),
-        Err(error) => (StatusCode::BAD_REQUEST, escape_html(&error.to_string())).into_response(),
-    }
+    commit_preview(
+        &store,
+        id,
+        preview,
+        input.update_matches(),
+        input.confirm_new_references(),
+    )
+    .await
 }
 
 async fn import_excel_preview(
@@ -1658,29 +1572,26 @@ async fn import_excel_preview(
     Path(id): Path<i64>,
     mut multipart: Multipart,
 ) -> Response {
-    let (bytes, update_matches, confirm_new_references) =
-        match read_excel_upload(&mut multipart).await {
+    let election = match positions_route::election(&store, id).await {
+        Ok(election) => election,
+        Err(response) => return response,
+    };
+    let (preview, update_matches, confirm_new_references) =
+        match workbook_preview(&store, id, &mut multipart).await {
             Ok(value) => value,
-            Err(error) => return (StatusCode::BAD_REQUEST, escape_html(&error)).into_response(),
+            Err(response) => return response,
         };
-    let rows = match roll::read_excel(&bytes) {
-        Ok(rows) => rows,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("Workbook could not be read: {error:?}"),
-            )
-                .into_response();
+    let commit = maud::html! {
+        p { "Select the same workbook again to commit the previewed valid rows." }
+        form method="post" enctype="multipart/form-data"
+            action={ "/operator/elections/" (id) "/roll/import-xlsx/commit" } {
+            input type="file" name="file" accept=".xlsx" required;
+            input type="hidden" name="update_matches" value=(update_matches);
+            input type="hidden" name="confirm_new_references" value=(confirm_new_references);
+            (ui::button("Commit valid rows atomically", ui::ButtonKind::Primary))
         }
     };
-    let preview =
-        match classify_rows(&store, id, rows, update_matches, confirm_new_references).await {
-            Ok(preview) => preview,
-            Err(error) => return (StatusCode::BAD_REQUEST, escape_html(&error)).into_response(),
-        };
-    let mut html = render_preview_rows(&preview);
-    html.push_str(&format!("<p>Select the same workbook again to commit the previewed valid rows.</p><form method=post enctype=multipart/form-data action=\"/operator/elections/{id}/roll/import-xlsx/commit\"><input type=file name=file accept=\".xlsx\" required><input type=hidden name=update_matches value={update_matches}><input type=hidden name=confirm_new_references value={confirm_new_references}><button>Commit valid rows atomically</button></form>"));
-    Html(html).into_response()
+    roll_route::preview_page(&election, &preview, commit)
 }
 
 async fn import_excel_commit(
@@ -1688,25 +1599,10 @@ async fn import_excel_commit(
     Path(id): Path<i64>,
     mut multipart: Multipart,
 ) -> Response {
-    let (bytes, update_matches, confirm_new_references) =
-        match read_excel_upload(&mut multipart).await {
+    let (preview, update_matches, confirm_new_references) =
+        match workbook_preview(&store, id, &mut multipart).await {
             Ok(value) => value,
-            Err(error) => return (StatusCode::BAD_REQUEST, escape_html(&error)).into_response(),
-        };
-    let rows = match roll::read_excel(&bytes) {
-        Ok(rows) => rows,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("Workbook could not be read: {error:?}"),
-            )
-                .into_response();
-        }
-    };
-    let preview =
-        match classify_rows(&store, id, rows, update_matches, confirm_new_references).await {
-            Ok(preview) => preview,
-            Err(error) => return (StatusCode::BAD_REQUEST, escape_html(&error)).into_response(),
+            Err(response) => return response,
         };
     commit_preview(&store, id, preview, update_matches, confirm_new_references).await
 }
@@ -1778,30 +1674,6 @@ async fn classify_rows(
     Ok(preview_import(rows, &existing, &references, update_matches))
 }
 
-fn render_preview_rows(preview: &[roll::PreviewRow]) -> String {
-    let counts = [
-        RowStatus::New,
-        RowStatus::Changed,
-        RowStatus::Unchanged,
-        RowStatus::Rejected,
-    ]
-    .map(|status| preview.iter().filter(|row| row.status == status).count());
-    let mut html = format!(
-        "<h1>Import preview</h1><p>New: {}; changed: {}; unchanged: {}; rejected: {}</p><table><tr><th>Row</th><th>Status</th><th>Reason</th></tr>",
-        counts[0], counts[1], counts[2], counts[3]
-    );
-    for row in preview {
-        html.push_str(&format!(
-            "<tr><td>{}</td><td>{:?}</td><td>{}</td></tr>",
-            row.source_row,
-            row.status,
-            escape_html(&row.reasons.join("; "))
-        ));
-    }
-    html.push_str("</table>");
-    html
-}
-
 async fn commit_preview(
     store: &Store,
     election_id: i64,
@@ -1809,21 +1681,29 @@ async fn commit_preview(
     update_matches: bool,
     confirm_new_references: bool,
 ) -> Response {
+    let back = roll_back(election_id);
     let valid: Vec<Voter> = preview
         .into_iter()
         .filter(|row| matches!(row.status, RowStatus::New | RowStatus::Changed))
         .map(|row| row.voter)
         .collect();
     if valid.is_empty() {
-        return (
+        return operator_message_response(
             StatusCode::BAD_REQUEST,
             "There are no new or changed valid rows to commit.",
-        )
-            .into_response();
+            &back,
+        );
     }
-    match store.commit_roll(election_id, valid, update_matches, confirm_new_references).await {
-        Ok((new, changed)) => Html(format!("<p>Import committed atomically: {new} new, {changed} updated.</p><a href=\"/operator/elections/{election_id}/roll\">Return</a> | <a href=\"/operator/elections/{election_id}/setup/voters\">Back to setup</a>")).into_response(),
-        Err(error) => (StatusCode::BAD_REQUEST, escape_html(&error.to_string())).into_response(),
+    let election = match positions_route::election(store, election_id).await {
+        Ok(election) => election,
+        Err(response) => return response,
+    };
+    match store
+        .commit_roll(election_id, valid, update_matches, confirm_new_references)
+        .await
+    {
+        Ok((new, changed)) => roll_route::import_done_page(&election, new, changed),
+        Err(error) => operator_message_response(StatusCode::BAD_REQUEST, &error.to_string(), &back),
     }
 }
 

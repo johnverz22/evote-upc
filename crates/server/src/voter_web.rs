@@ -26,7 +26,7 @@ use crate::{
         PIN_BUSY_RETRY_AFTER, PinHashBusy, UnlockOutcome, VOTER_COOKIE, authenticate_device,
         device_label, now_unix_secs, set_cookie, unlock_attempt,
     },
-    escape_html, store_error_response, web,
+    escape_html, operator_error_response, store_error_response, web,
 };
 
 const MATCH_ERROR_MSG: &str =
@@ -1238,75 +1238,6 @@ fn decode_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
 // Operator enrollment list & device actions (M4.7)
 // ---------------------------------------------------------------------------
 
-pub(crate) async fn enrollments_page(
-    State(state): State<AppState>,
-    Path(election_id): Path<i64>,
-) -> Response {
-    let summary = match state.store.list_enrollments(election_id).await {
-        Ok(s) => s,
-        Err(err) => return store_error_response(err, "/operator/elections"),
-    };
-
-    let mut rows_html = String::new();
-    for row in &summary.rows {
-        let display_status = if row.status != "revoked" && row.locked_at.is_some() {
-            "locked"
-        } else {
-            row.status.as_str()
-        };
-        let mut actions = String::new();
-        if row.status == "pending_approval" {
-            actions.push_str(&format!(
-                "<form method=\"post\" action=\"/operator/elections/{election_id}/enrollments/{}/approve\">\
-                 <input type=\"hidden\" name=\"csrf\" value=\"{{{{csrf}}}}\">\
-                 <button type=\"submit\">Approve</button></form> ",
-                row.device_id
-            ));
-        }
-        if row.status != "revoked" && row.locked_at.is_some() {
-            actions.push_str(&format!(
-                "<form method=\"post\" action=\"/operator/elections/{election_id}/enrollments/{}/clear-lockout\">\
-                 <input type=\"hidden\" name=\"csrf\" value=\"{{{{csrf}}}}\">\
-                 <button type=\"submit\">Clear lockout</button></form> ",
-                row.device_id
-            ));
-        }
-        if row.status != "revoked" {
-            actions.push_str(&format!(
-                "<form method=\"post\" action=\"/operator/elections/{election_id}/enrollments/{}/revoke\">\
-                 <input type=\"hidden\" name=\"csrf\" value=\"{{{{csrf}}}}\">\
-                 <input type=\"text\" name=\"reason\" placeholder=\"Reason\" required>\
-                 <button type=\"submit\">Revoke</button></form>",
-                row.device_id
-            ));
-        } else if let Some(reason) = &row.revoked_reason {
-            actions.push_str(&format!("Revoked: {}", escape_html(reason)));
-        }
-        rows_html.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{actions}</td></tr>",
-            escape_html(&row.enrolled_at),
-            escape_html(&row.label),
-            escape_html(&row.voter_name),
-            escape_html(&row.section),
-            escape_html(display_status),
-            row.failed_attempts,
-        ));
-    }
-
-    web::page(
-        "Enrollments",
-        &format!(
-            "<h1>Enrollments</h1>\
-             <p>Enrolled: {} / {}</p>\
-             <table><thead><tr><th>Enrolled</th><th>Device</th><th>Voter</th><th>Section</th><th>Status</th><th>Failed PINs</th><th>Actions</th></tr></thead>\
-             <tbody>{rows_html}</tbody></table>\
-             <p><a href=\"/operator/elections\">Back to elections</a></p>",
-            summary.enrolled_count, summary.roll_count
-        ),
-    )
-    .into_response()
-}
-
 pub(crate) async fn approve_enrollment(
     State(state): State<AppState>,
     Path((election_id, device_id)): Path<(i64, i64)>,
@@ -1314,7 +1245,7 @@ pub(crate) async fn approve_enrollment(
     let back = format!("/operator/elections/{election_id}/enrollments");
     match state.store.approve_device(device_id).await {
         Ok(()) => Redirect::to(&back).into_response(),
-        Err(err) => store_error_response(err, &back),
+        Err(err) => operator_error_response(err, &back),
     }
 }
 
@@ -1331,7 +1262,7 @@ pub(crate) async fn revoke_enrollment(
     let back = format!("/operator/elections/{election_id}/enrollments");
     match state.store.revoke_device(device_id, &form.reason).await {
         Ok(()) => Redirect::to(&back).into_response(),
-        Err(err) => store_error_response(err, &back),
+        Err(err) => operator_error_response(err, &back),
     }
 }
 
@@ -1342,7 +1273,7 @@ pub(crate) async fn clear_enrollment_lockout(
     let back = format!("/operator/elections/{election_id}/enrollments");
     match state.store.clear_device_lockout(device_id).await {
         Ok(()) => Redirect::to(&back).into_response(),
-        Err(err) => store_error_response(err, &back),
+        Err(err) => operator_error_response(err, &back),
     }
 }
 

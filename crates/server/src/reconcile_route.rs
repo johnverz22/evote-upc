@@ -18,7 +18,7 @@ use election_core::reconcile::{R1, R2, R3, R4, R4Reason};
 use serde::Deserialize;
 use store::SpoolState;
 
-use crate::{AppState, escape_html, require_reason, store_error_response, web};
+use crate::{AppState, escape_html, operator_error_response, require_reason, web};
 
 /// The spool state R2 uses. The page only displays it (`rerun` false, nothing
 /// is written); **Run again**, an acknowledgement and the tally re-run the
@@ -55,7 +55,7 @@ async fn belongs(state: &AppState, election_id: i64, session_id: i64) -> Result<
     match state.store.session_election_id(session_id).await {
         Ok(Some(id)) if id == election_id => Ok(()),
         Ok(_) => Err(not_found()),
-        Err(error) => Err(store_error_response(error, &console_href(election_id))),
+        Err(error) => Err(operator_error_response(error, &console_href(election_id))),
     }
 }
 
@@ -78,25 +78,25 @@ pub(crate) async fn page(
     let back = console_href(election_id);
     let spool = match spool_state(&state, session_id, false).await {
         Ok(spool) => spool,
-        Err(error) => return store_error_response(error, &back),
+        Err(error) => return operator_error_response(error, &back),
     };
     let report = match state.store.reconciliation_report(session_id, spool).await {
         Ok(report) => report,
-        Err(error) => return store_error_response(error, &back),
+        Err(error) => return operator_error_response(error, &back),
     };
     let result = &report.result;
     let flags = result.audit_counts().1;
     let acknowledged = if flags > 0 {
         match state.store.r4_acknowledged(session_id, flags).await {
             Ok(value) => value,
-            Err(error) => return store_error_response(error, &back),
+            Err(error) => return operator_error_response(error, &back),
         }
     } else {
         false
     };
     let notes = match state.store.r5_notes(session_id).await {
         Ok(notes) => notes,
-        Err(error) => return store_error_response(error, &back),
+        Err(error) => return operator_error_response(error, &back),
     };
 
     let r1 = match result.r1 {
@@ -229,11 +229,11 @@ pub(crate) async fn run(
     }
     let spool = match spool_state(&state, session_id, true).await {
         Ok(spool) => spool,
-        Err(error) => return store_error_response(error, &console_href(election_id)),
+        Err(error) => return operator_error_response(error, &console_href(election_id)),
     };
     match state.store.reconcile_session(session_id, spool).await {
         Ok(_) => Redirect::to(&href(election_id, session_id)).into_response(),
-        Err(error) => store_error_response(error, &console_href(election_id)),
+        Err(error) => operator_error_response(error, &console_href(election_id)),
     }
 }
 
@@ -257,7 +257,7 @@ pub(crate) async fn acknowledge(
     };
     let spool = match spool_state(&state, session_id, true).await {
         Ok(spool) => spool,
-        Err(error) => return store_error_response(error, &href(election_id, session_id)),
+        Err(error) => return operator_error_response(error, &href(election_id, session_id)),
     };
     match state
         .store
@@ -265,7 +265,7 @@ pub(crate) async fn acknowledge(
         .await
     {
         Ok(_) => Redirect::to(&href(election_id, session_id)).into_response(),
-        Err(error) => store_error_response(error, &href(election_id, session_id)),
+        Err(error) => operator_error_response(error, &href(election_id, session_id)),
     }
 }
 
@@ -289,7 +289,7 @@ pub(crate) async fn note(
         .await
     {
         Ok(()) => Redirect::to(&href(election_id, session_id)).into_response(),
-        Err(error) => store_error_response(error, &href(election_id, session_id)),
+        Err(error) => operator_error_response(error, &href(election_id, session_id)),
     }
 }
 
