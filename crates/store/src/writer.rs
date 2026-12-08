@@ -166,6 +166,10 @@ enum Command {
         seconds: u32,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
+    RemovePosition {
+        position_id: i64,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
     FinishBallots {
         position_session_id: i64,
         reply: oneshot::Sender<Result<BallotTotals, StoreError>>,
@@ -631,6 +635,10 @@ impl WriterHandle {
         })
         .await
     }
+    pub(crate) async fn remove_position(&self, position_id: i64) -> Result<(), StoreError> {
+        self.reference_command(|reply| Command::RemovePosition { position_id, reply })
+            .await
+    }
     pub(crate) async fn record_participation(
         &self,
         entries: Vec<ParticipationEntry>,
@@ -1011,6 +1019,10 @@ async fn run(mut conn: SqliteConnection, mut side: BallotSide, mut rx: mpsc::Rec
                 reply,
             } => {
                 let result = set_all_stage_durations(&mut conn, election_id, seconds).await;
+                let _ = reply.send(result);
+            }
+            Command::RemovePosition { position_id, reply } => {
+                let result = remove_position(&mut conn, position_id).await;
                 let _ = reply.send(result);
             }
             Command::RecordParticipation { entries, reply } => {
@@ -3456,6 +3468,44 @@ async fn set_all_stage_durations(
         "operator",
         "stage_durations_set",
         &format!("election_id={election_id}; seconds={seconds}; positions_changed={changing}"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn remove_position(conn: &mut SqliteConnection, position_id: i64) -> Result<(), StoreError> {
+    let mut tx = conn.begin().await?;
+    let row: Option<(i64, String, String, i64)> = sqlx::query_as(
+        "SELECT e.id, e.status, p.title,
+                EXISTS(SELECT 1 FROM position_sessions ps WHERE ps.position_id = p.id)
+         FROM positions p JOIN elections e ON e.id = p.election_id WHERE p.id = ?",
+    )
+    .bind(position_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((election_id, status, title, has_session)) = row else {
+        return Err(StoreError::PositionState);
+    };
+    if has_session != 0 {
+        return Err(StoreError::PositionSessionStarted);
+    }
+    if !matches!(status.as_str(), "draft" | "registration") {
+        return Err(StoreError::ElectionState);
+    }
+    sqlx::query("DELETE FROM nominees WHERE position_id = ?")
+        .bind(position_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM positions WHERE id = ?")
+        .bind(position_id)
+        .execute(&mut *tx)
+        .await?;
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "position_removed",
+        &format!("election_id={election_id}; position_id={position_id}; title={title}"),
     )
     .await?;
     tx.commit().await?;

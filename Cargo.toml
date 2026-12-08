@@ -27,6 +27,8 @@ hmac = "0.12"
 maud = "0.27"
 crypto_box = { version = "0.9", features = ["seal"] }
 proptest = "1"
+# Setup wizard QR code, drawn server-side as SVG (UI plan decision 15).
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rpassword = "7"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }

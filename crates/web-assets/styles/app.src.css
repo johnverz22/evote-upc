@@ -276,6 +276,16 @@
   .table-wrap { overflow-x: auto; }
   .pager { display: flex; gap: 1rem; margin: 1rem 0; }
 
+  /* Setup wizard. */
+  .stepper ol { display: flex; flex-wrap: wrap; gap: 0.25rem 1.25rem; padding-inline-start: 1.25rem; }
+  .stepper li[aria-current="step"] { font-weight: 800; text-decoration: underline; text-decoration-thickness: 3px; }
+  .step-done { @apply text-ok; font-size: 0.85rem; }
+  .option-list { display: grid; gap: 1rem; }
+  @media (min-width: 48em) { .option-list { grid-template-columns: 1fr 1fr; } }
+  .checklist { padding: 0; list-style: none; }
+  .checklist li { margin: 0.5rem 0; }
+  .qr svg { max-width: 100%; height: auto; background: #fff; }
+
   /* Audit viewer banner (M7.6-B): a text word plus a class, never colour alone. */
   .audit-ok { @apply border-ok bg-ok-bg rounded-ui; border-width: 2px; border-style: solid; padding: 0.75rem; }
   .audit-broken { @apply border-error bg-error-bg rounded-ui; border-width: 4px; border-style: solid; padding: 0.75rem; font-weight: bold; }

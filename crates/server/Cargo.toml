@@ -18,6 +18,7 @@ futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 maud.workspace = true
+qrcode.workspace = true
 roll.workspace = true
 rpassword.workspace = true
 serde.workspace = true

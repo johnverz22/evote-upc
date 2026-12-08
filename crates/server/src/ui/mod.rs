@@ -2,8 +2,7 @@
 //!
 //! One function per component, each with one set of classes (styled in
 //! `web-assets/styles/app.src.css`). `maud` escapes all text and attribute
-//! values. `stepper`, `option_list`, `checklist` and `qr_code` are built with
-//! the setup wizard (phase 4 batch 2).
+//! values.
 
 // Pages move to these components in batches; remove once phase 4 is done.
 #![allow(dead_code)]

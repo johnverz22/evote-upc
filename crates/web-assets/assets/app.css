@@ -688,6 +688,42 @@
     gap: 1rem;
     margin: 1rem 0;
   }
+  .stepper ol {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 1.25rem;
+    padding-inline-start: 1.25rem;
+  }
+  .stepper li[aria-current="step"] {
+    font-weight: 800;
+    text-decoration: underline;
+    text-decoration-thickness: 3px;
+  }
+  .step-done {
+    color: var(--ok);
+    font-size: 0.85rem;
+  }
+  .option-list {
+    display: grid;
+    gap: 1rem;
+  }
+  @media (min-width: 48em) {
+    .option-list {
+      grid-template-columns: 1fr 1fr;
+    }
+  }
+  .checklist {
+    padding: 0;
+    list-style: none;
+  }
+  .checklist li {
+    margin: 0.5rem 0;
+  }
+  .qr svg {
+    max-width: 100%;
+    height: auto;
+    background: #fff;
+  }
   .audit-ok {
     border-radius: var(--radius);
     border-color: var(--ok);

@@ -1,7 +1,8 @@
 //! Content components. Post forms must be written `form method="post"` with
 //! `method` first, because the CSRF middleware finds them by that text.
 
-use maud::{Markup, html};
+use maud::{Markup, PreEscaped, html};
+use qrcode::QrCode;
 
 pub(crate) fn card(heading: Option<&str>, content: Markup) -> Markup {
     html! {
@@ -260,6 +261,102 @@ pub(crate) fn pager(newer: Option<&str>, older: Option<&str>) -> Markup {
             @if let Some(href) = older {
                 a href=(href) { "Older" }
             }
+        }
+    }
+}
+
+/// One entry of the setup wizard header. No `href` means not reachable yet.
+pub(crate) struct Step {
+    pub label: String,
+    pub href: Option<String>,
+    pub done: bool,
+    pub current: bool,
+}
+
+pub(crate) fn stepper(steps: &[Step]) -> Markup {
+    html! {
+        nav.stepper aria-label="Setup steps" {
+            ol {
+                @for step in steps {
+                    li aria-current=[step.current.then_some("step")] {
+                        @if let Some(href) = &step.href {
+                            a href=(href) { (step.label) }
+                        } @else {
+                            span { (step.label) " (locked)" }
+                        }
+                        @if step.done {
+                            span.step-done { " \u{2713} done" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A tick box with an editable text beside it.
+pub(crate) struct PickOption {
+    pub name: String,
+    pub label: String,
+    pub text_name: String,
+    pub text: String,
+}
+
+pub(crate) fn option_list(options: &[PickOption]) -> Markup {
+    html! {
+        div.option-list {
+            @for option in options {
+                div.option {
+                    (checkbox(&option.label, &option.name, false))
+                    input name=(option.text_name) value=(option.text)
+                        aria-label={ "Title for " (option.label) };
+                }
+            }
+        }
+    }
+}
+
+/// One thing still to do, with the place that fixes it.
+pub(crate) struct CheckItem<'a> {
+    pub text: &'a str,
+    pub href: String,
+}
+
+pub(crate) fn checklist(missing: &[CheckItem<'_>]) -> Markup {
+    html! {
+        @if missing.is_empty() {
+            p { (status_badge("Ready to open", Tone::Success)) }
+        } @else {
+            ul.checklist {
+                @for item in missing {
+                    li {
+                        (status_badge("To do", Tone::Warn))
+                        " " (item.text) " "
+                        a href=(item.href) { "Fix it" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A QR code as inline SVG, with the address as text beside it.
+pub(crate) fn qr_code(url: &str) -> Markup {
+    let svg = QrCode::new(url.as_bytes()).ok().map(|code| {
+        code.render::<qrcode::render::svg::Color<'_>>()
+            .min_dimensions(240, 240)
+            .build()
+    });
+    html! {
+        div.qr {
+            @if let Some(svg) = &svg {
+                // The XML declaration is not allowed inside HTML. The rest is
+                // drawn by `qrcode` and holds no text from `url`.
+                @if let Some(start) = svg.find("<svg") {
+                    (PreEscaped(&svg[start..]))
+                }
+            }
+            p { code { (url) } }
         }
     }
 }

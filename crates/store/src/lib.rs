@@ -1102,6 +1102,18 @@ impl Store {
         self.writer.reorder_positions(election_id, ids).await
     }
 
+    /// Removes a position and its nominees while the election is in `draft` or
+    /// `registration`, with an audit entry.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::PositionState`] for an unknown position,
+    /// [`StoreError::PositionSessionStarted`] once a session exists and
+    /// [`StoreError::ElectionState`] after voting opens.
+    pub async fn remove_position(&self, position_id: i64) -> Result<(), StoreError> {
+        self.writer.remove_position(position_id).await
+    }
+
     /// Sets one duration on both stages of every position of an election
     /// (decision 14). Allowed in `draft` and `registration`; positions keep their
     /// own `s1_seconds` and `s2_seconds`, so the Positions page can still change one

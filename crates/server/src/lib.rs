@@ -45,6 +45,7 @@ mod results_checkpoint;
 #[cfg(test)]
 mod secrecy_tests;
 mod session;
+mod setup_route;
 pub mod startup;
 #[cfg(test)]
 mod submit_tests;
@@ -233,6 +234,42 @@ fn router(state: AppState) -> Router {
         .route(
             "/operator/elections",
             get(election_page).post(create_election),
+        )
+        .route(
+            "/operator/elections/new",
+            get(setup_route::new_page).post(setup_route::new_submit),
+        )
+        .route(
+            "/operator/elections/{id}/setup/details",
+            get(setup_route::details_page),
+        )
+        .route(
+            "/operator/elections/{id}/setup/positions",
+            get(setup_route::positions_page).post(setup_route::positions_submit),
+        )
+        .route(
+            "/operator/elections/{id}/setup/move",
+            post(setup_route::move_submit),
+        )
+        .route(
+            "/operator/elections/{id}/setup/requirements",
+            get(setup_route::requirements_page).post(setup_route::requirements_submit),
+        )
+        .route(
+            "/operator/elections/{id}/setup/voters",
+            get(setup_route::voters_page),
+        )
+        .route(
+            "/operator/elections/{id}/setup/enrollment",
+            get(setup_route::enrollment_page).post(setup_route::enrollment_submit),
+        )
+        .route(
+            "/operator/elections/{id}/setup/qr",
+            get(setup_route::qr_page),
+        )
+        .route(
+            "/operator/elections/{id}/setup/launch",
+            get(setup_route::launch_page).post(setup_route::launch_submit),
         )
         .route(
             "/operator/settings",
@@ -451,6 +488,8 @@ struct ReceptionInput {
     district: String,
     section: String,
     license_level: String,
+    /// The wizard step to return to.
+    setup: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -618,6 +657,22 @@ async fn logout_submit(
     response
 }
 
+fn election_scope(
+    kind: &str,
+    district: Option<String>,
+    section: Option<String>,
+) -> Option<ElectionScope> {
+    Some(match kind {
+        "national" => ElectionScope::National,
+        "district" => ElectionScope::District(district.unwrap_or_default()),
+        "section" => ElectionScope::Section {
+            district: district.unwrap_or_default(),
+            section: section.unwrap_or_default(),
+        },
+        _ => return None,
+    })
+}
+
 async fn election_page(State(store): State<Store>) -> Response {
     let elections = match store.elections().await {
         Ok(rows) => rows,
@@ -629,61 +684,53 @@ async fn election_page(State(store): State<Store>) -> Response {
                 .into_response();
         }
     };
-    let rows = elections.into_iter().map(|e| {
-        let action = match e.status.as_str() {
-            "draft" => format!(
-                "<form method=post action=\"/operator/elections/{}/registration\"><button>Start registration</button></form>",
-                e.id
-            ),
-            "registration" => format!(
-                "<form method=post action=\"/operator/elections/{}/public-key\">\
-                 <input name=public_key_hex placeholder=\"Election public key (64 hex)\" required>\
-                 <input name=expected_fingerprint placeholder=\"Fingerprint (optional)\">\
-                 <button>Import public key</button></form>\
-                 <form method=post action=\"/operator/elections/{}/signing-key\">\
-                 <input name=value placeholder=\"Signing public key, signing.pub (64 hex)\" required>\
-                 <button>Import signing key</button></form>\
-                 <form method=post action=\"/operator/elections/{}/backup-recipient\">\
-                 <input name=value placeholder=\"Backup recipient, backup.recipient (age1...)\" required>\
-                 <button>Import backup recipient</button></form>\
-                 <form method=post action=\"/operator/elections/{}/open\">\
-                 <input name=reason placeholder=\"Reason to open\" required>\
-                 <button>Open election</button></form>",
-                e.id, e.id, e.id, e.id
-            ),
-            "open" => format!(
-                "<form method=post action=\"/operator/elections/{}/close\">\
-                 <input name=reason placeholder=\"Reason to close\" required>\
-                 <button>Close election</button></form>",
-                e.id
-            ),
-            _ => String::new(),
-        };
-        let key_status = if e.has_public_key {
-            "key imported"
-        } else {
-            "no key"
-        };
-        format!(
-            "<li>{} — {} — {} — {} ({key_status}) <a href=\"/operator/elections/{}/positions\">Positions</a> | <a href=\"/operator/elections/{}/corrections\">Corrections</a> {action}</li>",
-            escape_html(&e.name), escape_html(&e.date), escape_html(&e.scope), escape_html(&e.status), e.id, e.id
-        )
-    }).collect::<String>();
-    web::page("Election setup", &format!("<h1>Election setup</h1><p><a href=\"/operator/settings\">Settings</a> | <a href=\"/operator/startup\">Start-up checks</a></p><ul>{rows}</ul><h2>Create event</h2><form method=post>
-        <label>Name <input name=name required></label><label>Date <input name=date type=date required></label>
-        <label>Scope <select name=scope><option value=national>National</option><option value=district>District</option><option value=section>Section</option></select></label>
-        <label>District <input name=district></label><label>Section <input name=section></label><button>Create draft event</button></form>")).into_response()
+    let rows: Vec<Vec<maud::Markup>> = elections
+        .iter()
+        .map(|e| {
+            let base = format!("/operator/elections/{}", e.id);
+            let tone = if e.status == "open" {
+                ui::Tone::Success
+            } else {
+                ui::Tone::Info
+            };
+            vec![
+                maud::html! { (e.name) },
+                maud::html! { (e.date) },
+                maud::html! { (e.scope) },
+                maud::html! { (ui::status_badge(&e.status, tone)) },
+                maud::html! {
+                    @if matches!(e.status.as_str(), "draft" | "registration") {
+                        a href={ (base) "/setup/details" } { "Continue setup" }
+                    } @else {
+                        a href={ (base) "/console" } { "Console" }
+                    }
+                    " | " a href={ (base) "/positions" } { "Positions" }
+                    " | " a href={ (base) "/corrections" } { "Corrections" }
+                    @if e.status == "open" {
+                        (ui::reason_form(
+                            &format!("{base}/close"),
+                            "Reason to close",
+                            "Close election",
+                            ui::ButtonKind::Danger,
+                        ))
+                    }
+                },
+            ]
+        })
+        .collect();
+    let mut shell = ui::Shell::new("Elections", ui::Section::Elections);
+    shell.actions = Some(ui::link_button("New election", "/operator/elections/new"));
+    let body = ui::data_table(
+        &["Name", "Date", "Scope", "Status", "Actions"],
+        &rows,
+        "No elections yet.",
+    );
+    ui::operator_shell(shell, body).into_response()
 }
 
 async fn create_election(State(store): State<Store>, Form(input): Form<ElectionInput>) -> Response {
-    let scope = match input.scope.as_str() {
-        "national" => ElectionScope::National,
-        "district" => ElectionScope::District(input.district.unwrap_or_default()),
-        "section" => ElectionScope::Section {
-            district: input.district.unwrap_or_default(),
-            section: input.section.unwrap_or_default(),
-        },
-        _ => return (StatusCode::BAD_REQUEST, "Invalid event scope").into_response(),
+    let Some(scope) = election_scope(&input.scope, input.district, input.section) else {
+        return (StatusCode::BAD_REQUEST, "Invalid event scope").into_response();
     };
     match store.create_election(&input.name, &input.date, scope).await {
         Ok(_) => (
@@ -787,6 +834,8 @@ async fn update_settings(
 #[derive(Deserialize)]
 struct ReasonForm {
     reason: String,
+    /// Set by the launch step, which continues to the console.
+    setup: Option<String>,
 }
 
 /// The one gate every sensitive operator action passes: a typed reason.
@@ -823,6 +872,9 @@ async fn open_election(
         Err(resp) => return resp,
     };
     match state.store.open_election(id, reason).await {
+        Ok(_) if form.setup.is_some() => {
+            Redirect::to(&format!("/operator/elections/{id}/console")).into_response()
+        }
         Ok(_) => Redirect::to("/operator/elections").into_response(),
         Err(error) => store_error_response(error, "/operator/elections"),
     }
@@ -940,6 +992,7 @@ async fn reject_correction(
 struct ImportPublicKeyForm {
     public_key_hex: String,
     expected_fingerprint: Option<String>,
+    setup: Option<String>,
 }
 
 async fn import_public_key(
@@ -975,21 +1028,32 @@ async fn import_public_key(
             .into_response();
     }
     match store.import_election_public_key(id, &key_bytes).await {
-        Ok(_) => Redirect::to("/operator/elections").into_response(),
-        Err(error) => store_error_response(error, "/operator/elections"),
+        Ok(_) => Redirect::to(&key_back(id, form.setup.as_deref())).into_response(),
+        Err(error) => store_error_response(error, &key_back(id, form.setup.as_deref())),
     }
 }
 
 #[derive(Deserialize)]
 struct ImportOnceKeyForm {
     value: String,
+    setup: Option<String>,
 }
 
-fn key_imported_page(what: &str, fingerprint: &str) -> Response {
+/// Key forms on the launch step go back there.
+fn key_back(id: i64, setup: Option<&str>) -> String {
+    if setup.is_some() {
+        format!("/operator/elections/{id}/setup/launch")
+    } else {
+        "/operator/elections".to_owned()
+    }
+}
+
+fn key_imported_page(what: &str, fingerprint: &str, back: &str) -> Response {
     Html(format!(
-        "<p>{} imported. Fingerprint: <code>{}</code></p><a href=\"/operator/elections\">Back</a>",
+        "<p>{} imported. Fingerprint: <code>{}</code></p><a href=\"{}\">Back</a>",
         escape_html(what),
-        escape_html(fingerprint)
+        escape_html(fingerprint),
+        escape_html(back)
     ))
     .into_response()
 }
@@ -1017,8 +1081,12 @@ async fn import_signing_key(
         Err(error) => return bad_key_response(&error),
     };
     match store.import_signing_public_key(id, &key_bytes).await {
-        Ok(fingerprint) => key_imported_page("Signing public key", &fingerprint),
-        Err(error) => store_error_response(error, "/operator/elections"),
+        Ok(fingerprint) => key_imported_page(
+            "Signing public key",
+            &fingerprint,
+            &key_back(id, form.setup.as_deref()),
+        ),
+        Err(error) => store_error_response(error, &key_back(id, form.setup.as_deref())),
     }
 }
 
@@ -1033,8 +1101,12 @@ async fn import_backup_recipient(
         Err(error) => return bad_key_response(&error),
     };
     match store.import_backup_recipient(id, &recipient).await {
-        Ok(fingerprint) => key_imported_page("Backup recipient", &fingerprint),
-        Err(error) => store_error_response(error, "/operator/elections"),
+        Ok(fingerprint) => key_imported_page(
+            "Backup recipient",
+            &fingerprint,
+            &key_back(id, form.setup.as_deref()),
+        ),
+        Err(error) => store_error_response(error, &key_back(id, form.setup.as_deref())),
     }
 }
 
@@ -1541,12 +1613,13 @@ async fn add_voter(
     Path(id): Path<i64>,
     Form(input): Form<ReceptionInput>,
 ) -> Response {
+    let next = match input.setup.as_deref() {
+        Some("voters") => format!("/operator/elections/{id}/setup/voters"),
+        Some("enrollment") => format!("/operator/elections/{id}/setup/enrollment"),
+        _ => format!("/operator/elections/{id}/roll"),
+    };
     match store.add_roll_voter(id, input.into()).await {
-        Ok(()) => (
-            StatusCode::SEE_OTHER,
-            [(header::LOCATION, format!("/operator/elections/{id}/roll"))],
-        )
-            .into_response(),
+        Ok(()) => (StatusCode::SEE_OTHER, [(header::LOCATION, next)]).into_response(),
         Err(error) => (
             StatusCode::BAD_REQUEST,
             Html(format!(
@@ -1965,7 +2038,7 @@ async fn commit_preview(
             .into_response();
     }
     match store.commit_roll(election_id, valid, update_matches, confirm_new_references).await {
-        Ok((new, changed)) => Html(format!("<p>Import committed atomically: {new} new, {changed} updated.</p><a href=\"/operator/elections/{election_id}/roll\">Return</a>")).into_response(),
+        Ok((new, changed)) => Html(format!("<p>Import committed atomically: {new} new, {changed} updated.</p><a href=\"/operator/elections/{election_id}/roll\">Return</a> | <a href=\"/operator/elections/{election_id}/setup/voters\">Back to setup</a>")).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, escape_html(&error.to_string())).into_response(),
     }
 }

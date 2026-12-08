@@ -80,15 +80,14 @@ test.describe('Operator setup flows', () => {
     await operatorPage.getByRole('button', { name: 'Time is correct' }).click();
 
     // OP-10: Create election
-    await operatorPage.goto(`${server.baseUrl}/operator/elections`);
+    await operatorPage.goto(`${server.baseUrl}/operator/elections/new`);
     await operatorPage.getByLabel('Name').fill('2026 Assembly');
     await operatorPage.getByLabel('Date').fill('2026-12-07');
     await operatorPage.getByLabel('Scope').selectOption('national');
-    await operatorPage.getByRole('button', { name: 'Create draft event' }).click();
+    await operatorPage.getByRole('button', { name: 'Save and continue' }).click();
     await expect(operatorPage.locator('body')).toContainText('2026 Assembly');
 
-    const posHref = await operatorPage.locator('a[href*="/positions"]').last().getAttribute('href');
-    const electionId = Number(posHref?.match(/\/elections\/(\d+)\/positions/)?.[1]);
+    const electionId = Number(operatorPage.url().match(/\/elections\/(\d+)\/setup/)?.[1]);
     expect(electionId).toBeGreaterThan(0);
 
     // Seed license levels on /operator/roll/references
@@ -147,8 +146,9 @@ test.describe('Operator setup flows', () => {
     await operatorPage.getByRole('button', { name: 'Mark position ready' }).click();
 
     // Start registration, import keys (OP-16), open election (OP-17)
-    await operatorPage.goto(`${server.baseUrl}/operator/elections`);
-    await operatorPage.getByRole('button', { name: 'Start registration' }).click();
+    await operatorPage.goto(`${server.baseUrl}/operator/elections/${electionId}/setup/enrollment`);
+    await operatorPage.getByRole('button', { name: 'Start enrollment' }).click();
+    await operatorPage.goto(`${server.baseUrl}/operator/elections/${electionId}/setup/launch`);
 
     const pubKey = fs.readFileSync(path.join(server.keyDir, 'election.pub'), 'utf8').trim();
     const fp = fs.readFileSync(path.join(server.keyDir, 'election.fingerprint'), 'utf8').trim();
@@ -157,20 +157,25 @@ test.describe('Operator setup flows', () => {
     await operatorPage.locator('input[name="public_key_hex"]').fill(pubKey);
     await operatorPage.locator('input[name="expected_fingerprint"]').fill(fp);
     await operatorPage.getByRole('button', { name: 'Import public key' }).click();
-    await expect(operatorPage.locator('body')).toContainText('key imported');
+    await expect(operatorPage.locator('body')).toContainText('Tally public key imported');
 
     await operatorPage.locator(`form[action$="/signing-key"] input[name="value"]`).fill(sigKey);
     await operatorPage.getByRole('button', { name: 'Import signing key' }).click();
     await expect(operatorPage.locator('body')).toContainText('Signing public key imported');
     await operatorPage.getByRole('link', { name: 'Back' }).click();
 
+    const recipient = fs.readFileSync(path.join(server.keyDir, 'backup.recipient'), 'utf8').trim();
+    await operatorPage.locator(`form[action$="/backup-recipient"] input[name="value"]`).fill(recipient);
+    await operatorPage.getByRole('button', { name: 'Import backup recipient' }).click();
+    await operatorPage.getByRole('link', { name: 'Back' }).click();
+
     // Opening needs one enrolled phone (R counts enrolled voters), so one voter enrolls first.
     const phone = await createPhone();
     await new VoterPage(phone.page, server.baseUrl).enroll(voters[0], '7391');
-    await operatorPage.goto(`${server.baseUrl}/operator/elections`);
+    await operatorPage.goto(`${server.baseUrl}/operator/elections/${electionId}/setup/launch`);
 
     await operatorPage.locator(`form[action$="/open"] input[name="reason"]`).fill('Ready to open');
-    await operatorPage.getByRole('button', { name: 'Open election' }).click();
+    await operatorPage.getByRole('button', { name: 'Open voting' }).click();
     await expect(operatorPage.locator('body')).toContainText('open');
 
     // OP-17: Roll is frozen after open

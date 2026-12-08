@@ -234,6 +234,8 @@ Navigation: a top bar with Elections, Settings, Start-up checks and Audit log. O
 
 ### Phase 4: migrate operator pages in batches
 
+Batch 2 (elections list and wizard) built, compiled and linted, not tested: `crates/server/src/setup_route.rs`, the `stepper`, `option_list`, `checklist` and `qr_code` components, `qrcode`, and `Store::remove_position` (audited, `draft` and `registration` only). `e2e/specs/operator/setup.spec.ts` follows the new flow. Differences from section 4, still open: step 1 cannot be edited after creation (the store has no election update); step 3 saves one card at a time; steps 5 and 6 have no live counts or live name preview (refresh or save); the XLSX preview and the key fingerprint pages are the old unstyled ones; the QR address is taken from the address the operator is using, as `http`.
+
 Move each page to the components and delete its inline markup. Order, smallest first, so the shell and table get exercised early:
 
 1. Login, step-up, settings, start-up checks
