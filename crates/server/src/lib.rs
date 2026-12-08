@@ -32,6 +32,7 @@ pub mod keys;
 pub mod limits;
 pub mod live;
 pub mod operator;
+mod positions_route;
 mod printed;
 mod publish;
 #[cfg(test)]
@@ -277,7 +278,7 @@ fn router(state: AppState) -> Router {
         )
         .route(
             "/operator/elections/{id}/positions",
-            get(positions_page).post(create_position),
+            get(positions_route::positions_page).post(create_position),
         )
         .route(
             "/operator/elections/{id}/positions/reorder",
@@ -289,7 +290,7 @@ fn router(state: AppState) -> Router {
         )
         .route(
             "/operator/elections/{id}/positions/{position_id}/nominees",
-            get(nominees_page),
+            get(positions_route::nominees_page),
         )
         .route(
             "/operator/elections/{id}/positions/{position_id}/nominees/roll",
@@ -1227,132 +1228,6 @@ fn position_input_from_form(form: PositionForm) -> Result<PositionInput, &'stati
     })
 }
 
-async fn positions_page(State(store): State<Store>, Path(election_id): Path<i64>) -> Response {
-    let back = "/operator/elections";
-    let positions = match store.positions(election_id).await {
-        Ok(rows) => rows,
-        Err(error) => return store_error_response(error, back),
-    };
-    let refs = match store.roll_reference_data().await {
-        Ok(r) => r,
-        Err(error) => return store_error_response(error, back),
-    };
-    let (default_s1, default_s2) = match store.default_stage_durations().await {
-        Ok(d) => d,
-        Err(error) => return store_error_response(error, back),
-    };
-
-    let license_options = refs
-        .license_levels
-        .iter()
-        .enumerate()
-        .map(|(idx, name)| {
-            format!(
-                "<option value=\"{}\">{}</option>",
-                idx + 1,
-                escape_html(name)
-            )
-        })
-        .collect::<String>();
-    let order_value = positions
-        .iter()
-        .map(|p| p.id.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-
-    let rows = positions
-        .iter()
-        .map(|p| {
-            let edit_block = if p.has_session {
-                "<em>Session started; editing locked</em>".to_owned()
-            } else {
-                let nat_sel = if p.scope_kind == "national" { " selected" } else { "" };
-                let dist_sel = if p.scope_kind == "district" { " selected" } else { "" };
-                let sec_sel = if p.scope_kind == "section" { " selected" } else { "" };
-                let any_sel = if p.sex_rule == "any" { " selected" } else { "" };
-                let m_sel = if p.sex_rule == "M" { " selected" } else { "" };
-                let f_sel = if p.sex_rule == "F" { " selected" } else { "" };
-                format!(
-                    "<form method=post action=\"/operator/elections/{election_id}/positions/{}\">\
-                     <label>Title <input name=title value=\"{}\" required></label>\
-                     <label>Scope <select name=scope>\
-                     <option value=national{nat_sel}>National</option>\
-                     <option value=district{dist_sel}>District</option>\
-                     <option value=section{sec_sel}>Section</option></select></label>\
-                     <label>District <input name=district value=\"{}\"></label>\
-                     <label>Section <input name=section value=\"{}\"></label>\
-                     <label>Min license rank <input name=min_license_rank type=number value=\"{}\"></label>\
-                     <label>Min age <input name=min_age type=number min=0 value=\"{}\"></label>\
-                     <label>Max age <input name=max_age type=number min=0 value=\"{}\"></label>\
-                     <label>Sex <select name=sex_rule>\
-                     <option value=any{any_sel}>Any</option>\
-                     <option value=M{m_sel}>Male</option>\
-                     <option value=F{f_sel}>Female</option></select></label>\
-                     <label>Stage 1 (s) <input name=s1_seconds type=number min=1 value=\"{}\" required></label>\
-                     <label>Stage 2 (s) <input name=s2_seconds type=number min=1 value=\"{}\" required></label>\
-                     <button>Update</button></form>",
-                    p.id,
-                    escape_html(&p.title),
-                    escape_html(p.scope_district.as_deref().unwrap_or("")),
-                    escape_html(p.scope_section.as_deref().unwrap_or("")),
-                    p.min_license_rank.map_or(String::new(), |v| v.to_string()),
-                    p.min_age.map_or(String::new(), |v| v.to_string()),
-                    p.max_age.map_or(String::new(), |v| v.to_string()),
-                    p.s1_seconds,
-                    p.s2_seconds,
-                )
-            };
-            let unopposed = if p.is_unopposed {
-                " <strong>Unopposed</strong>"
-            } else {
-                ""
-            };
-            format!(
-                "<li>#{} <strong>{}</strong> — {} — {}{} — S1 {}s / S2 {}s \
-                 <a href=\"/operator/elections/{election_id}/positions/{}/nominees\">Nominees ({})</a> \
-                 {edit_block}</li>",
-                p.id,
-                escape_html(&p.title),
-                escape_html(&p.scope_label),
-                escape_html(&p.state),
-                unopposed,
-                p.s1_seconds,
-                p.s2_seconds,
-                p.id,
-                p.nominee_count,
-            )
-        })
-        .collect::<String>();
-
-    let body = format!(
-        "<h1>Positions</h1><p><a href=\"/operator/elections\">Elections</a></p>\
-         <ul>{rows}</ul>\
-         <h2>Add position</h2>\
-         <form method=post action=\"/operator/elections/{election_id}/positions\">\
-         <label>Position title <input name=title required>\
-         <span class=hint>Include the department, for example Treasurer, Finance.</span></label>\
-         <label>Scope <select name=scope>\
-         <option value=national>National</option>\
-         <option value=district>District</option>\
-         <option value=section>Section</option></select></label>\
-         <label>District <input name=district></label>\
-         <label>Section <input name=section></label>\
-         <label>Min license level <select name=min_license_rank><option value=\"\">None</option>{license_options}</select></label>\
-         <label>Min age <input name=min_age type=number min=0></label>\
-         <label>Max age <input name=max_age type=number min=0></label>\
-         <label>Sex rule <select name=sex_rule>\
-         <option value=any>Any</option><option value=M>Male</option><option value=F>Female</option></select></label>\
-         <label>Stage 1 (s) <input name=s1_seconds type=number min=1 value=\"{default_s1}\" required></label>\
-         <label>Stage 2 (s) <input name=s2_seconds type=number min=1 value=\"{default_s2}\" required></label>\
-         <button>Add position</button></form>\
-         <h2>Reorder positions</h2>\
-         <form method=post action=\"/operator/elections/{election_id}/positions/reorder\">\
-         <label>Order (IDs) <input name=order value=\"{order_value}\" required></label>\
-         <button>Save order</button></form>"
-    );
-    web::page("Positions", &body).into_response()
-}
-
 async fn create_position(
     State(store): State<Store>,
     Path(election_id): Path<i64>,
@@ -1411,97 +1286,6 @@ struct OutsideNomineeForm {
     name: String,
     note: Option<String>,
     exception_reason: String,
-}
-
-async fn nominees_page(
-    State(store): State<Store>,
-    Path((election_id, position_id)): Path<(i64, i64)>,
-) -> Response {
-    let back = format!("/operator/elections/{election_id}/positions");
-    let nominees = match store.nominees(position_id).await {
-        Ok(rows) => rows,
-        Err(error) => return store_error_response(error, &back),
-    };
-    let voters = match store.eligible_roll_voters_for_position(position_id).await {
-        Ok(rows) => rows,
-        Err(error) => return store_error_response(error, &back),
-    };
-
-    let unopposed_banner = if nominees.len() == 1 {
-        "<p><strong>Unopposed</strong> (single nominee)</p>"
-    } else {
-        ""
-    };
-    let nominee_rows = nominees
-        .iter()
-        .map(|n| {
-            let status = if n.outside_person {
-                "Outside person"
-            } else if n.qualified {
-                "Qualified"
-            } else {
-                "Exception"
-            };
-            let qual = n
-                .qualification_reason
-                .as_deref()
-                .map(|r| format!(" — {}", escape_html(r)))
-                .unwrap_or_default();
-            let exc = n
-                .exception_reason
-                .as_deref()
-                .map(|r| format!(" — Reason: {}", escape_html(r)))
-                .unwrap_or_default();
-            format!(
-                "<li><strong>{}</strong> ({status}{qual}{exc}) \
-                 <form method=post action=\"/operator/elections/{election_id}/positions/{position_id}/nominees/{}/remove\">\
-                 <button>Remove</button></form></li>",
-                escape_html(&n.display_name),
-                n.id,
-            )
-        })
-        .collect::<String>();
-
-    let voter_options = voters
-        .iter()
-        .map(|v| {
-            let tag = if v.qualified {
-                "qualified".to_owned()
-            } else {
-                format!(
-                    "not qualified: {}",
-                    v.qualification_reason.as_deref().unwrap_or("")
-                )
-            };
-            format!(
-                "<option value=\"{}\">{} ({}) — {}</option>",
-                v.id,
-                escape_html(&v.display_name),
-                escape_html(&v.license_number),
-                escape_html(&tag),
-            )
-        })
-        .collect::<String>();
-
-    let body = format!(
-        "<h1>Nominees</h1><p><a href=\"{back}\">Positions</a></p>\
-         {unopposed_banner}\
-         <ul>{nominee_rows}</ul>\
-         <form method=post action=\"/operator/elections/{election_id}/positions/{position_id}/ready\">\
-         <button>Mark position ready</button></form>\
-         <h2>Add roll voter</h2>\
-         <form method=post action=\"/operator/elections/{election_id}/positions/{position_id}/nominees/roll\">\
-         <label>Voter <select name=voter_id required>{voter_options}</select></label>\
-         <label>Exception reason (required if not qualified) <input name=exception_reason></label>\
-         <button>Add nominee</button></form>\
-         <h2>Add outside person</h2>\
-         <form method=post action=\"/operator/elections/{election_id}/positions/{position_id}/nominees/outside\">\
-         <label>Name <input name=name required></label>\
-         <label>Note (optional) <input name=note></label>\
-         <label>Reason <input name=exception_reason required></label>\
-         <button>Add outside nominee</button></form>"
-    );
-    web::page("Nominees", &body).into_response()
 }
 
 async fn add_roll_nominee(
