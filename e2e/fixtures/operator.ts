@@ -24,9 +24,16 @@ export interface SeededElection {
 }
 
 export async function getCsrfToken(page: Page): Promise<string> {
-  const token = await page.locator('input[name="csrf"]').first().inputValue();
-  if (!token) throw new Error('No CSRF token found on page');
-  return token;
+  // Every page carries the token in the body's hx-headers; a hidden input is
+  // only injected into pages that actually contain a post form.
+  const hxHeaders = await page.locator('body').getAttribute('hx-headers');
+  const token = hxHeaders
+    ? (JSON.parse(hxHeaders)['X-CSRF-Token'] as string | undefined)
+    : undefined;
+  if (token) return token;
+  const input = await page.locator('input[name="csrf"]').first().inputValue();
+  if (!input) throw new Error('No CSRF token found on page');
+  return input;
 }
 
 async function postForm(

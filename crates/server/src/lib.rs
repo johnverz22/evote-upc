@@ -2339,7 +2339,7 @@ mod tests {
             .await
             .unwrap();
         let page = String::from_utf8_lossy(&page_bytes).to_lowercase();
-        assert!(page.contains("name=username") && page.contains("name=password"));
+        assert!(page.contains("name=\"username\"") && page.contains("name=\"password\""));
         assert!(!page.contains("totp") && !page.contains("one-time-code"));
 
         // A form with a username and a password and nothing else signs in.

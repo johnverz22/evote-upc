@@ -1,6 +1,7 @@
 import { test, expect } from '../../fixtures/test.js';
 import { DEFAULT_OPERATOR } from '../../fixtures/server.js';
 import { OperatorLoginPage } from '../../pages/operator-login.page.js';
+import { getCsrfToken } from '../../fixtures/operator.js';
 import { assertSecurityHeaders } from '../../helpers/guards.js';
 
 test.describe('Operator authentication & security @p0', () => {
@@ -25,8 +26,8 @@ test.describe('Operator authentication & security @p0', () => {
     await expect(page).toHaveURL(/\/operator\/elections$/);
     await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
 
-    // POST /operator/logout with the CSRF token from the page's form
-    const csrfToken = await page.locator('input[name="csrf"]').first().inputValue();
+    // POST /operator/logout with the CSRF token from the page
+    const csrfToken = await getCsrfToken(page);
     const logoutRes = await page.request.post(`${server.baseUrl}/operator/logout`, {
       headers: {
         origin: server.baseUrl,
