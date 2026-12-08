@@ -13,13 +13,14 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
 };
 use election_core::utc;
+use maud::html;
 use serde::Deserialize;
 use store::{StartupReport, Store, StoreError};
 
 use crate::clock::WallClock;
 use crate::controller::{ControllerError, SessionController};
 use crate::session::AuthenticatedOperator;
-use crate::{escape_html, store_error_response, web};
+use crate::{escape_html, store_error_response, ui, web};
 
 const PAGE: &str = "/operator/startup";
 
@@ -173,43 +174,41 @@ fn render(status: &StartupStatus) -> Html<String> {
     };
     let backup = match (status.backup_present, &status.backup_override) {
         (true, _) => "present".to_owned(),
-        (false, Some(reason)) => format!("missing, overridden: {}", escape_html(reason)),
+        (false, Some(reason)) => format!("missing, overridden: {reason}"),
         (false, None) => "missing".to_owned(),
     };
-    let gate = status.blocker().map_or_else(
-        || "Sessions may start.".to_owned(),
-        |refusal| format!("Sessions are blocked: {refusal}."),
+    let (tone, gate) = status.blocker().map_or_else(
+        || (ui::Tone::Success, "Sessions may start.".to_owned()),
+        |refusal| (ui::Tone::Error, format!("Sessions are blocked: {refusal}.")),
     );
-    let confirm = if status.clock_ok && !status.clock_confirmed {
-        format!(
-            "<form method=post action=\"{PAGE}/confirm\"><button>Time is correct</button></form>"
-        )
-    } else {
-        String::new()
+    let last_audit = status.last_audit_at.as_deref().unwrap_or("none");
+    let body = html! {
+        (ui::alert(tone, &gate))
+        (ui::card(None, ui::definition_list(&[
+            ("Database integrity", html! { (integrity) }),
+            ("Audit chain", html! { (chain) }),
+            ("Clock", html! { (clock) }),
+            ("Backup media", html! { (backup) }),
+            ("Server time (UTC)", html! { strong { (status.now_utc) } }),
+            ("Last audit entry (UTC)", html! { (last_audit) }),
+        ])))
+        @if status.clock_ok && !status.clock_confirmed {
+            form method="post" action={ (PAGE) "/confirm" } {
+                (ui::button("Time is correct", ui::ButtonKind::Primary))
+            }
+        }
+        @if !status.backup_present && status.backup_override.is_none() {
+            (ui::reason_form(
+                &format!("{PAGE}/backup-override"),
+                "Reason to continue without backup media",
+                "Override",
+                ui::ButtonKind::Danger,
+            ))
+        }
     };
-    let override_form = if !status.backup_present && status.backup_override.is_none() {
-        format!(
-            "<form method=post action=\"{PAGE}/backup-override\">\
-             <label>Reason to continue without backup media <input name=reason required></label>\
-             <button>Override</button></form>"
-        )
-    } else {
-        String::new()
-    };
-    web::page(
-        "Start-up checks",
-        &format!(
-            "<h1>Start-up checks</h1><p><a href=\"/operator/elections\">Elections</a></p>\
-             <p role=status>{gate}</p><ul>\
-             <li>Database integrity: {integrity}</li>\
-             <li>Audit chain: {chain}</li>\
-             <li>Clock: {clock}</li>\
-             <li>Backup media: {backup}</li></ul>\
-             <p>Server time (UTC): <strong>{}</strong></p>\
-             <p>Last audit entry (UTC): {}</p>{confirm}{override_form}",
-            escape_html(&status.now_utc),
-            escape_html(status.last_audit_at.as_deref().unwrap_or("none")),
-        ),
+    ui::operator_shell(
+        ui::Shell::new("Start-up checks", ui::Section::Startup),
+        body,
     )
 }
 
@@ -345,7 +344,7 @@ mod tests {
             .unwrap();
         let body = String::from_utf8_lossy(&body);
         assert!(body.contains("Time is correct"));
-        assert!(body.contains("Backup media: missing"));
+        assert!(body.contains("<dt>Backup media</dt><dd>missing</dd>"));
 
         let without_csrf = app
             .clone()

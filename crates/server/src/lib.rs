@@ -53,6 +53,7 @@ mod tally_route;
 #[cfg(test)]
 mod test_fixtures;
 mod tie;
+mod ui;
 mod voter_web;
 mod web;
 
@@ -509,19 +510,31 @@ async fn require_operator(
 }
 
 fn render_login(error: Option<&str>) -> Html<String> {
-    let notice = error
-        .map(|msg| format!("<p role=alert>{}</p>", escape_html(msg)))
-        .unwrap_or_default();
-    web::page(
-        "Operator sign-in",
-        &format!(
-            "<h1>Operator sign-in</h1>{notice}\
-             <form method=post action=\"/operator/login\">\
-             <label>Username <input name=username autocomplete=username required></label>\
-             <label>Password <input name=password type=password autocomplete=current-password required></label>\
-             <button>Sign in</button></form>"
-        ),
-    )
+    let body = maud::html! {
+        h1 { "Operator sign-in" }
+        @if let Some(message) = error {
+            (ui::alert(ui::Tone::Error, message))
+        }
+        form method="post" action="/operator/login" {
+            (ui::field(ui::Field {
+                label: "Username",
+                name: "username",
+                autocomplete: Some("username"),
+                required: true,
+                ..ui::Field::default()
+            }))
+            (ui::field(ui::Field {
+                label: "Password",
+                name: "password",
+                kind: "password",
+                autocomplete: Some("current-password"),
+                required: true,
+                ..ui::Field::default()
+            }))
+            (ui::button("Sign in", ui::ButtonKind::Primary))
+        }
+    };
+    web::page("Operator sign-in", &body.into_string())
 }
 
 async fn login_page() -> Response {
@@ -702,27 +715,50 @@ async fn settings_page(State(store): State<Store>) -> Response {
         Ok(s) => s,
         Err(error) => return store_error_response(error, "/operator/elections"),
     };
-    let checked = if s.approve_enrollments {
-        " checked"
-    } else {
-        ""
+    let s1 = s.s1_default_seconds.to_string();
+    let s2 = s.s2_default_seconds.to_string();
+    let delay = s.ballot_delay_max_seconds.to_string();
+    let duration = |label, name, value| {
+        ui::field(ui::Field {
+            label,
+            name,
+            kind: "number",
+            value: Some(value),
+            min: Some(10),
+            max: Some(3600),
+            required: true,
+            hint: Some("10 to 3600 seconds"),
+            ..ui::Field::default()
+        })
     };
-    let body = format!(
-        "<h1>Settings</h1><p><a href=\"/operator/elections\">Elections</a></p>\
-         <form method=post action=\"/operator/settings\">\
-         <label>Stage 1 default duration (10–3600 s) \
-         <input name=s1_default_seconds type=number min=10 max=3600 value=\"{}\" required></label>\
-         <label>Stage 2 default duration (10–3600 s) \
-         <input name=s2_default_seconds type=number min=10 max=3600 value=\"{}\" required></label>\
-         <label><input type=checkbox name=approve_enrollments value=true{checked}> \
-         Require operator approval for enrollments</label>\
-         <label>Longest random wait before a voter\u{2019}s browser asks for the ballot \
-         (0\u{2013}20 s; spreads the start-up burst, does not move the deadline) \
-         <input name=ballot_delay_max_seconds type=number min=0 max=20 value=\"{}\" required></label>\
-         <button>Save settings</button></form>",
-        s.s1_default_seconds, s.s2_default_seconds, s.ballot_delay_max_seconds,
-    );
-    web::page("Settings", &body).into_response()
+    let body = maud::html! {
+        form method="post" action="/operator/settings" {
+            (ui::card(Some("Default durations"), ui::form_grid(maud::html! {
+                (duration("Stage 1 default duration (s)", "s1_default_seconds", &s1))
+                (duration("Stage 2 default duration (s)", "s2_default_seconds", &s2))
+            })))
+            (ui::card(Some("Enrollment and voting"), maud::html! {
+                (ui::checkbox(
+                    "Require operator approval for enrollments",
+                    "approve_enrollments",
+                    s.approve_enrollments,
+                ))
+                (ui::field(ui::Field {
+                    label: "Longest random wait before a voter\u{2019}s browser asks for the ballot (s)",
+                    name: "ballot_delay_max_seconds",
+                    kind: "number",
+                    value: Some(&delay),
+                    min: Some(0),
+                    max: Some(20),
+                    required: true,
+                    hint: Some("0 to 20 seconds. Spreads the start-up burst and does not move the deadline."),
+                    ..ui::Field::default()
+                }))
+            }))
+            (ui::button("Save settings", ui::ButtonKind::Primary))
+        }
+    };
+    ui::operator_shell(ui::Shell::new("Settings", ui::Section::Settings), body).into_response()
 }
 
 async fn update_settings(

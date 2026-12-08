@@ -64,9 +64,16 @@ fn ui_class(path: &str) -> &'static str {
 /// is never searched for placeholders. The `{{csrf}}` and `{{ui}}`
 /// placeholders are filled by the CSRF middleware, which knows the route.
 pub(crate) fn page(title: &str, content: &str) -> Html<String> {
+    page_with_nav(title, "", content)
+}
+
+/// Like [`page`], with navigation markup placed before `<main>`.
+pub(crate) fn page_with_nav(title: &str, nav: &str, content: &str) -> Html<String> {
     let template = web_assets::template("base.html").unwrap_or("{{content}}");
     let (before, after) = template.split_once("{{content}}").unwrap_or((template, ""));
-    let before = before.replace("{{title}}", &escape_html(title));
+    let before = before
+        .replace("{{nav}}", nav)
+        .replace("{{title}}", &escape_html(title));
     Html(format!("{before}{content}{after}"))
 }
 

@@ -557,8 +557,8 @@ mod tests {
         let f = fixture(true).await;
         let (status, page) = fetch(&f, "/operator/settings").await;
         assert_eq!(status, StatusCode::OK);
-        assert!(page.contains("name=ballot_delay_max_seconds"));
-        assert!(page.contains("min=0 max=20 value=\"20\""));
+        assert!(page.contains("name=\"ballot_delay_max_seconds\""));
+        assert!(page.contains("min=\"0\" max=\"20\" value=\"20\""));
 
         let mut stream = connect(&f).await.into_body().into_data_stream();
         assert!(next_event(&mut stream).await.contains("\"version\":0"));

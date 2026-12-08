@@ -1,0 +1,298 @@
+//! Content components. Post forms must be written `form method="post"` with
+//! `method` first, because the CSRF middleware finds them by that text.
+
+use maud::{Markup, html};
+
+pub(crate) fn card(heading: Option<&str>, content: Markup) -> Markup {
+    html! {
+        section.card {
+            @if let Some(heading) = heading {
+                h2 { (heading) }
+            }
+            (content)
+        }
+    }
+}
+
+/// A plain titled block, without the card edge.
+pub(crate) fn section(heading: &str, content: Markup) -> Markup {
+    html! { section { h2 { (heading) } (content) } }
+}
+
+/// Two columns from medium width, one below.
+pub(crate) fn form_grid(content: Markup) -> Markup {
+    html! { div.form-grid { (content) } }
+}
+
+/// One labelled input. Set the optional parts with struct update syntax.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Field<'a> {
+    pub label: &'a str,
+    pub name: &'a str,
+    /// Empty means `text`.
+    pub kind: &'a str,
+    pub value: Option<&'a str>,
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+    pub autocomplete: Option<&'a str>,
+    pub required: bool,
+    pub hint: Option<&'a str>,
+    pub error: Option<&'a str>,
+}
+
+fn field_label(label: &str, required: bool) -> Markup {
+    html! {
+        (label)
+        @if required {
+            span.required aria-hidden="true" { " *" }
+        }
+    }
+}
+
+fn field_notes(hint: Option<&str>, error: Option<&str>) -> Markup {
+    html! {
+        @if let Some(hint) = hint {
+            span.hint { (hint) }
+        }
+        @if let Some(error) = error {
+            span.field-error { "Error: " (error) }
+        }
+    }
+}
+
+pub(crate) fn field(field: Field<'_>) -> Markup {
+    let kind = if field.kind.is_empty() {
+        "text"
+    } else {
+        field.kind
+    };
+    html! {
+        label {
+            (field_label(field.label, field.required))
+            input name=(field.name) type=(kind) min=[field.min] max=[field.max]
+                value=[field.value] autocomplete=[field.autocomplete]
+                required[field.required] aria-invalid=[field.error.map(|_| "true")];
+            (field_notes(field.hint, field.error))
+        }
+    }
+}
+
+/// `options` are `(value, text)` pairs.
+pub(crate) fn select_field(
+    label: &str,
+    name: &str,
+    options: &[(&str, &str)],
+    selected: &str,
+    hint: Option<&str>,
+) -> Markup {
+    html! {
+        label {
+            (label)
+            select name=(name) {
+                @for (value, text) in options {
+                    option value=(value) selected[*value == selected] { (text) }
+                }
+            }
+            (field_notes(hint, None))
+        }
+    }
+}
+
+pub(crate) fn textarea_field(
+    label: &str,
+    name: &str,
+    value: &str,
+    required: bool,
+    hint: Option<&str>,
+) -> Markup {
+    html! {
+        label {
+            (field_label(label, required))
+            textarea name=(name) rows="6" required[required] { (value) }
+            (field_notes(hint, None))
+        }
+    }
+}
+
+/// A tick box that submits `true` when checked and nothing otherwise.
+pub(crate) fn checkbox(label: &str, name: &str, checked: bool) -> Markup {
+    html! {
+        label.check {
+            input type="checkbox" name=(name) value="true" checked[checked];
+            span { (label) }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ButtonKind {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+impl ButtonKind {
+    fn class(self) -> Option<&'static str> {
+        match self {
+            Self::Primary => None,
+            Self::Secondary => Some("secondary"),
+            Self::Danger => Some("danger"),
+        }
+    }
+}
+
+pub(crate) fn button(text: &str, kind: ButtonKind) -> Markup {
+    html! { button class=[kind.class()] { (text) } }
+}
+
+pub(crate) fn link_button(text: &str, href: &str) -> Markup {
+    html! { a.button href=(href) { (text) } }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Tone {
+    Info,
+    Success,
+    Warn,
+    Error,
+}
+
+impl Tone {
+    fn class(self) -> &'static str {
+        match self {
+            Self::Info => "tone-info",
+            Self::Success => "tone-ok",
+            Self::Warn => "tone-warn",
+            Self::Error => "tone-error",
+        }
+    }
+
+    /// A shape beside the colour, so state is never colour alone.
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Info => "\u{2139}",
+            Self::Success => "\u{2713}",
+            Self::Warn => "!",
+            Self::Error => "\u{2715}",
+        }
+    }
+}
+
+pub(crate) fn status_badge(text: &str, tone: Tone) -> Markup {
+    html! {
+        span class={ "badge " (tone.class()) } {
+            span aria-hidden="true" { (tone.icon()) " " }
+            (text)
+        }
+    }
+}
+
+/// Errors and warnings interrupt (`role=alert`); the rest are `role=status`.
+pub(crate) fn alert(tone: Tone, message: &str) -> Markup {
+    let role = match tone {
+        Tone::Warn | Tone::Error => "alert",
+        Tone::Info | Tone::Success => "status",
+    };
+    html! {
+        p class={ "alert " (tone.class()) } role=(role) {
+            span aria-hidden="true" { (tone.icon()) " " }
+            (message)
+        }
+    }
+}
+
+/// A sensitive action: a typed reason, then the button.
+pub(crate) fn reason_form(action: &str, label: &str, submit: &str, kind: ButtonKind) -> Markup {
+    html! {
+        form method="post" action=(action) {
+            (field(Field { label, name: "reason", required: true, ..Field::default() }))
+            (button(submit, kind))
+        }
+    }
+}
+
+pub(crate) fn definition_list(items: &[(&str, Markup)]) -> Markup {
+    html! {
+        dl.facts {
+            @for (term, value) in items {
+                div { dt { (term) } dd { (value) } }
+            }
+        }
+    }
+}
+
+/// `rows` hold one cell per column; put row actions in a last column.
+pub(crate) fn data_table(columns: &[&str], rows: &[Vec<Markup>], empty: &str) -> Markup {
+    html! {
+        @if rows.is_empty() {
+            p.empty { (empty) }
+        } @else {
+            div.table-wrap {
+                table {
+                    thead {
+                        tr {
+                            @for column in columns {
+                                th scope="col" { (column) }
+                            }
+                        }
+                    }
+                    tbody {
+                        @for row in rows {
+                            tr {
+                                @for cell in row {
+                                    td { (cell) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn pager(newer: Option<&str>, older: Option<&str>) -> Markup {
+    html! {
+        nav.pager aria-label="Pages" {
+            @if let Some(href) = newer {
+                a href=(href) { "Newer" }
+            }
+            @if let Some(href) = older {
+                a href=(href) { "Older" }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_and_attributes_are_escaped() {
+        let html = field(Field {
+            label: "<b>",
+            name: "n",
+            value: Some("\"><script>"),
+            ..Field::default()
+        })
+        .into_string();
+        assert!(!html.contains("<b>") && !html.contains("<script>"));
+    }
+
+    #[test]
+    fn a_reason_form_is_written_so_the_csrf_middleware_finds_it() {
+        let html = reason_form("/x", "Reason", "Go", ButtonKind::Danger).into_string();
+        assert!(html.starts_with("<form method=\"post\""));
+        assert!(html.contains("name=\"reason\"") && html.contains("required"));
+        assert!(html.contains("class=\"danger\""));
+    }
+
+    #[test]
+    fn badges_carry_words_and_an_empty_table_says_so() {
+        let badge = status_badge("Open", Tone::Success).into_string();
+        assert!(badge.contains("Open") && badge.contains('\u{2713}'));
+        let table = data_table(&["A"], &[], "Nothing yet").into_string();
+        assert!(table.contains("Nothing yet") && !table.contains("<table"));
+    }
+}

@@ -1,6 +1,6 @@
 # UI revision plan
 
-Status: all decisions confirmed 2026-12-07 (section 2); the answers to the earlier open questions are recorded in section 7; phases 1, 2 and 3A done, phase 3B code complete, not yet run (items 1 to 5 done; item 6 is built but the preset values are still to be supplied).
+Status: all decisions confirmed 2026-12-07 (section 2); the answers to the earlier open questions are recorded in section 7; phases 1, 2 and 3A done, phase 3B code complete, not yet run; phase 3 and phase 4 batch 1 written, tests not yet run (items 1 to 5 done; item 6 is built but the preset values are still to be supplied).
 
 This plan covers four requested changes and a new color palette:
 
@@ -142,7 +142,7 @@ On the console, "Start" for a position first opens a "Confirm nominees" screen: 
 ### Stage names in the rest of the system
 
 - Migration `0009_stage_names.sql`: two text columns on the election with the defaults above (forward only). Names change in `draft` and `registration` only, and every change writes an audit entry `stage_names_changed` with old and new values. They change presentation only: tally, top-3, sealing, evidence package and the audit chain keep using the stage number.
-- Carried to: the public `/session/state` JSON (a `stage_name` field beside `stage`), `session-live.js`, the voter notice and ballot heading, the venue display, the console, results pages and printed results. Always shown as "Stage N: Name".
+- Carried to: the public `/session/state` JSON (a `stage_label` field beside `stage`), `session-live.js`, the announcement block on voter pages, the ballot eyebrow, the venue display, the console, results pages and printed results. Always shown as "Stage N: Name".
 - `session-live.js` and the live tests in `live.rs` change together, as in phase 1.
 
 ### What changes in existing pages
@@ -195,7 +195,7 @@ Done 2026-12-07: the pure rules and the stage-name storage, with tests, built be
 1. `election-core/src/setup.rs`: `COMMON_POSITIONS` (four titles) with a uniqueness test; `suggested_title` (scope name in front); `validate_stage_name` and `StageNames` (trimmed, 1 to 40 characters, no control characters, default "Nomination" and "Election", label "Stage N: Name"); `plan_sessions` (running order, count of registered voters per position scope, one uniform duration of 10 to 3600 seconds for both stages); `missing_items` over a `ReadinessInput` (position count, roll, enrolled, pending approvals, public key, signing key, backup recipient, start-up checks). The server maps each `MissingItem` to the page that fixes it when the launch step is built.
 2. Migration `0009_stage_names.sql`, `Store::stage_names` and `Store::set_stage_names` (validated, allowed in `draft` and `registration`, an unchanged save writes nothing, an audited `stage_names_changed` entry per change), `StoreError::InvalidStageName` and `StoreError::StageNamesLocked`, mapped to 400 and 409 in the server. Store tests cover the defaults, a change with its audit entry, the unchanged case, invalid names, the lock at `open`, `closed` and `archived`, and the audit chain.
 
-### Phase 3B: rules and carry-through (in progress)
+### Phase 3B: rules and carry-through (code done, not run)
 
 1. **`R` from enrolled devices** (decision 13) (done): `open_election` counts only voters with an `active` device, refuses with none or with any waiting for approval, and still records the roll hash. `enroll_device` is allowed only in `registration` and the voter site says enrollment is not open once voting opens. Store, server and e2e fixtures enroll before opening (`enroll_voters`, `enroll_everyone`, `enroll_unenrolled`, `openElectionNow`); the store R4 fixture keeps one roll voter who never enrolls. `docs/software-plan.md`, `AGENTS.md` and `docs/design-specification.md` are updated. Not yet run: the e2e specs and the server test `publish_is_refused_while_an_r4_flag_is_not_acknowledged` after the fixture revert.
 2. **Dash-free enrollment input** (decision 12) (done): `roll::license_match_key` and `roll::parse_birth_date_input`, used by the match step and the rate-limit key; `Store::find_voter_by_license` compares with dashes, spaces and case removed on both sides, and stored values are unchanged. The enrollment form hints now say to type without dashes. Tests in `roll` and `store`; not yet run.
@@ -207,6 +207,8 @@ Done 2026-12-07: the pure rules and the stage-name storage, with tests, built be
 
 
 ### Phase 3: component layer and operator shell
+
+Built; compiles and passes clippy, tests not run: `maud` added, `crates/server/src/ui/` (`shell.rs`, `components.rs`), the top bar and election tab row, and `app.css` regenerated. `stepper`, `option_list`, `checklist` and `qr_code` move to phase 4 batch 2 with the wizard. The module allows dead code until phase 4 uses every component; no page shows the election tab row yet, and its "Setup" link needs the wizard route. Phase 4 batch 1 is partly done with it: sign-in, settings and start-up checks use the components (there is no separate step-up page).
 
 New module `crates/server/src/ui/` using `maud` (decision 3) (or a small `web-ui` crate if the module grows). Components, each one function with one set of classes:
 

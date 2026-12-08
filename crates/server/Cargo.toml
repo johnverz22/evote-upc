@@ -17,6 +17,7 @@ evidence-format.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
+maud.workspace = true
 roll.workspace = true
 rpassword.workspace = true
 serde.workspace = true
