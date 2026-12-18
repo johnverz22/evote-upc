@@ -53,4 +53,5 @@
 
 /* app.css makes tables scroll on phones; printed pages need real tables. */
 .print table.tally { display: table; overflow: visible; }
+.print table.tally th { background: #fff; color: #000; }
 .print table.tally th, .print table.tally td { border-bottom: 1px solid #000; }

@@ -12,12 +12,23 @@ use crate::domain::{
 };
 use crate::session::Stage;
 
+/// The event scopes a preset is offered for. A preset is ticked in setup step 2
+/// only when the election's scope is one of these.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PresetScope {
+    National,
+    District,
+    Section,
+}
+
 /// A common position and the requirements it seeds. A ticked preset is copied into
 /// an ordinary position that the operator can edit, so changing this list later
 /// affects no existing election. Every requirement is optional and advisory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PositionPreset {
     pub title: &'static str,
+    /// The event scopes the preset is offered for.
+    pub scopes: &'static [PresetScope],
     /// Name of the minimum license level. It is looked up in the managed list when
     /// the position is created and left blank when the name is not there.
     pub min_license_level: Option<&'static str>,
@@ -25,6 +36,17 @@ pub struct PositionPreset {
     pub max_age: Option<u32>,
     pub sex: SexRule,
 }
+
+/// Offered for every event scope.
+const EVERYWHERE: &[PresetScope] = &[
+    PresetScope::National,
+    PresetScope::District,
+    PresetScope::Section,
+];
+/// District and section events only; never offered for a national event.
+const DISTRICT_AND_SECTION: &[PresetScope] = &[PresetScope::District, PresetScope::Section];
+/// National events only.
+const NATIONAL_ONLY: &[PresetScope] = &[PresetScope::National];
 
 impl PositionPreset {
     /// The code the store keeps for the sex requirement: `any`, `F` or `M`.
@@ -36,47 +58,173 @@ impl PositionPreset {
             SexRule::MaleOnly => "M",
         }
     }
+
+    /// Whether the preset is offered for an event of `scope`.
+    #[must_use]
+    pub fn offered_in(&self, scope: PresetScope) -> bool {
+        self.scopes.contains(&scope)
+    }
 }
 
-/// Presets offered as tick boxes in setup step 2, in display order. The license
-/// levels and ages are not supplied yet (`docs/ui-revision-plan.md`, section 4), so
-/// they stay empty and mean "no requirement"; only the sex rule of the two men's
-/// positions follows from their names.
-pub const COMMON_POSITIONS: [PositionPreset; 4] = [
+/// The common positions, in display order. Departmental positions are offered at
+/// every scope with no license minimum; the ordained presbyter and secretary are
+/// district and section events only; the national offices are national events
+/// only. No preset carries an age range: ages are not supplied, so they stay
+/// "no requirement" for the operator to fill in.
+pub const COMMON_POSITIONS: [PositionPreset; 18] = [
+    // Departmental positions: every event scope, any license level.
+    PositionPreset {
+        title: "Apostolic Men's Department President",
+        scopes: EVERYWHERE,
+        min_license_level: None,
+        min_age: None,
+        max_age: None,
+        sex: SexRule::MaleOnly,
+    },
+    PositionPreset {
+        title: "Apostolic Men's Department Secretary",
+        scopes: EVERYWHERE,
+        min_license_level: None,
+        min_age: None,
+        max_age: None,
+        sex: SexRule::MaleOnly,
+    },
+    PositionPreset {
+        title: "Ladies Ministries Department President",
+        scopes: EVERYWHERE,
+        min_license_level: None,
+        min_age: None,
+        max_age: None,
+        sex: SexRule::FemaleOnly,
+    },
+    PositionPreset {
+        title: "Ladies Ministries Department Secretary",
+        scopes: EVERYWHERE,
+        min_license_level: None,
+        min_age: None,
+        max_age: None,
+        sex: SexRule::FemaleOnly,
+    },
+    PositionPreset {
+        title: "Youth Ministries Department President",
+        scopes: EVERYWHERE,
+        min_license_level: None,
+        min_age: None,
+        max_age: None,
+        sex: SexRule::Any,
+    },
+    PositionPreset {
+        title: "Youth Ministries Department Secretary",
+        scopes: EVERYWHERE,
+        min_license_level: None,
+        min_age: None,
+        max_age: None,
+        sex: SexRule::Any,
+    },
+    PositionPreset {
+        title: "Sunday School Department Director",
+        scopes: EVERYWHERE,
+        min_license_level: None,
+        min_age: None,
+        max_age: None,
+        sex: SexRule::Any,
+    },
+    PositionPreset {
+        title: "Sunday School Department Secretary",
+        scopes: EVERYWHERE,
+        min_license_level: None,
+        min_age: None,
+        max_age: None,
+        sex: SexRule::Any,
+    },
+    PositionPreset {
+        title: "Home Mission Department Director",
+        scopes: EVERYWHERE,
+        min_license_level: None,
+        min_age: None,
+        max_age: None,
+        sex: SexRule::Any,
+    },
+    PositionPreset {
+        title: "Home Mission Department Secretary",
+        scopes: EVERYWHERE,
+        min_license_level: None,
+        min_age: None,
+        max_age: None,
+        sex: SexRule::Any,
+    },
+    // District and section events only, and the candidate must be ordained.
     PositionPreset {
         title: "Presbyter",
-        min_license_level: None,
+        scopes: DISTRICT_AND_SECTION,
+        min_license_level: Some("Ordained"),
         min_age: None,
         max_age: None,
         sex: SexRule::Any,
     },
     PositionPreset {
         title: "Secretary",
-        min_license_level: None,
+        scopes: DISTRICT_AND_SECTION,
+        min_license_level: Some("Ordained"),
+        min_age: None,
+        max_age: None,
+        sex: SexRule::Any,
+    },
+    // National events only, in addition to the departmental positions.
+    PositionPreset {
+        title: "General Superintendent",
+        scopes: NATIONAL_ONLY,
+        min_license_level: Some("Ordained"),
         min_age: None,
         max_age: None,
         sex: SexRule::Any,
     },
     PositionPreset {
-        title: "Apostolic Men's Department President",
-        min_license_level: None,
+        title: "General Secretary",
+        scopes: NATIONAL_ONLY,
+        min_license_level: Some("Ordained"),
         min_age: None,
         max_age: None,
-        sex: SexRule::MaleOnly,
+        sex: SexRule::Any,
     },
     PositionPreset {
-        title: "Apostolic Men's Secretary",
-        min_license_level: None,
+        title: "General Treasurer",
+        scopes: NATIONAL_ONLY,
+        min_license_level: Some("Ordained"),
         min_age: None,
         max_age: None,
-        sex: SexRule::MaleOnly,
+        sex: SexRule::Any,
+    },
+    PositionPreset {
+        title: "Region 1 Assistant Superintendent",
+        scopes: NATIONAL_ONLY,
+        min_license_level: Some("Ordained"),
+        min_age: None,
+        max_age: None,
+        sex: SexRule::Any,
+    },
+    PositionPreset {
+        title: "Region 2 Assistant Superintendent",
+        scopes: NATIONAL_ONLY,
+        min_license_level: Some("Ordained"),
+        min_age: None,
+        max_age: None,
+        sex: SexRule::Any,
+    },
+    PositionPreset {
+        title: "Region 3 Assistant Superintendent",
+        scopes: NATIONAL_ONLY,
+        min_license_level: Some("Ordained"),
+        min_age: None,
+        max_age: None,
+        sex: SexRule::Any,
     },
 ];
 
 /// License levels loaded into the managed list when it is empty (a fresh install),
-/// lowest to highest (decision 16). The list is not supplied yet, so nothing is
-/// loaded; fill it in and the start-up seeding picks it up.
-pub const COMMON_LICENSE_LEVELS: &[&str] = &[];
+/// lowest to highest (decision 16). The managed list stays the source of truth:
+/// the operator can still rename, reorder and remove levels there.
+pub const COMMON_LICENSE_LEVELS: &[&str] = &["Local", "General", "Ordained"];
 
 /// How an election's scope is named when a common title is prefilled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -432,11 +580,44 @@ mod tests {
 
     #[test]
     fn preset_sex_rule_codes_match_the_store() {
-        let codes: Vec<&str> = COMMON_POSITIONS
+        let code = |title: &str| {
+            COMMON_POSITIONS
+                .iter()
+                .find(|preset| preset.title == title)
+                .unwrap_or_else(|| panic!("no preset {title}"))
+                .sex_rule_code()
+        };
+        assert_eq!(code("Apostolic Men's Department President"), "M");
+        assert_eq!(code("Apostolic Men's Department Secretary"), "M");
+        assert_eq!(code("Ladies Ministries Department President"), "F");
+        assert_eq!(code("Ladies Ministries Department Secretary"), "F");
+        assert_eq!(code("Presbyter"), "any");
+        assert_eq!(code("General Superintendent"), "any");
+    }
+
+    #[test]
+    fn presets_are_offered_only_in_their_scopes() {
+        let offered = |scope| {
+            COMMON_POSITIONS
+                .iter()
+                .filter(|preset| preset.offered_in(scope))
+                .count()
+        };
+        assert_eq!(offered(PresetScope::National), 16);
+        assert_eq!(offered(PresetScope::District), 12);
+        assert_eq!(offered(PresetScope::Section), 12);
+        assert!(
+            COMMON_POSITIONS
+                .iter()
+                .all(|preset| !preset.scopes.is_empty())
+        );
+        let presbyter = COMMON_POSITIONS
             .iter()
-            .map(PositionPreset::sex_rule_code)
-            .collect();
-        assert_eq!(codes, ["any", "any", "M", "M"]);
+            .find(|preset| preset.title == "Presbyter")
+            .unwrap();
+        assert!(!presbyter.offered_in(PresetScope::National));
+        assert!(presbyter.offered_in(PresetScope::District));
+        assert!(presbyter.offered_in(PresetScope::Section));
     }
 
     #[test]

@@ -21,10 +21,10 @@ use axum::{
     },
 };
 use election_core::session::Stage;
+use maud::{PreEscaped, html};
 
 use crate::AppState;
 use crate::controller::{LiveSnapshot, PublicPhase};
-use crate::escape_html;
 use crate::results::{PublicResult, result_html, result_json};
 
 /// At most this many SSE streams at once; the next one gets 503 (decision 13).
@@ -201,21 +201,24 @@ pub(crate) async fn state_json_response(State(state): State<AppState>) -> Respon
 /// Large public venue display, using the same live state as voter pages.
 pub(crate) async fn display_page(State(state): State<AppState>) -> Response {
     let snapshot = state.controller.live_snapshot();
-    let election = snapshot
-        .info
-        .as_ref()
-        .map_or_else(String::new, |i| escape_html(&i.election));
+    let election = snapshot.info.as_ref().map_or("", |i| i.election.as_str());
     let live = live_block(&snapshot, false);
     // Server-rendered; the script reloads the page when this id changes.
     let (result_id, result) = visible_result(&snapshot).map_or_else(
         || (String::new(), String::new()),
         |r| (r.session_id.to_string(), result_html(r)),
     );
-    let body = format!(
-        "<link rel=\"stylesheet\" href=\"/assets/display.css\"><div class=\"venue-display\"><h1 data-field=\"election\">{election}</h1>{live}\
-         <div id=\"result-block\" data-result-id=\"{result_id}\">{result}</div></div>"
-    );
-    no_store(crate::web::page("Venue display", &body))
+    let body = html! {
+        link rel="stylesheet" href="/assets/display.css";
+        div.venue-display {
+            h1 data-field="election" { (election) }
+            (PreEscaped(live))
+            div #result-block data-result-id=(result_id) {
+                (PreEscaped(result))
+            }
+        }
+    };
+    no_store(crate::web::page("Venue display", &body.into_string()))
 }
 
 /// `GET /session/events`: the current state on connect, then every change.
@@ -254,11 +257,11 @@ pub(crate) async fn events(State(state): State<AppState>) -> Response {
 /// script's random delay has passed (decision 14).
 #[must_use]
 pub fn live_block(snapshot: &LiveSnapshot, ballot_link: bool) -> String {
-    let phase = snapshot.state.phase;
-    let (title, scope) = snapshot.info.as_ref().map_or_else(
-        || (String::new(), String::new()),
-        |info| (escape_html(&info.title), escape_html(&info.scope)),
-    );
+    let phase = phase_name(snapshot.state.phase);
+    let (title, scope) = snapshot
+        .info
+        .as_ref()
+        .map_or(("", ""), |info| (info.title.as_str(), info.scope.as_str()));
     let stage = match snapshot.state.stage {
         Some(Stage::Two) => Stage::Two,
         _ => Stage::One,
@@ -267,57 +270,61 @@ pub fn live_block(snapshot: &LiveSnapshot, ballot_link: bool) -> String {
         || election_core::setup::StageNames::defaults().label_for(stage),
         |info| info.stage_names.label_for(stage),
     );
-    let stage_label = escape_html(&stage_label);
-    let mut out = format!(
-        "<div id=\"session-live\" data-ballot=\"{}\" data-version=\"{}\" aria-live=\"polite\">",
-        u8::from(ballot_link),
-        snapshot.state.version
-    );
-    let section = |name: &str, body: &str| {
-        let hidden = if phase_name(phase) == name {
-            ""
-        } else {
-            " hidden"
-        };
-        format!("<section data-phase=\"{name}\"{hidden}>{body}</section>")
+    let announcement = html! {
+        p {
+            strong data-field="title" { (title) }
+            ", "
+            span data-field="stage_label" { (stage_label) }
+        }
+        p {
+            "Who may vote: "
+            span data-field="scope" { (scope) }
+        }
     };
-    let announcement = format!(
-        "<p><strong data-field=\"title\">{title}</strong>, \
-         <span data-field=\"stage_label\">{stage_label}</span></p>\
-         <p>Who may vote: <span data-field=\"scope\">{scope}</span></p>"
-    );
-    out.push_str(&section("waiting", "<p>No position is open.</p>"));
-    out.push_str(&section(
-        "open",
-        &format!("{announcement}<p class=\"timer\">Time left: <span data-field=\"countdown\" aria-live=\"off\">&nbsp;</span></p>"),
-    ));
-    out.push_str(&section(
-        "closing",
-        &format!("{announcement}<p>Voting is closing.</p>"),
-    ));
-    out.push_str(&section(
-        "paused",
-        &format!("{announcement}<p>Voting is paused. Please wait for the operator.</p>"),
-    ));
-    out.push_str(&section(
-        "closed",
-        &format!("{announcement}<p>Voting is closed.</p>"),
-    ));
-    if ballot_link {
-        out.push_str(
-            "<p id=\"ballot-link\" hidden><a class=\"button\" href=\"/vote/ballot\">Open the ballot</a></p>",
-        );
+    html! {
+        div #session-live data-ballot=(u8::from(ballot_link)) data-version=(snapshot.state.version) aria-live="polite" {
+            section data-phase="waiting" hidden[phase != "waiting"] {
+                p { "No position is open." }
+            }
+            section data-phase="open" hidden[phase != "open"] {
+                (announcement)
+                p.timer {
+                    "Time left: "
+                    span data-field="countdown" aria-live="off" { "\u{00a0}" }
+                }
+            }
+            section data-phase="closing" hidden[phase != "closing"] {
+                (announcement)
+                p { "Voting is closing." }
+            }
+            section data-phase="paused" hidden[phase != "paused"] {
+                (announcement)
+                p { "Voting is paused. Please wait for the operator." }
+            }
+            section data-phase="closed" hidden[phase != "closed"] {
+                (announcement)
+                p { "Voting is closed." }
+            }
+            @if ballot_link {
+                p #ballot-link hidden {
+                    a.button href="/vote/ballot" { "Open the ballot" }
+                }
+            }
+        }
+        noscript {
+            p {
+                a.button href="/vote" { "Refresh this page" }
+                " to see changes."
+            }
+            @if ballot_link {
+                p {
+                    a.button href="/vote/ballot" { "Open the ballot" }
+                }
+            }
+        }
+        script src="/assets/session-live.js" defer {}
     }
-    out.push_str("</div>");
-    out.push_str(
-        "<noscript><p><a class=\"button\" href=\"/vote\">Refresh this page</a> to see changes.</p>",
-    );
-    if ballot_link {
-        out.push_str("<p><a class=\"button\" href=\"/vote/ballot\">Open the ballot</a></p>");
-    }
-    out.push_str("</noscript>");
-    out.push_str("<script src=\"/assets/session-live.js\" defer></script>");
-    out
+    .into_string()
 }
 
 #[cfg(test)]

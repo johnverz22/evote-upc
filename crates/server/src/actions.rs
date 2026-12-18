@@ -8,18 +8,20 @@
 
 use axum::{
     Extension, Form,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{IntoResponse, Redirect, Response},
 };
 use election_core::rules::PositionState;
 use election_core::session::{self, Stage};
+use maud::{Markup, html};
 use serde::Deserialize;
-use store::PositionRecord;
+use store::{ElectionSummary, PositionRecord};
 
 use crate::controller::ControllerError;
 use crate::session::AuthenticatedOperator;
-use crate::{AppState, escape_html, operator_error_response, require_reason, web};
+use crate::ui::{self, ButtonKind, Field, Tone};
+use crate::{AppState, operator_error_response, operator_message_response, require_reason};
 
 fn console_href(election_id: i64) -> String {
     format!("/operator/elections/{election_id}/console")
@@ -30,19 +32,32 @@ fn refusal(error: ControllerError, election_id: i64) -> Response {
     let back = console_href(election_id);
     match error {
         ControllerError::Store(error) => operator_error_response(error, &back),
-        other => (
-            StatusCode::CONFLICT,
-            Html(format!(
-                "<p>{}</p><p><a href=\"{back}\">Back to the console</a></p>",
-                escape_html(&other.to_string())
-            )),
-        )
-            .into_response(),
+        other => operator_message_response(StatusCode::CONFLICT, &other.to_string(), &back),
     }
 }
 
 fn not_found() -> Response {
     StatusCode::NOT_FOUND.into_response()
+}
+
+async fn election_of(
+    state: &AppState,
+    election_id: i64,
+) -> Result<Option<ElectionSummary>, Response> {
+    match state.store.elections().await {
+        Ok(rows) => Ok(rows.into_iter().find(|e| e.id == election_id)),
+        Err(error) => Err(operator_error_response(error, &console_href(election_id))),
+    }
+}
+
+fn action_shell<'a>(
+    title: &'a str,
+    election: &'a ElectionSummary,
+    crumbs: &'a [(&'a str, &'a str)],
+) -> ui::Shell<'a> {
+    let mut shell = ui::Shell::for_election(title, election, ui::Tab::Console);
+    shell.breadcrumbs = crumbs;
+    shell
 }
 
 async fn position_of(
@@ -58,10 +73,15 @@ async fn position_of(
 
 fn stage_of(position: &PositionRecord) -> Option<Stage> {
     match PositionState::parse(&position.state)? {
-        PositionState::Ready => Some(Stage::One),
+        PositionState::Draft | PositionState::Ready => Some(Stage::One),
         PositionState::Stage2Ready => Some(Stage::Two),
         _ => None,
     }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct StartQuery {
+    q: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -72,7 +92,14 @@ pub(crate) struct StartForm {
 pub(crate) async fn start_page(
     State(state): State<AppState>,
     Path((election_id, position_id)): Path<(i64, i64)>,
+    Query(query): Query<StartQuery>,
 ) -> Response {
+    let Some(election) = (match election_of(&state, election_id).await {
+        Ok(e) => e,
+        Err(r) => return r,
+    }) else {
+        return not_found();
+    };
     let position = match position_of(&state, election_id, position_id).await {
         Ok(Some(position)) => position,
         Ok(None) => return not_found(),
@@ -90,38 +117,213 @@ pub(crate) async fn start_page(
         position.s2_seconds
     };
     let delay = state.store.ballot_delay_max_seconds().await.unwrap_or(20);
-    let warning = if seconds < delay + 30 {
-        format!(
-            "<p role=\"alert\">This is short: the ballot delay can be up to {delay} seconds, \
-             which leaves voters little time. Consider at least {} seconds.</p>",
-            delay + 30
-        )
-    } else {
-        String::new()
-    };
     let stage_label = match state.store.stage_names(election_id).await {
         Ok(Some(names)) => names.label_for(stage),
         Ok(None) => return not_found(),
         Err(error) => return operator_error_response(error, &console_href(election_id)),
     };
-    web::page(
-        "Start a position",
-        &format!(
-            "<h1>Start {}</h1><p>{}. Voting opens at once for every unlocked voter.</p>{warning}\
-             <form method=post action=\"/operator/elections/{election_id}/positions/{position_id}/start\">\
-             <label>Duration in seconds ({} to {}) \
-             <input name=seconds type=number min={} max={} value=\"{seconds}\" required></label>\
-             <button>Start</button></form><p><a href=\"{}\">Cancel</a></p>",
-            escape_html(&position.title),
-            escape_html(&stage_label),
-            session::MIN_DURATION_SECONDS,
-            session::MAX_DURATION_SECONDS,
-            session::MIN_DURATION_SECONDS,
-            session::MAX_DURATION_SECONDS,
-            console_href(election_id),
-        ),
-    )
-    .into_response()
+    let back = console_href(election_id);
+    let here = format!("/operator/elections/{election_id}/positions/{position_id}/start");
+    let pos_base = format!("/operator/elections/{election_id}/positions/{position_id}");
+
+    let confirm_nominees = if stage == Stage::One {
+        let nominees = match state.store.nominees(position_id).await {
+            Ok(rows) => rows,
+            Err(error) => return operator_error_response(error, &back),
+        };
+        let voters = match state
+            .store
+            .eligible_roll_voters_for_position(position_id)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => return operator_error_response(error, &back),
+        };
+        let search = query.q.as_deref().map(str::trim).unwrap_or("");
+        let search_lower = search.to_lowercase();
+        let filtered_voters: Vec<_> = voters
+            .iter()
+            .filter(|v| {
+                search_lower.is_empty() || v.display_name.to_lowercase().contains(&search_lower)
+            })
+            .collect();
+
+        let nominee_rows: Vec<Vec<Markup>> = nominees
+            .iter()
+            .map(|n| {
+                let (status, tone) = if n.outside_person {
+                    ("Outside person", Tone::Info)
+                } else if n.qualified {
+                    ("Qualified", Tone::Success)
+                } else {
+                    ("Exception", Tone::Warn)
+                };
+                vec![
+                    html! { (n.display_name) },
+                    ui::status_badge(status, tone),
+                    html! {
+                        @if let Some(reason) = &n.qualification_reason {
+                            (reason) " "
+                        }
+                        @if let Some(reason) = &n.exception_reason {
+                            "Reason: " (reason)
+                        }
+                    },
+                    html! {
+                        form method="post" action={ (pos_base) "/nominees/" (n.id) "/remove" } {
+                            input type="hidden" name="next" value="start";
+                            (ui::button("Remove", ButtonKind::Danger))
+                        }
+                    },
+                ]
+            })
+            .collect();
+
+        let pool_rows: Vec<Vec<Markup>> = filtered_voters
+            .iter()
+            .map(|v| {
+                let already = nominees.iter().any(|n| n.voter_id == Some(v.id));
+                let eligibility = if v.qualified {
+                    ui::status_badge("Qualified", Tone::Success)
+                } else {
+                    ui::status_badge(
+                        v.qualification_reason.as_deref().unwrap_or("Not qualified"),
+                        Tone::Warn,
+                    )
+                };
+                let action = if already {
+                    ui::status_badge("Nominated", Tone::Info)
+                } else if v.qualified {
+                    html! {
+                        form method="post" action={ (pos_base) "/nominees/roll" } {
+                            input type="hidden" name="voter_id" value=(v.id);
+                            input type="hidden" name="next" value="start";
+                            (ui::button("Add", ButtonKind::Secondary))
+                        }
+                    }
+                } else {
+                    html! {
+                        form method="post" action={ (pos_base) "/nominees/roll" } {
+                            input type="hidden" name="voter_id" value=(v.id);
+                            input type="hidden" name="next" value="start";
+                            input type="text" name="exception_reason" placeholder="Exception reason" required;
+                            " "
+                            (ui::button("Add with exception", ButtonKind::Secondary))
+                        }
+                    }
+                };
+                vec![
+                    html! { (v.display_name) },
+                    html! { (v.license_number) },
+                    eligibility,
+                    action,
+                ]
+            })
+            .collect();
+
+        Some(html! {
+            (ui::card(Some("Confirm nominees"), html! {
+                @if nominees.is_empty() {
+                    (ui::alert(Tone::Warn, "No nominees yet. Add at least one nominee before starting."))
+                } @else if nominees.len() == 1 {
+                    (ui::alert(Tone::Info, "Unopposed (single nominee). Confirming will mark the position ready so it can be elected unopposed."))
+                }
+                (ui::data_table(
+                    &["Name", "Status", "Notes", "Actions"],
+                    &nominee_rows,
+                    "No nominees yet.",
+                ))
+            }))
+            (ui::card(Some("Roll voters in scope"), html! {
+                form method="get" action=(here) {
+                    (ui::field(Field {
+                        label: "Search by name",
+                        name: "q",
+                        value: (!search.is_empty()).then_some(search),
+                        ..Field::default()
+                    }))
+                    div.actions {
+                        (ui::button("Search", ButtonKind::Secondary))
+                        @if !search.is_empty() {
+                            " "
+                            (ui::link_button("Clear", &here))
+                        }
+                    }
+                }
+                (ui::data_table(
+                    &["Name", "License", "Eligibility", "Actions"],
+                    &pool_rows,
+                    "No matching roll voters in scope.",
+                ))
+            }))
+            (ui::card(Some("Add outside person"), html! {
+                form method="post" action={ (pos_base) "/nominees/outside" } {
+                    input type="hidden" name="next" value="start";
+                    (ui::field(Field { label: "Name", name: "name", required: true, ..Field::default() }))
+                    (ui::field(Field { label: "Note (optional)", name: "note", ..Field::default() }))
+                    (ui::field(Field {
+                        label: "Reason",
+                        name: "exception_reason",
+                        required: true,
+                        ..Field::default()
+                    }))
+                    (ui::button("Add outside nominee", ButtonKind::Secondary))
+                }
+            }))
+        })
+    } else {
+        None
+    };
+
+    let heading = format!("Start {}", position.title);
+    let seconds_str = seconds.to_string();
+    let duration_label = format!(
+        "Duration in seconds ({} to {})",
+        session::MIN_DURATION_SECONDS,
+        session::MAX_DURATION_SECONDS
+    );
+    let start_label = if position.state == "draft" {
+        "Confirm nominees and start"
+    } else {
+        "Start"
+    };
+    let crumbs = [("Console", back.as_str())];
+    let body = html! {
+        p { (stage_label) ". Voting opens at once for every unlocked voter." }
+        @if let Some(nominees_block) = confirm_nominees {
+            (nominees_block)
+        }
+        (ui::card(Some("Start session"), html! {
+            @if seconds < delay + 30 {
+                (ui::alert(
+                    Tone::Warn,
+                    &format!(
+                        "This is short: the ballot delay can be up to {delay} seconds, \
+                         which leaves voters little time. Consider at least {} seconds.",
+                        delay + 30
+                    ),
+                ))
+            }
+            form method="post" action=(here) {
+                (ui::field(Field {
+                    label: &duration_label,
+                    name: "seconds",
+                    kind: "number",
+                    value: Some(&seconds_str),
+                    min: Some(i64::from(session::MIN_DURATION_SECONDS)),
+                    max: Some(i64::from(session::MAX_DURATION_SECONDS)),
+                    required: true,
+                    ..Field::default()
+                }))
+                div.actions {
+                    (ui::link_button("Cancel", &back))
+                    " "
+                    (ui::button(start_label, ButtonKind::Primary))
+                }
+            }
+        }))
+    };
+    ui::operator_shell(action_shell(&heading, &election, &crumbs), body).into_response()
 }
 
 pub(crate) async fn start_submit(
@@ -141,6 +343,15 @@ pub(crate) async fn start_submit(
             election_id,
         );
     };
+    if position.state == "draft" {
+        let start_url = format!("/operator/elections/{election_id}/positions/{position_id}/start");
+        if let Err(error) = state.store.mark_position_ready(position_id).await {
+            return operator_error_response(error, &start_url);
+        }
+        if position.nominee_count == 1 {
+            return Redirect::to(&console_href(election_id)).into_response();
+        }
+    }
     match state
         .controller
         .start(position_id, stage, form.seconds)
@@ -170,25 +381,49 @@ pub(crate) struct ExtendForm {
     reason: String,
 }
 
-pub(crate) async fn extend_page(Path((election_id, session_id)): Path<(i64, i64)>) -> Response {
+pub(crate) async fn extend_page(
+    State(state): State<AppState>,
+    Path((election_id, session_id)): Path<(i64, i64)>,
+) -> Response {
+    let Some(election) = (match election_of(&state, election_id).await {
+        Ok(e) => e,
+        Err(r) => return r,
+    }) else {
+        return not_found();
+    };
+    let back = console_href(election_id);
     let here = format!("/operator/elections/{election_id}/sessions/{session_id}/extend");
-    web::page(
-        "Extend the session",
-        &format!(
-            "<h1>Extend the session</h1>\
-             <p>Adds time to the deadline. This needs a reason and is recorded.</p>\
-             <form method=post action=\"{here}\">\
-             <label>Seconds to add ({} to {}) <input name=seconds type=number min={} max={} value=30 required></label>\
-             <label>Reason <input name=reason required></label>\
-             <button>Extend</button></form><p><a href=\"{}\">Cancel</a></p>",
-            session::MIN_EXTEND_SECONDS,
-            session::MAX_EXTEND_SECONDS,
-            session::MIN_EXTEND_SECONDS,
-            session::MAX_EXTEND_SECONDS,
-            console_href(election_id),
-        ),
-    )
-    .into_response()
+    let label = format!(
+        "Seconds to add ({} to {})",
+        session::MIN_EXTEND_SECONDS,
+        session::MAX_EXTEND_SECONDS
+    );
+    let crumbs = [("Console", back.as_str())];
+    let body = ui::card(
+        None,
+        html! {
+            p { "Adds time to the deadline. This needs a reason and is recorded." }
+            form method="post" action=(here) {
+                (ui::field(Field {
+                    label: &label,
+                    name: "seconds",
+                    kind: "number",
+                    value: Some("30"),
+                    min: Some(i64::from(session::MIN_EXTEND_SECONDS)),
+                    max: Some(i64::from(session::MAX_EXTEND_SECONDS)),
+                    required: true,
+                    ..Field::default()
+                }))
+                (ui::field(Field { label: "Reason", name: "reason", required: true, ..Field::default() }))
+                div.actions {
+                    (ui::link_button("Cancel", &back))
+                    " "
+                    (ui::button("Extend", ButtonKind::Primary))
+                }
+            }
+        },
+    );
+    ui::operator_shell(action_shell("Extend the session", &election, &crumbs), body).into_response()
 }
 
 pub(crate) async fn extend_submit(
@@ -234,35 +469,59 @@ pub(crate) async fn resume_page(
     State(state): State<AppState>,
     Path((election_id, session_id)): Path<(i64, i64)>,
 ) -> Response {
+    let Some(election) = (match election_of(&state, election_id).await {
+        Ok(e) => e,
+        Err(r) => return r,
+    }) else {
+        return not_found();
+    };
     let session = match suspended_session(&state, election_id, session_id).await {
         Ok(Some(session)) => session,
         Ok(None) => return not_found(),
         Err(response) => return response,
     };
+    let back = console_href(election_id);
     let here = format!("/operator/elections/{election_id}/sessions/{session_id}/resume");
     let seconds = session.duration_seconds.clamp(
         i64::from(session::MIN_DURATION_SECONDS),
         i64::from(session::MAX_DURATION_SECONDS),
     );
-    web::page(
-        "Resume the session",
-        &format!(
-            "<h1>Resume the session</h1>\
-             <p>The server restarted, so this session is paused. Resuming reopens voting for \
-             the time below, counted from now. Voters unlock again first. This needs a reason \
-             and is recorded.</p>\
-             <form method=post action=\"{here}\">\
-             <label>Seconds of voting ({} to {}) <input name=seconds type=number min={} max={} value=\"{seconds}\" required></label>\
-             <label>Reason <input name=reason required></label>\
-             <button>Resume</button></form><p><a href=\"{}\">Cancel</a></p>",
-            session::MIN_DURATION_SECONDS,
-            session::MAX_DURATION_SECONDS,
-            session::MIN_DURATION_SECONDS,
-            session::MAX_DURATION_SECONDS,
-            console_href(election_id),
-        ),
-    )
-    .into_response()
+    let seconds_str = seconds.to_string();
+    let label = format!(
+        "Seconds of voting ({} to {})",
+        session::MIN_DURATION_SECONDS,
+        session::MAX_DURATION_SECONDS
+    );
+    let crumbs = [("Console", back.as_str())];
+    let body = ui::card(
+        None,
+        html! {
+            p {
+                "The server restarted, so this session is paused. Resuming reopens voting for \
+                 the time below, counted from now. Voters unlock again first. This needs a reason \
+                 and is recorded."
+            }
+            form method="post" action=(here) {
+                (ui::field(Field {
+                    label: &label,
+                    name: "seconds",
+                    kind: "number",
+                    value: Some(&seconds_str),
+                    min: Some(i64::from(session::MIN_DURATION_SECONDS)),
+                    max: Some(i64::from(session::MAX_DURATION_SECONDS)),
+                    required: true,
+                    ..Field::default()
+                }))
+                (ui::field(Field { label: "Reason", name: "reason", required: true, ..Field::default() }))
+                div.actions {
+                    (ui::link_button("Cancel", &back))
+                    " "
+                    (ui::button("Resume", ButtonKind::Primary))
+                }
+            }
+        },
+    );
+    ui::operator_shell(action_shell("Resume the session", &election, &crumbs), body).into_response()
 }
 
 pub(crate) async fn resume_submit(
@@ -298,11 +557,18 @@ pub(crate) async fn void_page(
     State(state): State<AppState>,
     Path((election_id, position_id)): Path<(i64, i64)>,
 ) -> Response {
+    let Some(election) = (match election_of(&state, election_id).await {
+        Ok(e) => e,
+        Err(r) => return r,
+    }) else {
+        return not_found();
+    };
     let position = match position_of(&state, election_id, position_id).await {
         Ok(Some(position)) => position,
         Ok(None) => return not_found(),
         Err(response) => return response,
     };
+    let back = console_href(election_id);
     let here = format!("/operator/elections/{election_id}/positions/{position_id}/void");
     let effect = if PositionState::parse(&position.state).is_some_and(session::is_unfinished) {
         "Every session of this position is marked void and its votes are kept but not counted. \
@@ -310,19 +576,18 @@ pub(crate) async fn void_page(
     } else {
         "This position has nothing to void."
     };
-    web::page(
-        "Void a position",
-        &format!(
-            "<h1>Void {}</h1><p>{effect}</p>\
-             <p>This needs a reason and is recorded.</p>\
-             <form method=post action=\"{here}\">\
-             <label>Reason <input name=reason required></label>\
-             <button>Void</button></form><p><a href=\"{}\">Cancel</a></p>",
-            escape_html(&position.title),
-            console_href(election_id),
-        ),
-    )
-    .into_response()
+    let heading = format!("Void {}", position.title);
+    let crumbs = [("Console", back.as_str())];
+    let body = ui::card(
+        None,
+        html! {
+            p { (effect) }
+            p { "This needs a reason and is recorded." }
+            (ui::reason_form(&here, "Reason", "Void", ButtonKind::Danger))
+            p { (ui::link_button("Cancel", &back)) }
+        },
+    );
+    ui::operator_shell(action_shell(&heading, &election, &crumbs), body).into_response()
 }
 
 pub(crate) async fn void_submit(
@@ -361,43 +626,57 @@ pub(crate) async fn vacate_page(
     State(state): State<AppState>,
     Path((election_id, position_id)): Path<(i64, i64)>,
 ) -> Response {
+    let Some(election) = (match election_of(&state, election_id).await {
+        Ok(e) => e,
+        Err(r) => return r,
+    }) else {
+        return not_found();
+    };
     let position = match position_of(&state, election_id, position_id).await {
         Ok(Some(position)) => position,
         Ok(None) => return not_found(),
         Err(response) => return response,
     };
+    let back = console_href(election_id);
     let here = format!("/operator/elections/{election_id}/positions/{position_id}/vacate");
+    let heading = format!("Vacate {}", position.title);
+    let crumbs = [("Console", back.as_str())];
     if position.state != "elected" {
-        return web::page(
-            "Vacate a position",
-            &format!(
-                "<h1>Vacate {}</h1><p>Only an elected position can be vacated.</p>\
-                 <p><a href=\"{}\">Back to the console</a></p>",
-                escape_html(&position.title),
-                console_href(election_id),
-            ),
-        )
-        .into_response();
+        let body = ui::card(
+            None,
+            html! {
+                (ui::alert(Tone::Info, "Only an elected position can be vacated."))
+                p { (ui::link_button("Back to the console", &back)) }
+            },
+        );
+        return ui::operator_shell(action_shell(&heading, &election, &crumbs), body)
+            .into_response();
     }
-    web::page(
-        "Vacate a position",
-        &format!(
-            "<h1>Vacate {}</h1>\
-             <p>The seat is declared empty. This position keeps its result and is marked \
-             vacated. A new round of the same position is created for stage 1, \
-             with the same title, scope, rules and number of registered voters. The \
-             nominees are copied, except the previous holder.</p>\
-             <p>This needs a reason and is recorded.</p>\
-             <form method=post action=\"{here}\">\
-             <label>Reason <input name=reason required></label>\
-             <label><input type=checkbox name=allow_previous_holder value=yes> \
-             Allow the previous holder to stand again</label>\
-             <button>Vacate</button></form><p><a href=\"{}\">Cancel</a></p>",
-            escape_html(&position.title),
-            console_href(election_id),
-        ),
-    )
-    .into_response()
+    let body = ui::card(
+        None,
+        html! {
+            p {
+                "The seat is declared empty. This position keeps its result and is marked \
+                 vacated. A new round of the same position is created for stage 1, \
+                 with the same title, scope, rules and number of registered voters. The \
+                 nominees are copied, except the previous holder."
+            }
+            p { "This needs a reason and is recorded." }
+            form method="post" action=(here) {
+                (ui::field(Field { label: "Reason", name: "reason", required: true, ..Field::default() }))
+                label.check {
+                    input type="checkbox" name="allow_previous_holder" value="yes";
+                    span { "Allow the previous holder to stand again" }
+                }
+                div.actions {
+                    (ui::link_button("Cancel", &back))
+                    " "
+                    (ui::button("Vacate", ButtonKind::Danger))
+                }
+            }
+        },
+    );
+    ui::operator_shell(action_shell(&heading, &election, &crumbs), body).into_response()
 }
 
 pub(crate) async fn vacate_submit(
@@ -589,7 +868,7 @@ mod tests {
         // The page asks for a reason and says nothing of TOTP.
         let (status, page) = fetch(&f, &uri).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(page.contains("name=reason"));
+        assert!(page.contains("name=\"reason\""));
         assert!(!page.contains("TOTP") && !page.contains("step-up"));
 
         // An empty reason is refused and changes nothing.
@@ -632,7 +911,7 @@ mod tests {
         let (status, page) = fetch(&f, &uri).await;
         assert_eq!(status, StatusCode::OK);
         assert!(page.contains("stage 1"));
-        assert!(page.contains("name=reason"));
+        assert!(page.contains("name=\"reason\""));
         assert!(!page.contains("TOTP") && !page.contains("step-up"));
 
         // An empty or blank reason is refused and nothing changes.
@@ -806,8 +1085,8 @@ mod tests {
         let uri = format!("{}/vacate", base(&f, unopposed));
         let (status, page) = fetch(&f, &uri).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(page.contains("name=reason"));
-        assert!(page.contains("name=allow_previous_holder"));
+        assert!(page.contains("name=\"reason\""));
+        assert!(page.contains("name=\"allow_previous_holder\""));
 
         // A blank reason is refused and changes nothing.
         let (status, ..) = f.post(&uri, "reason=%20%20").await;
@@ -851,7 +1130,7 @@ mod tests {
         let (status, page) = fetch(&f, &uri).await;
         assert_eq!(status, StatusCode::OK);
         assert!(page.contains("Only an elected position can be vacated"));
-        assert!(!page.contains("name=reason"));
+        assert!(!page.contains("name=\"reason\""));
         let (status, ..) = f.post(&uri, "reason=no").await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(state_of(&f, contested).await, "ready");
@@ -864,5 +1143,76 @@ mod tests {
         assert_eq!(fetch(&f, &other).await.0, StatusCode::NOT_FOUND);
         assert_eq!(f.post(&other, "reason=no").await.0, StatusCode::NOT_FOUND);
         assert!(audit_details(&f, "position_vacated").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirm_nominees_at_session_start_searches_adds_and_starts() {
+        let f = fixture(true).await;
+        f.pass_gate().await;
+        // Vacate the unopposed position to get a fresh draft position with 0 nominees.
+        let unopposed = f.positions[2];
+        let (status, ..) = f
+            .post(&format!("{}/elect-unopposed", base(&f, unopposed)), "")
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, ..) = f
+            .post(&format!("{}/vacate", base(&f, unopposed)), "reason=moved")
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+
+        let draft = f
+            .store
+            .positions(f.election)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.state == "draft")
+            .unwrap();
+
+        // Console offers Start for the draft position.
+        let (_, console_body) = fetch(&f, &crate::console::tests::console(&f)).await;
+        assert!(console_body.contains(&format!("{}/start\"", base(&f, draft.id))));
+
+        // Confirm nominees screen shows the roll voter in scope and filters by q.
+        let start_url = format!("{}/start", base(&f, draft.id));
+        let (status, page) = fetch(&f, &start_url).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("Confirm nominees"));
+        assert!(page.contains("Ana Secretvoter"));
+        assert!(page.contains("Confirm nominees and start"));
+
+        let (_, filtered) = fetch(&f, &format!("{start_url}?q=nobody")).await;
+        assert!(!filtered.contains("Ana Secretvoter"));
+
+        // Add the roll voter and an outside person, redirecting back to /start.
+        let voter_id = f
+            .store
+            .eligible_roll_voters_for_position(draft.id)
+            .await
+            .unwrap()[0]
+            .id;
+        let (status, loc, _) = f
+            .post(
+                &format!("{}/nominees/roll", base(&f, draft.id)),
+                &format!("voter_id={voter_id}&next=start"),
+            )
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc, start_url);
+
+        let (status, loc, _) = f
+            .post(
+                &format!("{}/nominees/outside", base(&f, draft.id)),
+                "name=Guest%20Candidate&exception_reason=invited&next=start",
+            )
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc, start_url);
+
+        // Submitting Start marks the draft position ready and opens the session.
+        let (status, loc, _) = f.post(&start_url, "seconds=60").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(loc, crate::console::tests::console(&f));
+        assert_eq!(state_of(&f, draft.id).await, "s1_open");
     }
 }

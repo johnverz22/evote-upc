@@ -80,6 +80,22 @@ test.describe('Quality: Accessibility, Mobile & Elderly UX', () => {
 
     // Review
     await phone.page.locator('input[name="choice"]:not([value="0"])').first().check({ force: true });
+    await expect(phone.page.locator('.choice.is-selected .choice-selected')).toBeVisible();
+    await expect(phone.page.locator('.choice.is-selected .choice-selected')).toContainText('Selected');
+
+    // Stage-name wrapping check at 390px and max text size (200%)
+    await phone.page.setViewportSize({ width: 390, height: 844 });
+    await phone.page.evaluate(() => {
+      document.documentElement.style.fontSize = '200%';
+      const label = document.querySelector('#session-live [data-field="stage_label"]');
+      if (label) label.textContent = 'Stage 1: Forty Character Stage Name Example Test!';
+    });
+    await assertNoHorizontalOverflow(phone.page);
+    await phone.page.evaluate(() => {
+      document.documentElement.removeAttribute('style');
+    });
+    await phone.page.setViewportSize({ width: 320, height: 640 });
+
     await phone.page.getByRole('button', { name: 'Review my choice' }).click();
     await checkPage('vote-review');
 

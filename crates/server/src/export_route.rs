@@ -10,7 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use crate::{AppState, live::json_string, operator_error_response};
+use crate::{AppState, live::json_string, operator_error_response, operator_message_response};
 
 /// The actor recorded for export entries.
 const ACTOR: &str = "operator";
@@ -33,11 +33,7 @@ fn attachment(name: &str, body: Vec<u8>) -> Response {
 }
 
 fn not_found() -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        crate::web::page("Not found", "<h1>Not found</h1>"),
-    )
-        .into_response()
+    operator_message_response(StatusCode::NOT_FOUND, "Not found.", "/operator/elections")
 }
 
 /// `GET /operator/elections/{id}/sessions/{session_id}/evidence.json`: the

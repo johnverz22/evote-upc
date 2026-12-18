@@ -15,10 +15,11 @@ use axum::{
 use election_core::domain::NomineeId;
 use election_core::rules::{Stage1Decision, Stage1Tally, Stage2Decision, Stage2Tally, TallyError};
 use election_core::session::Stage;
+use maud::html;
 use serde::Deserialize;
 use store::{PublishCheck, PublishDecision, PublishResult, Store, StoreError};
 
-use crate::{AppState, escape_html, operator_error_response, require_reason, web};
+use crate::{AppState, operator_error_response, operator_message_response, require_reason, ui};
 
 /// Why a session could not be published.
 #[derive(Debug, thiserror::Error)]
@@ -221,11 +222,7 @@ pub(crate) async fn publish_submit(
     match state.store.session_election_id(session_id).await {
         Ok(Some(id)) if id == election_id => {}
         Ok(_) => {
-            return (
-                StatusCode::NOT_FOUND,
-                web::page("Not found", "<h1>Not found</h1>"),
-            )
-                .into_response();
+            return operator_message_response(StatusCode::NOT_FOUND, "Not found.", &console);
         }
         Err(error) => return operator_error_response(error, &console),
     }
@@ -248,61 +245,51 @@ pub(crate) async fn publish_submit(
         Err(PublishError::Blocked(_)) => {
             let here =
                 format!("/operator/elections/{election_id}/sessions/{session_id}/reconciliation");
+            let body = html! {
+                (ui::alert(
+                    ui::Tone::Warn,
+                    "Reconciliation does not allow publishing yet: an R1 to R3 check failed, or \
+                     an R4 flag is not acknowledged.",
+                ))
+                p { (ui::link_button("Open the reconciliation page", &here)) }
+            };
             (
                 StatusCode::CONFLICT,
-                web::page(
-                    "Publishing blocked",
-                    &format!(
-                        "<h1>Publishing blocked</h1><p>Reconciliation does not allow publishing \
-                         yet: an R1 to R3 check failed, or an R4 flag is not acknowledged.</p>\
-                         <p><a href=\"{}\">Open the reconciliation page</a></p>",
-                        escape_html(&here)
-                    ),
+                ui::operator_shell(
+                    ui::Shell::new("Publishing blocked", ui::Section::Elections),
+                    body,
                 ),
             )
                 .into_response()
         }
         Err(PublishError::TieDecisionNeeded) => {
             let here = format!("/operator/elections/{election_id}/sessions/{session_id}/tie");
+            let body = html! {
+                (ui::alert(
+                    ui::Tone::Warn,
+                    "The operator decides a tie for first place and records a reason before this \
+                     result can be published.",
+                ))
+                p { (ui::link_button("Decide the tie", &here)) }
+            };
             (
                 StatusCode::CONFLICT,
-                web::page(
-                    "Tie for first place",
-                    &format!(
-                        "<h1>Tie for first place</h1><p>The operator decides a tie for first \
-                         place and records a reason before this result can be published.</p>\
-                         <p><a href=\"{}\">Decide the tie</a></p>",
-                        escape_html(&here)
-                    ),
+                ui::operator_shell(
+                    ui::Shell::new("Tie for first place", ui::Section::Elections),
+                    body,
                 ),
             )
                 .into_response()
         }
         Err(PublishError::Store(error)) => operator_error_response(error, &console),
-        Err(error @ (PublishError::BadTally(_) | PublishError::Rule(_))) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            web::page(
-                "Publish failed",
-                &format!(
-                    "<p>{}</p><a href=\"{}\">Back</a>",
-                    escape_html(&error.to_string()),
-                    escape_html(&console)
-                ),
-            ),
-        )
-            .into_response(),
-        Err(error) => (
-            StatusCode::CONFLICT,
-            web::page(
-                "Cannot publish",
-                &format!(
-                    "<p>{}</p><a href=\"{}\">Back</a>",
-                    escape_html(&error.to_string()),
-                    escape_html(&console)
-                ),
-            ),
-        )
-            .into_response(),
+        Err(error @ (PublishError::BadTally(_) | PublishError::Rule(_))) => {
+            operator_message_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &error.to_string(),
+                &console,
+            )
+        }
+        Err(error) => operator_message_response(StatusCode::CONFLICT, &error.to_string(), &console),
     }
 }
 

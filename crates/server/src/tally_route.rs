@@ -21,12 +21,13 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use election_core::reconcile::{R1, R2, R3};
+use maud::html;
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::keys::KeyLoadError;
 use crate::tally::{TallyError, TallyOutcome, run_tally};
-use crate::{AppState, escape_html, operator_error_response, web};
+use crate::{AppState, operator_error_response, operator_message_response, ui};
 
 /// Passes only a request whose peer address is a loopback address.
 ///
@@ -50,13 +51,16 @@ where
         if local {
             Ok(Self)
         } else {
+            let body = html! {
+                (ui::alert(
+                    ui::Tone::Error,
+                    "Opening the ballots is only possible from a browser on the server machine \
+                     itself, because the passphrase must not cross the network.",
+                ))
+            };
             Err((
                 StatusCode::FORBIDDEN,
-                web::page(
-                    "Tally",
-                    "<h1>Tally</h1><p>Opening the ballots is only possible from a browser on the \
-                     server machine itself, because the passphrase must not cross the network.</p>",
-                ),
+                ui::operator_shell(ui::Shell::new("Tally", ui::Section::Elections), body),
             )
                 .into_response())
         }
@@ -82,57 +86,98 @@ pub(crate) async fn tally_page(
     Path((election_id, session_id)): Path<(i64, i64)>,
 ) -> Response {
     let back = console_href(election_id);
+    let election = match state.store.elections().await {
+        Ok(rows) => rows.into_iter().find(|e| e.id == election_id),
+        Err(error) => return operator_error_response(error, &back),
+    };
+    let Some(election) = election else {
+        return operator_message_response(
+            StatusCode::NOT_FOUND,
+            "Not found.",
+            "/operator/elections",
+        );
+    };
     let stored = match state.store.stored_tally(session_id).await {
         Ok(stored) => stored,
         Err(error) => return operator_error_response(error, &back),
     };
     let body = if let Some(tally) = stored {
-        let status = if tally.published {
-            "published"
+        let (badge, status) = if tally.published {
+            (
+                ui::status_badge("Published", ui::Tone::Success),
+                "published",
+            )
         } else {
-            "not published yet; only the operator sees these counts"
+            (
+                ui::status_badge("Not published", ui::Tone::Warn),
+                "not published yet; only the operator sees these counts",
+            )
         };
-        format!(
-            "<h1>Tally</h1><p>This session has been tallied ({status}).</p>\
-             <p>Counts by nominee id, with abstentions and invalid ballots:</p>\
-             <pre>{}</pre><p>Invalid ballots: {}</p><p>Merkle root: <code>{}</code></p>\
-             {publish}<p><a href=\"{back}\">Back to the console</a></p>",
-            escape_html(&tally.counts_json),
-            tally.invalid,
-            escape_html(&tally.merkle_root),
-            publish = if tally.published {
-                String::new()
-            } else {
-                format!(
-                    "<h2>Publish</h2><p>Publishing runs the reconciliation checks again, makes \
-                     these counts public and moves the position on. It cannot be undone.</p>\
-                     <form method=post action=\"/operator/elections/{election_id}/sessions/\
-                     {session_id}/publish\"><label>Reason <input name=reason required></label>\
-                     <button>Publish</button></form>"
-                )
+        let publish_action =
+            format!("/operator/elections/{election_id}/sessions/{session_id}/publish");
+        let invalid_str = tally.invalid.to_string();
+        html! {
+            (ui::card(None, html! {
+                p { (badge) " This session has been tallied (" (status) ")." }
+                p { "Counts by nominee id, with abstentions and invalid ballots:" }
+                pre { (tally.counts_json) }
+                (ui::definition_list(&[
+                    ("Invalid ballots", html! { (invalid_str) }),
+                    ("Merkle root", html! { code { (tally.merkle_root) } }),
+                ]))
+            }))
+            @if !tally.published {
+                (ui::card(Some("Publish"), html! {
+                    p {
+                        "Publishing runs the reconciliation checks again, makes these counts \
+                         public and moves the position on. It cannot be undone."
+                    }
+                    (ui::reason_form(&publish_action, "Reason", "Publish", ui::ButtonKind::Primary))
+                }))
+            }
+            p { (ui::link_button("Back to the console", &back)) }
+        }
+    } else if state.tally.key_dir.is_none() {
+        html! {
+            (ui::alert(
+                ui::Tone::Warn,
+                "The server was started without EVOTE_KEY_DIR, so no key stick is mounted. \
+                 Restart it with the stick's directory to count.",
+            ))
+            p { (ui::link_button("Back to the console", &back)) }
+        }
+    } else {
+        ui::card(
+            Some("Count the ballots"),
+            html! {
+                p {
+                    "Open the ballots of this closed session and count them. Insert the key \
+                     stick, then type its passphrase. The key stays in memory only for the count \
+                     and is dropped at once. Five wrong passphrases lock this form for fifteen \
+                     minutes."
+                }
+                form method="post" action=(tally_href(election_id, session_id)) {
+                    (ui::field(ui::Field {
+                        label: "Key passphrase",
+                        name: "passphrase",
+                        kind: "password",
+                        autocomplete: Some("off"),
+                        required: true,
+                        ..ui::Field::default()
+                    }))
+                    div.actions {
+                        (ui::link_button("Cancel", &back))
+                        " "
+                        (ui::button("Count the ballots", ui::ButtonKind::Primary))
+                    }
+                }
             },
         )
-    } else if state.tally.key_dir.is_none() {
-        format!(
-            "<h1>Tally</h1><p>The server was started without <code>EVOTE_KEY_DIR</code>, so no \
-             key stick is mounted. Restart it with the stick's directory to count.</p>\
-             <p><a href=\"{back}\">Back to the console</a></p>"
-        )
-    } else {
-        format!(
-            "<h1>Tally</h1><p>Open the ballots of this closed session and count them. Insert \
-             the key stick, then type its passphrase. The key stays in memory only for the \
-             count and is dropped at once. Five wrong passphrases lock this form for fifteen \
-             minutes.</p>\
-             <form method=post action=\"{}\">\
-             <label>Key passphrase <input name=passphrase type=password \
-             autocomplete=off required></label>\
-             <button>Count the ballots</button></form>\
-             <p><a href=\"{back}\">Cancel</a></p>",
-            tally_href(election_id, session_id),
-        )
     };
-    web::page("Tally", &body).into_response()
+    let crumbs = [("Console", back.as_str())];
+    let mut shell = ui::Shell::for_election("Tally", &election, ui::Tab::Results);
+    shell.breadcrumbs = &crumbs;
+    ui::operator_shell(shell, body).into_response()
 }
 
 /// The passphrase form. No `Debug`, so it cannot be printed by accident.
@@ -178,17 +223,7 @@ pub(crate) async fn tally_submit(
 }
 
 fn refusal(status: StatusCode, message: &str, back: &str) -> Response {
-    (
-        status,
-        web::page(
-            "Tally",
-            &format!(
-                "<h1>Tally</h1><p>{}</p><p><a href=\"{back}\">Back</a></p>",
-                escape_html(message)
-            ),
-        ),
-    )
-        .into_response()
+    operator_message_response(status, message, back)
 }
 
 /// One clear reason for a refused tally. The text is the fixed `Display` of
@@ -518,7 +553,7 @@ mod tests {
     async fn the_right_passphrase_stores_the_tally_and_a_repeat_asks_for_none() {
         let s = setup(true, true, Some(key_dir())).await;
         let (_, form) = s.get_from(Some(peer([127, 0, 0, 1]))).await;
-        assert!(form.contains("name=passphrase") && form.contains("type=password"));
+        assert!(form.contains("name=\"passphrase\"") && form.contains("type=\"password\""));
 
         let (status, location, ..) = s.post(PASSPHRASE).await;
         assert_eq!(status, StatusCode::SEE_OTHER);

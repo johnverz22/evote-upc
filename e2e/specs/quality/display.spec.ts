@@ -28,9 +28,7 @@ test.describe('Display & Results TV screens', () => {
     await expect(page.locator('body')).toBeVisible();
   });
 
-  // Known issue found by axe-core: display.css sets dark body (#15130f) without overriding
-  // app.css paragraph color (#4a4438), giving 1.92:1 contrast on <p>No results have been published yet.</p>
-  test.fixme('Results page passes axe-core color-contrast on empty state', async ({
+  test('Results page passes axe-core color-contrast on empty state', async ({
     operatorPage,
     page,
     server,

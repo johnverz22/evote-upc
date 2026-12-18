@@ -20,7 +20,7 @@ use store::{StartupReport, Store, StoreError};
 use crate::clock::WallClock;
 use crate::controller::{ControllerError, SessionController};
 use crate::session::AuthenticatedOperator;
-use crate::{escape_html, operator_error_response, ui, web};
+use crate::{operator_error_response, operator_message_response, ui, web};
 
 const PAGE: &str = "/operator/startup";
 
@@ -216,14 +216,7 @@ fn respond(result: Result<(), ControllerError>) -> Response {
     match result {
         Ok(()) => Redirect::to(PAGE).into_response(),
         Err(ControllerError::Store(error)) => operator_error_response(error, PAGE),
-        Err(error) => (
-            StatusCode::CONFLICT,
-            Html(format!(
-                "<p>{}</p><a href=\"{PAGE}\">Back</a>",
-                escape_html(&error.to_string())
-            )),
-        )
-            .into_response(),
+        Err(error) => operator_message_response(StatusCode::CONFLICT, &error.to_string(), PAGE),
     }
 }
 

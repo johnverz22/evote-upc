@@ -15,10 +15,11 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use election_core::reconcile::{R1, R2, R3, R4, R4Reason};
+use maud::html;
 use serde::Deserialize;
 use store::SpoolState;
 
-use crate::{AppState, escape_html, operator_error_response, require_reason, web};
+use crate::{AppState, operator_error_response, operator_message_response, require_reason, ui};
 
 /// The spool state R2 uses. The page only displays it (`rerun` false, nothing
 /// is written); **Run again**, an acknowledgement and the tally re-run the
@@ -43,11 +44,7 @@ fn console_href(election_id: i64) -> String {
 }
 
 fn not_found() -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        web::page("Not found", "<h1>Not found</h1>"),
-    )
-        .into_response()
+    operator_message_response(StatusCode::NOT_FOUND, "Not found.", "/operator/elections")
 }
 
 /// A session that belongs to this election, or the 404 to return.
@@ -76,6 +73,13 @@ pub(crate) async fn page(
         return response;
     }
     let back = console_href(election_id);
+    let election = match state.store.elections().await {
+        Ok(rows) => rows.into_iter().find(|e| e.id == election_id),
+        Err(error) => return operator_error_response(error, &back),
+    };
+    let Some(election) = election else {
+        return not_found();
+    };
     let spool = match spool_state(&state, session_id, false).await {
         Ok(spool) => spool,
         Err(error) => return operator_error_response(error, &back),
@@ -140,27 +144,43 @@ pub(crate) async fn page(
         }
         R3::ChainBroken(error) => format!("FAIL: the audit chain is broken ({error})"),
     };
-    let r4 = match &result.r4 {
-        R4::Pass => "pass: every participant was eligible".to_owned(),
+    let r4_block = match &result.r4 {
+        R4::Pass => html! {
+            (ui::status_badge("Pass", ui::Tone::Success))
+            " pass: every participant was eligible"
+        },
         R4::Flagged(list) => {
-            let mut items = String::new();
-            for flag in list {
-                items.push_str(&format!(
-                    "<li>roll id {}: {}</li>",
-                    flag.voter.0,
-                    r4_reason_text(flag.reason)
-                ));
-            }
-            format!(
-                "FLAGGED: {} ({}). <ul>{items}</ul>",
-                list.len(),
-                if acknowledged {
-                    "acknowledged"
-                } else {
-                    "needs a typed acknowledgement before publishing"
+            let ack_text = if acknowledged {
+                "acknowledged"
+            } else {
+                "needs a typed acknowledgement before publishing"
+            };
+            html! {
+                (ui::status_badge("Flagged", ui::Tone::Warn))
+                " FLAGGED: " (list.len()) " (" (ack_text) ")."
+                ul {
+                    @for flag in list {
+                        li { "roll id " (flag.voter.0) ": " (r4_reason_text(flag.reason)) }
+                    }
                 }
-            )
+            }
         }
+    };
+
+    let r1_badge = if matches!(result.r1, R1::Pass) {
+        ui::status_badge("Pass", ui::Tone::Success)
+    } else {
+        ui::status_badge("Fail", ui::Tone::Error)
+    };
+    let r2_badge = if matches!(result.r2, R2::Pass) {
+        ui::status_badge("Pass", ui::Tone::Success)
+    } else {
+        ui::status_badge("Fail", ui::Tone::Error)
+    };
+    let r3_badge = if matches!(result.r3, R3::Pass) {
+        ui::status_badge("Pass", ui::Tone::Success)
+    } else {
+        ui::status_badge("Fail", ui::Tone::Error)
     };
 
     let tally = if result.allows_tally() {
@@ -173,50 +193,70 @@ pub(crate) async fn page(
     } else {
         "Publishing is blocked until every check passes and any R4 flag is acknowledged."
     };
+    let status_tone = if result.allows_publish(acknowledged) {
+        ui::Tone::Success
+    } else if result.allows_tally() {
+        ui::Tone::Warn
+    } else {
+        ui::Tone::Error
+    };
 
     let here = href(election_id, session_id);
-    let mut body = format!(
-        "<h1>Reconciliation</h1>\
-         <table><tbody>\
-         <tr><th>R1 receipts and ballots</th><td>{}</td></tr>\
-         <tr><th>R2 spool drained</th><td>{}</td></tr>\
-         <tr><th>R3 root and audit chain</th><td>{}</td></tr>\
-         <tr><th>R4 eligibility</th><td>{r4}</td></tr>\
-         </tbody></table>\
-         <p>{tally} {publish}</p>\
-         <form method=post action=\"{here}/run\"><button>Run again</button></form>",
-        escape_html(&r1),
-        escape_html(&r2),
-        escape_html(&r3),
-    );
-    if flags > 0 && !acknowledged {
-        body.push_str(&format!(
-            "<h2>Acknowledge the R4 flags</h2>\
-             <form method=post action=\"{here}/acknowledge\">\
-             <label>Reason <input name=reason required></label>\
-             <button>Acknowledge {flags} flagged</button></form>"
-        ));
-    }
-    body.push_str(&format!(
-        "<h2>R5 manual check</h2><p>R5 is checked by hand against the printed report. \
-         An optional note can be recorded after the event.</p>\
-         <form method=post action=\"{here}/note\">\
-         <label>Note <input name=note maxlength={} required></label>\
-         <button>Record note</button></form>",
-        store::R5_NOTE_MAX_CHARS
-    ));
-    if !notes.is_empty() {
-        body.push_str("<ul>");
-        for note in &notes {
-            body.push_str(&format!("<li>{}</li>", escape_html(note)));
+    let tally_url = format!("/operator/elections/{election_id}/sessions/{session_id}/tally");
+    let ack_action = format!("{here}/acknowledge");
+    let ack_submit = format!("Acknowledge {flags} flagged");
+    let body = html! {
+        (ui::alert(status_tone, &format!("{tally} {publish}")))
+        (ui::card(None, html! {
+            (ui::definition_list(&[
+                ("R1 receipts and ballots", html! { (r1_badge) " " (r1) }),
+                ("R2 spool drained", html! { (r2_badge) " " (r2) }),
+                ("R3 root and audit chain", html! { (r3_badge) " " (r3) }),
+                ("R4 eligibility", r4_block),
+            ]))
+            form method="post" action={ (here) "/run" } {
+                (ui::button("Run again", ui::ButtonKind::Secondary))
+            }
+        }))
+        @if flags > 0 && !acknowledged {
+            (ui::card(Some("Acknowledge the R4 flags"), ui::reason_form(
+                &ack_action,
+                "Reason",
+                &ack_submit,
+                ui::ButtonKind::Primary,
+            )))
         }
-        body.push_str("</ul>");
-    }
-    body.push_str(&format!(
-        "<p><a href=\"/operator/elections/{election_id}/sessions/{session_id}/tally\">Tally</a> \
-         <a href=\"{back}\">Back to the console</a></p>"
-    ));
-    web::page("Reconciliation", &body).into_response()
+        (ui::card(Some("R5 manual check"), html! {
+            p {
+                "R5 is checked by hand against the printed report. An optional note can be \
+                 recorded after the event."
+            }
+            form method="post" action={ (here) "/note" } {
+                label {
+                    "Note "
+                    span.required aria-hidden="true" { "*" }
+                    input name="note" maxlength=(store::R5_NOTE_MAX_CHARS) required;
+                }
+                (ui::button("Record note", ui::ButtonKind::Secondary))
+            }
+            @if !notes.is_empty() {
+                ul {
+                    @for note in &notes {
+                        li { (note) }
+                    }
+                }
+            }
+        }))
+        div.actions {
+            (ui::link_button("Back to the console", &back))
+            " "
+            (ui::link_button("Tally", &tally_url))
+        }
+    };
+    let crumbs = [("Console", back.as_str())];
+    let mut shell = ui::Shell::for_election("Reconciliation", &election, ui::Tab::Results);
+    shell.breadcrumbs = &crumbs;
+    ui::operator_shell(shell, body).into_response()
 }
 
 /// `POST .../reconciliation/run`.

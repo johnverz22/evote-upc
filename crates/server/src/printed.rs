@@ -8,14 +8,15 @@
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
 };
 use election_core::domain::NomineeId;
 use election_core::session::Stage;
+use maud::{DOCTYPE, html};
 use store::PrintPositionFacts;
 
 use crate::publish::parse_counts;
-use crate::{AppState, escape_html, operator_error_response};
+use crate::{AppState, operator_error_response};
 
 /// One published stage of a position on the printed page.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -58,11 +59,11 @@ pub struct PrintFacts {
     pub binary_hash: String,
 }
 
-fn shown(value: &str) -> String {
+fn shown(value: &str) -> &str {
     if value.is_empty() {
-        "(not recorded)".to_owned()
+        "(not recorded)"
     } else {
-        escape_html(value)
+        value
     }
 }
 
@@ -70,77 +71,79 @@ fn shown(value: &str) -> String {
 /// escaped, no script, no inline style.
 #[must_use]
 pub fn render_print(facts: &PrintFacts) -> String {
-    let mut out = format!(
-        "<main class=\"print\"><h1>{}</h1>",
-        escape_html(&facts.election_name)
-    );
-    for position in &facts.positions {
-        out.push_str(&format!(
-            "<section class=\"position\"><h2>{}</h2>",
-            escape_html(&position.title)
-        ));
-        if position.stages.is_empty() {
-            out.push_str("<p>Not published.</p>");
-        }
-        for stage in &position.stages {
-            out.push_str(&format!(
-                "<h3>{}</h3><table class=\"tally\">\
-                 <thead><tr><th>Candidate</th><th>Votes</th></tr></thead><tbody>",
-                escape_html(&facts.stage_names.label_for(stage.stage))
-            ));
-            for (name, votes) in &stage.rows {
-                out.push_str(&format!(
-                    "<tr><td>{}</td><td>{votes}</td></tr>",
-                    escape_html(name)
-                ));
+    html! {
+        main.print {
+            h1 { (facts.election_name) }
+            @for position in &facts.positions {
+                section.position {
+                    h2 { (position.title) }
+                    @if position.stages.is_empty() {
+                        p { "Not published." }
+                    }
+                    @for stage in &position.stages {
+                        h3 { (facts.stage_names.label_for(stage.stage)) }
+                        table.tally {
+                            thead {
+                                tr {
+                                    th { "Candidate" }
+                                    th { "Votes" }
+                                }
+                            }
+                            tbody {
+                                @for (name, votes) in &stage.rows {
+                                    tr {
+                                        td { (name) }
+                                        td { (votes) }
+                                    }
+                                }
+                                tr {
+                                    td { "Abstained" }
+                                    td { (stage.abstain) }
+                                }
+                                tr {
+                                    td { "Invalid ballots" }
+                                    td { (stage.invalid) }
+                                }
+                            }
+                        }
+                        @if let Some((name, rule)) = &stage.winner {
+                            p { "Winner: " (name) " \u{2014} rule " (rule) }
+                        } @else {
+                            p { "No winner at this stage." }
+                        }
+                        p {
+                            "Merkle root: "
+                            code { (stage.merkle_root) }
+                            " \u{2014} "
+                            (stage.ballot_count)
+                            " ballots"
+                        }
+                    }
+                    @for line in &position.vacancy_history {
+                        p.vacancy { (line) }
+                    }
+                    div.r5-box {
+                        p { "Receipts issued equals receipts expected: ______________________________" }
+                    }
+                    @if !position.r5_notes.is_empty() {
+                        h3 { "R5 notes" }
+                        ul {
+                            @for note in &position.r5_notes {
+                                li { (note) }
+                            }
+                        }
+                    }
+                }
             }
-            out.push_str(&format!(
-                "<tr><td>Abstained</td><td>{}</td></tr>\
-                 <tr><td>Invalid ballots</td><td>{}</td></tr></tbody></table>",
-                stage.abstain, stage.invalid
-            ));
-            match &stage.winner {
-                Some((name, rule)) => out.push_str(&format!(
-                    "<p>Winner: {} — rule {}</p>",
-                    escape_html(name),
-                    escape_html(rule)
-                )),
-                None => out.push_str("<p>No winner at this stage.</p>"),
+            footer.print-footer {
+                p { "Audit head: " code { (shown(&facts.audit_head_hash)) } }
+                p { "Election fingerprint: " code { (shown(&facts.election_fingerprint)) } }
+                p { "Signing fingerprint: " code { (shown(&facts.signing_fingerprint)) } }
+                p { "Binary hash: " code { (shown(&facts.binary_hash)) } }
             }
-            out.push_str(&format!(
-                "<p>Merkle root: <code>{}</code> — {} ballots</p>",
-                escape_html(&stage.merkle_root),
-                stage.ballot_count
-            ));
         }
-        for line in &position.vacancy_history {
-            out.push_str(&format!("<p class=\"vacancy\">{}</p>", escape_html(line)));
-        }
-        out.push_str(
-            "<div class=\"r5-box\"><p>Receipts issued equals receipts expected: \
-             ______________________________</p></div>",
-        );
-        if !position.r5_notes.is_empty() {
-            out.push_str("<h3>R5 notes</h3><ul>");
-            for note in &position.r5_notes {
-                out.push_str(&format!("<li>{}</li>", escape_html(note)));
-            }
-            out.push_str("</ul>");
-        }
-        out.push_str("</section>");
     }
-    out.push_str(&format!(
-        "<footer class=\"print-footer\">\
-         <p>Audit head: <code>{}</code></p>\
-         <p>Election fingerprint: <code>{}</code></p>\
-         <p>Signing fingerprint: <code>{}</code></p>\
-         <p>Binary hash: <code>{}</code></p></footer></main>",
-        shown(&facts.audit_head_hash),
-        shown(&facts.election_fingerprint),
-        shown(&facts.signing_fingerprint),
-        shown(&facts.binary_hash),
-    ));
-    out
+    .into_string()
 }
 
 /// One store position as print data. A tally whose counts cannot be read is
@@ -245,16 +248,23 @@ pub(crate) async fn print_page(
     };
     // A standalone page, not `web::page`: printing needs no script at all,
     // so the htmx tag of the base template stays out.
-    axum::response::Html(format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <title>Printed results</title>\
-         <link rel=\"stylesheet\" href=\"/assets/app.css\">\
-         <link rel=\"stylesheet\" href=\"/assets/print.css\" media=\"print\"></head>\
-         <body><p><a href=\"{back}\">Back to the console</a></p>{}</body></html>",
-        render_print(&facts)
-    ))
-    .into_response()
+    let page = html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                title { "Printed results" }
+                link rel="stylesheet" href="/assets/app.css";
+                link rel="stylesheet" href="/assets/print.css" media="print";
+            }
+            body.ui-operator {
+                p { a href=(back) { "Back to the console" } }
+                (maud::PreEscaped(render_print(&facts)))
+            }
+        }
+    };
+    Html(page.into_string()).into_response()
 }
 
 #[cfg(test)]

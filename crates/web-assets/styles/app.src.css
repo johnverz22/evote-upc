@@ -6,7 +6,8 @@
    CSRF middleware sets from the route (see web.rs):
 
    .ui-voter    phones, older voters: 20px root, 56px targets, full-width
-                buttons, one column, AAA-leaning sizes.
+                buttons, one column, AAA-leaning sizes. On wide screens the
+                page widens and lists go multi-column (see the 48em blocks).
    .ui-operator desktop console: 16px root, 40px controls, text-sized buttons,
                 content up to 72rem.
 
@@ -79,13 +80,22 @@
   html { scroll-padding-bottom: 7rem; }
 
   body {
-    @apply mx-auto max-w-page bg-bg text-text;
-    padding: 1rem 1rem 3rem;
+    @apply bg-bg text-text;
+    margin: 0; /* the browser default 8px would frame the top bar in white */
     line-height: 1.6;
     overflow-wrap: anywhere; /* long names and codes never force sideways scroll */
   }
+  /* The centered page column lives on <main> so full-width chrome (the
+     operator top bar) can span the viewport while content stays aligned. */
+  main {
+    @apply mx-auto max-w-page;
+    padding: 1rem 1rem 3rem;
+  }
   @media (min-width: 48em) {
-    body { padding: 2rem 2rem 4rem; }
+    main { padding: 2rem 2rem 4rem; }
+    /* Voter pages on a desktop or tablet: wider column, capped fields so
+       inputs do not stretch across the whole page. */
+    .ui-voter { --page-max: 56rem; --field-max: 40rem; }
   }
   .ui-operator { line-height: 1.5; }
 
@@ -196,18 +206,32 @@
   legend { font-weight: 700; padding: 0; margin-bottom: 0.5rem; }
   .choice {
     @apply rounded-ui bg-bg border-border shadow-raised;
-    display: flex; align-items: center; gap: 1rem;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem;
     min-height: 4.5rem; margin: 0.75rem 0; padding: 0.75rem 1rem;
     font-weight: 600; cursor: pointer; border-width: 2px; border-style: solid;
   }
   .choice input[type="radio"] { flex: none; width: 1.75rem; height: 1.75rem; margin: 0; accent-color: var(--primary); }
-  /* Selected: a 3px secondary border (the check mark and the word "Selected"
-     arrive with the voter pass in phase 5). */
+  .choice-name { flex: 1 1 10rem; min-width: 0; }
+  .choice-selected { display: none; font-size: 0.85rem; font-weight: 700; color: var(--secondary); white-space: nowrap; }
+  /* Selected: a 3px secondary border, check mark, and the word "Selected". */
   .choice.is-selected, .choice:has(input:checked) {
     @apply bg-surface border-secondary;
     box-shadow: none; border-width: 3px; padding: calc(0.75rem - 1px) calc(1rem - 1px);
   }
+  .choice.is-selected .choice-selected, .choice:has(input:checked) .choice-selected {
+    display: inline-flex; align-items: center; gap: 0.25rem;
+  }
   .choice-abstain { margin-top: 1.75rem; border-style: dashed; box-shadow: none; }
+  /* Ballot choices sit in .choice-list (voter_web.rs): one column on a
+     phone, as many ~17rem columns as fit on a wide screen. The abstain row
+     always spans the full width so it stays visually separate. */
+  .choice-list { display: grid; gap: 0.75rem; }
+  .choice-list > .choice { margin: 0; }
+  .choice-list > .choice-abstain { margin-top: 0.75rem; }
+  @media (min-width: 48em) {
+    .choice-list { grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr)); }
+    .choice-list > .choice-abstain { grid-column: 1 / -1; margin-top: 1rem; }
+  }
   .choice-text { @apply bg-surface border-secondary rounded-ui; font-size: 1.7rem; font-weight: 800; letter-spacing: -0.01em; line-height: 1.2; padding: 1rem; border-width: 3px; border-style: solid; }
 
   /* Live session notice and countdown. */
@@ -236,22 +260,69 @@
   .ui-operator td button { margin: 0.25rem 0.5rem 0 0; padding: 0.25rem 0.75rem; min-height: 2rem; }
 
   /* Operator components (crates/server/src/ui). */
-  .topbar { @apply bg-primary rounded-ui; margin: 0 0 1rem; padding: 0.25rem 0.5rem; }
-  .topbar ul, .tabs ul, .breadcrumbs ol { display: flex; flex-wrap: wrap; gap: 0.25rem; margin: 0; padding: 0; list-style: none; }
-  .topbar a, .topbar summary { @apply text-on-primary rounded-ui; display: block; padding: 0.5rem 0.75rem; font-weight: 700; text-decoration: none; cursor: pointer; }
-  .topbar a[aria-current="page"] { text-decoration: underline; text-decoration-thickness: 3px; }
-  .topbar :focus-visible { outline-color: var(--on-primary); }
+  /* The sticky top bar spans the full viewport width and stays while the
+     page scrolls; its contents line up with the centered page column. */
+  .topbar {
+    @apply bg-primary;
+    position: sticky; top: 0; z-index: 40;
+    display: flex; align-items: center; flex-wrap: wrap; gap: 0 0.25rem;
+    padding: 0.35rem 1rem;
+    box-shadow: var(--shadow);
+  }
+  /* Default-hide must precede the media query below: equal specificity means
+     the later rule wins, so a display:none after it would hide the links at
+     every width. */
   .topbar-wide { display: none; }
-  .topbar-narrow ul { flex-direction: column; }
   @media (min-width: 48em) {
+    .topbar { padding-inline: max(2rem, calc((100% - var(--page-max)) / 2 + 2rem)); }
     .topbar-wide { display: block; }
     .topbar-narrow { display: none; }
+    /* Wide screens show the links inline, so sign-out takes the free space. */
+    .topbar-logout { margin-left: auto; }
+  }
+  .topbar-brand {
+    @apply text-on-primary rounded-ui;
+    display: inline-flex; align-items: baseline; gap: 0.4rem;
+    padding: 0.5rem 0.25rem; font-weight: 800; letter-spacing: -0.02em;
+    text-decoration: none;
+  }
+  .topbar-sub { font-size: 0.75rem; font-weight: 700; opacity: 0.8; }
+  .topbar ul, .tabs ul, .breadcrumbs ol { display: flex; flex-wrap: wrap; gap: 0.25rem; margin: 0; padding: 0; list-style: none; }
+  .topbar a, .topbar summary { @apply text-on-primary rounded-ui; display: block; padding: 0.5rem 0.75rem; font-weight: 700; text-decoration: none; cursor: pointer; }
+  .topbar a:hover, .topbar summary:hover, .topbar a:focus-visible, .topbar summary:focus-visible {
+    background: color-mix(in srgb, var(--on-primary) 14%, transparent);
+  }
+  .topbar a[aria-current="page"] { text-decoration: underline; text-decoration-thickness: 3px; }
+  .topbar :focus-visible { outline-color: var(--on-primary); }
+  .topbar form { margin: 0; }
+  .topbar-logout button {
+    @apply bg-transparent text-on-primary rounded-ui;
+    width: auto; min-width: 0; display: inline-block; margin: 0.25rem 0;
+    padding: 0.35rem 0.9rem; font-weight: 700; box-shadow: none;
+    border: 1px solid var(--on-primary);
+  }
+  .topbar-logout button:hover, .topbar-logout button:focus-visible {
+    background: color-mix(in srgb, var(--on-primary) 14%, transparent);
+  }
+  .topbar-narrow { position: relative; margin-left: auto; }
+  .topbar-narrow ul {
+    @apply bg-primary rounded-ui;
+    position: absolute; top: 100%; right: 0; z-index: 50;
+    flex-direction: column; min-width: 12rem; padding: 0.25rem;
+    box-shadow: var(--shadow);
   }
   .tabs { border-bottom: 1px solid var(--divider); margin-bottom: 1rem; }
   .tabs a { display: block; padding: 0.5rem 0.75rem; border-bottom: 3px solid transparent; text-decoration: none; }
   .tabs a[aria-current="page"] { @apply border-primary text-text; font-weight: 700; }
   .breadcrumbs li + li::before { content: "/"; margin-right: 0.25rem; }
   .page-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .page-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+  /* Page-level actions sit beside the title: the same control box as every
+     operator button, vertically centered on the title line. */
+  .page-actions .button, .page-actions button {
+    margin: 0; padding: 0.4rem 1rem;
+    display: inline-flex; align-items: center; min-height: var(--target);
+  }
   .card { @apply bg-surface rounded-ui; border: 1px solid var(--divider); margin: 1rem 0; padding: 1rem; }
   .card > h2 { margin-top: 0; }
   .form-grid { display: grid; gap: 0 1.5rem; }
@@ -278,6 +349,11 @@
 
   /* Setup wizard. */
   .stepper ol { display: flex; flex-wrap: wrap; gap: 0.25rem 1.25rem; padding-inline-start: 1.25rem; }
+  /* Published results: one column on a phone, a grid of result cards on wide
+     screens. */
+  @media (min-width: 48em) {
+    .result-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(24rem, 1fr)); gap: 0 1.5rem; align-items: start; }
+  }
   .stepper li[aria-current="step"] { font-weight: 800; text-decoration: underline; text-decoration-thickness: 3px; }
   .step-done { @apply text-ok; font-size: 0.85rem; }
   .option-list { display: grid; gap: 1rem; }
@@ -295,5 +371,13 @@
   }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+  }
+}
+
+@layer utilities {
+  /* PIN fields are four digits: keep them narrow on wide screens. This lives
+     in the utilities layer so it wins over the max-w-field utility. */
+  @media (min-width: 48em) {
+    .ui-voter input[type="password"] { max-width: 22rem; }
   }
 }

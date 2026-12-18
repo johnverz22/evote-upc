@@ -145,6 +145,63 @@ pub fn parse_backup_recipient(raw: &str) -> anyhow::Result<String> {
     Ok(trimmed.to_owned())
 }
 
+/// Public key file names `generate_and_write_keys` writes next to the
+/// encrypted private keys.
+pub const ELECTION_PUB_FILE: &str = "election.pub";
+/// See [`ELECTION_PUB_FILE`].
+pub const SIGNING_PUB_FILE: &str = "signing.pub";
+/// See [`ELECTION_PUB_FILE`].
+pub const BACKUP_RECIPIENT_FILE: &str = "backup.recipient";
+
+/// Imports the public key material in `key_dir` for `election_id` that is not
+/// already stored: `election.pub`, `signing.pub` and `backup.recipient`. Only
+/// the public files are read; the encrypted private keys are never touched.
+/// A missing, unreadable or invalid file is skipped, so the manual import
+/// forms remain the fallback. Values already imported are left alone, so this
+/// can run on every launch-page render.
+pub async fn auto_import_public_keys(
+    store: &store::Store,
+    election_id: i64,
+    key_dir: Option<&Path>,
+) {
+    let Some(dir) = key_dir else {
+        return;
+    };
+    if store
+        .election_public_key(election_id)
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+        && let Ok(raw) = fs::read_to_string(dir.join(ELECTION_PUB_FILE))
+        && let Ok(key) = parse_public_key_hex(&raw)
+    {
+        let _ = store.import_election_public_key(election_id, &key).await;
+    }
+    if store
+        .signing_public_key_hex(election_id)
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+        && let Ok(raw) = fs::read_to_string(dir.join(SIGNING_PUB_FILE))
+        && let Ok(key) = parse_public_key_hex(&raw)
+    {
+        let _ = store.import_signing_public_key(election_id, &key).await;
+    }
+    if store
+        .backup_recipient(election_id)
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+        && let Ok(raw) = fs::read_to_string(dir.join(BACKUP_RECIPIENT_FILE))
+        && let Ok(recipient) = parse_backup_recipient(&raw)
+    {
+        let _ = store.import_backup_recipient(election_id, &recipient).await;
+    }
+}
+
 pub(crate) fn write_key_bundle(
     output_dir: &Path,
     passphrase: &str,
@@ -469,6 +526,49 @@ mod tests {
             .unwrap();
         assert_eq!(backup_fp, summary.backup_fingerprint);
         assert_eq!(store.backup_recipient(eid).await.unwrap(), Some(recipient));
+    }
+
+    #[tokio::test]
+    async fn auto_import_reads_the_public_files_from_the_key_dir() {
+        let usb_dir = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let summary = generate_and_write_keys(usb_dir.path(), "invented-usb-passphrase").unwrap();
+
+        let store = store::Store::open(data_dir.path()).await.unwrap();
+        let eid = store
+            .create_election("Keyed Event", "2026-11-01", store::ElectionScope::National)
+            .await
+            .unwrap();
+
+        // No key dir: nothing is imported.
+        auto_import_public_keys(&store, eid, None).await;
+        assert!(store.election_public_key(eid).await.unwrap().is_none());
+
+        // An empty dir: still nothing.
+        let empty = tempfile::tempdir().unwrap();
+        auto_import_public_keys(&store, eid, Some(empty.path())).await;
+        assert!(store.election_public_key(eid).await.unwrap().is_none());
+
+        // The generated key files import all three public values.
+        auto_import_public_keys(&store, eid, Some(usb_dir.path())).await;
+        assert!(store.elections().await.unwrap()[0].has_public_key);
+        assert!(store.signing_public_key_hex(eid).await.unwrap().is_some());
+        assert!(store.backup_recipient(eid).await.unwrap().is_some());
+
+        // A second run is a no-op and does not fail.
+        auto_import_public_keys(&store, eid, Some(usb_dir.path())).await;
+        assert_eq!(
+            store.backup_recipient(eid).await.unwrap().as_deref(),
+            Some(
+                fs::read_to_string(usb_dir.path().join(BACKUP_RECIPIENT_FILE))
+                    .unwrap()
+                    .trim()
+            )
+        );
+        assert_eq!(
+            sha256_hex(&store.election_public_key(eid).await.unwrap().unwrap()),
+            summary.election_fingerprint
+        );
     }
 
     const FIXTURE_DIR: &str = "tests/fixtures";

@@ -9,15 +9,16 @@ use axum::{
     http::StatusCode,
     response::{Html, IntoResponse, Response},
 };
+use election_core::rules::PositionState;
 use election_core::session::Stage;
 use election_core::setup::StageNames;
-use store::{PositionRecord, SessionRecord, StoreError};
-
-use election_core::rules::PositionState;
+use maud::{Markup, html};
+use store::{ElectionSummary, PositionRecord, SessionRecord, StoreError};
 
 use crate::controller::{PublicPhase, SessionController};
+use crate::operator_error_response;
 use crate::startup::GateRefusal;
-use crate::{escape_html, operator_error_response, web};
+use crate::ui::{self, ButtonKind, Tone};
 
 const AUDIT_ROWS: u32 = 10;
 const BACK: &str = "/operator/elections";
@@ -55,7 +56,10 @@ fn start_block(
         return Some(StartBlock::ElectionNotOpen);
     }
     let state = PositionState::parse(&position.state)?;
-    let startable = matches!(state, PositionState::Ready | PositionState::Stage2Ready);
+    let startable = matches!(
+        state,
+        PositionState::Draft | PositionState::Ready | PositionState::Stage2Ready
+    );
     if !startable {
         return Some(StartBlock::PositionNotReady);
     }
@@ -101,26 +105,38 @@ fn state_label(state: &str, names: &StageNames) -> String {
     }
 }
 
+fn state_tone(state: &str) -> Tone {
+    match state {
+        "ready" | "s2_ready" | "elected" => Tone::Success,
+        "s1_open" | "s2_open" => Tone::Info,
+        "s1_closed" | "s2_closed" | "top3_review" | "vacated" => Tone::Warn,
+        _ => Tone::Info,
+    }
+}
+
 fn session_panel(
     session: Option<&SessionRecord>,
     titles: &[PositionRecord],
     controller: &SessionController,
     turnout: i64,
     names: &StageNames,
-) -> String {
+) -> Markup {
     let Some(session) = session else {
-        return "<p>No session is running.</p>".to_owned();
+        return ui::card(
+            Some("Active session"),
+            html! { p { "No session is running." } },
+        );
     };
     let title = titles
         .iter()
         .find(|p| p.id == session.position_id)
-        .map_or_else(String::new, |p| escape_html(&p.title));
+        .map_or("", |p| p.title.as_str());
     let stage = if session.stage == Stage::Two.number() {
         Stage::Two
     } else {
         Stage::One
     };
-    let stage_label = escape_html(&names.label_for(stage));
+    let stage_label = names.label_for(stage);
     let public = controller.public_state();
     let status = if session.suspended_at.is_some() {
         "paused (suspended by a restart)".to_owned()
@@ -134,37 +150,41 @@ fn session_panel(
         }
     };
     let base = format!("/operator/elections/{}", session.election_id);
-    let void = format!(
-        "<a href=\"{base}/positions/{}/void\">Void</a>",
-        session.position_id
-    );
-    let actions = if session.suspended_at.is_some() {
-        // A suspended session offers exactly these two actions (decision 9).
-        format!(
-            "<a href=\"{base}/sessions/{}/resume\">Resume</a> {void}",
-            session.id
-        )
-    } else if public.phase == PublicPhase::Open {
-        format!(
-            "<form method=post action=\"{base}/sessions/{}/close\"><button>Close now</button></form> \
-             <a href=\"{base}/sessions/{}/extend\">Extend</a> {void}",
-            session.id, session.id
-        )
-    } else {
-        void
-    };
-    format!(
-        "<p><strong>{title}</strong>, {stage_label}</p>\
-         <p>Status: {status}</p>\
-         <p>Voters who have taken part: <strong>{turnout}</strong></p>\
-         <p>{actions}</p>"
+    let void_href = format!("{base}/positions/{}/void", session.position_id);
+    let resume_href = format!("{base}/sessions/{}/resume", session.id);
+    let close_action = format!("{base}/sessions/{}/close", session.id);
+    let extend_href = format!("{base}/sessions/{}/extend", session.id);
+    ui::card(
+        Some("Active session"),
+        html! {
+            p { strong { (title) } ", " (stage_label) }
+            p { "Status: " (status) }
+            p { "Voters who have taken part: " strong { (turnout) } }
+            div.actions {
+                @if session.suspended_at.is_some() {
+                    (ui::link_button("Resume", &resume_href))
+                    " "
+                    (ui::link_button("Void", &void_href))
+                } @else if public.phase == PublicPhase::Open {
+                    form method="post" action=(close_action) {
+                        (ui::button("Close now", ButtonKind::Primary))
+                    }
+                    " "
+                    (ui::link_button("Extend", &extend_href))
+                    " "
+                    (ui::link_button("Void", &void_href))
+                } @else {
+                    (ui::link_button("Void", &void_href))
+                }
+            }
+        },
     )
 }
 
-async fn live_html(
+async fn live_data(
     controller: &SessionController,
     election_id: i64,
-) -> Result<Option<String>, StoreError> {
+) -> Result<Option<(ElectionSummary, Markup)>, StoreError> {
     let store = controller.store();
     let Some(election) = store
         .elections()
@@ -186,43 +206,7 @@ async fn live_html(
     let gate = controller.startup_status().await?.blocker();
     let audit = store.recent_audit(AUDIT_ROWS).await?;
 
-    let mut out = String::new();
-    if controller.clock_jump_seen() {
-        out.push_str(
-            "<p class=\"banner\" role=\"alert\">The server clock jumped. Check the time on the \
-             start-up page. Deadlines are not affected.</p>",
-        );
-    }
-    if let Some(refusal) = gate {
-        out.push_str(&format!(
-            "<p class=\"banner\" role=\"alert\">Start-up checks incomplete: {}. \
-             <a href=\"/operator/startup\">Open the start-up page</a>.</p>",
-            escape_html(&refusal.to_string())
-        ));
-    }
-    if !election_open {
-        out.push_str(&format!(
-            "<p class=\"banner\">This election is {}, not open. No session can start.</p>",
-            escape_html(&election.status)
-        ));
-    }
-
-    out.push_str("<h2>Active session</h2>");
-    out.push_str(&session_panel(
-        session.as_ref(),
-        &positions,
-        controller,
-        turnout,
-        &names,
-    ));
-
-    out.push_str(
-        "<h2>Positions</h2><p>A closed position blocks every other start until its result is \
-         published. Void it to run the vote again. An elected position can be vacated, which \
-         opens a new round of it.</p>\
-         <table><thead><tr><th>Position</th><th>Scope</th><th>State</th><th>R</th>\
-         <th>Nominees</th><th>Actions</th></tr></thead><tbody>",
-    );
+    let mut rows: Vec<Vec<Markup>> = Vec::with_capacity(positions.len());
     for position in &positions {
         let r = position
             .registered_count
@@ -232,78 +216,138 @@ async fn live_html(
             position.id
         );
         let parsed = PositionState::parse(&position.state);
-        let mut start = match start_block(election_open, gate, position, &positions) {
-            None => format!("<a href=\"{base}/start\">Start</a>"),
-            Some(StartBlock::Unopposed) if election_open => format!(
-                "<form method=post action=\"{base}/elect-unopposed\">\
-                 <button>Elect unopposed</button></form>"
-            ),
-            Some(block) => format!(
-                "<button type=button disabled>Start</button> <small>{}</small>",
-                block.text()
-            ),
+        let start_action = match start_block(election_open, gate, position, &positions) {
+            None => ui::link_button("Start", &format!("{base}/start")),
+            Some(StartBlock::Unopposed) if election_open => html! {
+                form method="post" action={ (base) "/elect-unopposed" } {
+                    (ui::button("Elect unopposed", ButtonKind::Primary))
+                }
+            },
+            Some(block) => html! {
+                button type="button" disabled { "Start" }
+                " "
+                small { (block.text()) }
+            },
         };
-        if parsed.is_some_and(election_core::session::is_unfinished) {
-            start.push_str(&format!(" <a href=\"{base}/void\">Void</a>"));
-        }
-        if position.state == "elected" && election_open {
-            start.push_str(&format!(" <a href=\"{base}/vacate\">Vacate</a>"));
-        }
-        if position.state == "top3_review"
-            && let Some(session_id) = store.latest_closed_session(position.id).await?
-        {
-            start.push_str(&format!(
-                " <a href=\"/operator/elections/{election_id}/sessions/{session_id}/top3\">\
-                 Top-3 review</a>"
-            ));
-        }
-        if matches!(position.state.as_str(), "s1_closed" | "s2_closed")
-            && let Some(session_id) = store.latest_closed_session(position.id).await?
-        {
-            start.push_str(&format!(
-                " <a href=\"/operator/elections/{election_id}/sessions/{session_id}/reconciliation\">\
-                 Reconciliation</a>"
-            ));
-        }
-        out.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{r}</td><td>{}</td><td>{start}</td></tr>",
-            escape_html(&position.title),
-            escape_html(&position.scope_label),
-            escape_html(&state_label(&position.state, &names)),
-            position.nominee_count,
-        ));
+        let unfinished = parsed.is_some_and(election_core::session::is_unfinished);
+        let can_vacate = position.state == "elected" && election_open;
+        let top3_session = if position.state == "top3_review" {
+            store.latest_closed_session(position.id).await?
+        } else {
+            None
+        };
+        let reconcile_session = if matches!(position.state.as_str(), "s1_closed" | "s2_closed") {
+            store.latest_closed_session(position.id).await?
+        } else {
+            None
+        };
+        let actions = html! {
+            (start_action)
+            @if unfinished {
+                " "
+                (ui::link_button("Void", &format!("{base}/void")))
+            }
+            @if can_vacate {
+                " "
+                (ui::link_button("Vacate", &format!("{base}/vacate")))
+            }
+            @if let Some(session_id) = top3_session {
+                " "
+                (ui::link_button(
+                    "Top-3 review",
+                    &format!("/operator/elections/{election_id}/sessions/{session_id}/top3"),
+                ))
+            }
+            @if let Some(session_id) = reconcile_session {
+                " "
+                (ui::link_button(
+                    "Reconciliation",
+                    &format!("/operator/elections/{election_id}/sessions/{session_id}/reconciliation"),
+                ))
+            }
+        };
+        rows.push(vec![
+            html! { (position.title) },
+            html! { (position.scope_label) },
+            ui::status_badge(
+                &state_label(&position.state, &names),
+                state_tone(&position.state),
+            ),
+            html! { (r) },
+            html! { (position.nominee_count) },
+            actions,
+        ]);
     }
-    out.push_str("</tbody></table><h2>Recent audit events</h2><ul>");
-    for entry in &audit {
-        out.push_str(&format!(
-            "<li>{} {} {}</li>",
-            escape_html(&entry.at),
-            escape_html(&entry.actor),
-            escape_html(&entry.action)
-        ));
-    }
-    out.push_str("</ul>");
-    Ok(Some(out))
+
+    let not_open_msg = format!(
+        "This election is {}, not open. No session can start.",
+        election.status
+    );
+    let markup = html! {
+        @if controller.clock_jump_seen() {
+            (ui::alert(
+                Tone::Warn,
+                "The server clock jumped. Check the time on the start-up page. Deadlines are not affected.",
+            ))
+        }
+        @if let Some(refusal) = gate {
+            p.alert.tone-warn role="alert" {
+                span aria-hidden="true" { "! " }
+                "Start-up checks incomplete: " (refusal.to_string()) ". "
+                a href="/operator/startup" { "Open the start-up page" }
+                "."
+            }
+        }
+        @if !election_open {
+            (ui::alert(Tone::Info, &not_open_msg))
+        }
+        (session_panel(session.as_ref(), &positions, controller, turnout, &names))
+        (ui::card(Some("Positions"), html! {
+            p.hint {
+                "A closed position blocks every other start until its result is published. "
+                "Void it to run the vote again. An elected position can be vacated, which "
+                "opens a new round of it."
+            }
+            (ui::data_table(
+                &["Position", "Scope", "State", "R", "Nominees", "Actions"],
+                &rows,
+                "No positions yet.",
+            ))
+        }))
+        (ui::card(Some("Recent audit events"), html! {
+            @if audit.is_empty() {
+                p.empty { "No audit events yet." }
+            } @else {
+                ul {
+                    @for entry in &audit {
+                        li { (entry.at) " " (entry.actor) " " (entry.action) }
+                    }
+                }
+            }
+        }))
+    };
+    Ok(Some((election, markup)))
 }
 
 pub(crate) async fn page(
     State(controller): State<SessionController>,
     Path(election_id): Path<i64>,
 ) -> Response {
-    match live_html(&controller, election_id).await {
+    match live_data(&controller, election_id).await {
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Ok(Some(body)) => web::page(
-            "Operator console",
-            &format!(
-                "<h1>Operator console</h1><p><a href=\"{BACK}\">Elections</a> | \
-                 <a href=\"/operator/elections/{election_id}/results\">Results</a> | \
-                 <a href=\"/operator/audit\">Audit log</a> | \
-                 <a href=\"/operator/startup\">Start-up checks</a></p>\
-                 <div id=\"console-live\" hx-get=\"/operator/elections/{election_id}/console/live\" \
-                 hx-trigger=\"every 2s\" hx-swap=\"innerHTML\">{body}</div>"
-            ),
-        )
-        .into_response(),
+        Ok(Some((election, body))) => {
+            let live_url = format!("/operator/elections/{election_id}/console/live");
+            let content = html! {
+                div #console-live hx-get=(live_url) hx-trigger="every 2s" hx-swap="innerHTML" {
+                    (body)
+                }
+            };
+            ui::operator_shell(
+                ui::Shell::for_election("Operator console", &election, ui::Tab::Console),
+                content,
+            )
+            .into_response()
+        }
         Err(error) => operator_error_response(error, BACK),
     }
 }
@@ -312,9 +356,9 @@ pub(crate) async fn live(
     State(controller): State<SessionController>,
     Path(election_id): Path<i64>,
 ) -> Response {
-    match live_html(&controller, election_id).await {
+    match live_data(&controller, election_id).await {
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Ok(Some(body)) => Html(body).into_response(),
+        Ok(Some((_, body))) => Html(body.into_string()).into_response(),
         Err(error) => operator_error_response(error, BACK),
     }
 }
@@ -549,6 +593,8 @@ pub(crate) mod tests {
         let fixture = fixture(false).await;
         let (status, body) = fetch(&fixture, &console(&fixture)).await;
         assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("/setup/details\">Setup</a>"));
+        assert!(body.contains("/console\" aria-current=\"page\">Console</a>"));
         assert!(body.contains("registration, not open"));
         assert_eq!(body.matches("election not open").count(), 3);
         assert!(body.contains("No session is running."));
@@ -560,8 +606,10 @@ pub(crate) mod tests {
     async fn the_console_shows_states_r_turnout_and_start_reasons() {
         let fixture = fixture(true).await;
         let (_, body) = fetch(&fixture, &console(&fixture)).await;
+        assert!(!body.contains("/setup/details"));
+        assert!(body.contains("/console\" aria-current=\"page\">Console</a>"));
         // R is fixed at opening: the one voter on the roll.
-        assert!(body.contains("<td>ready</td><td>1</td><td>2</td>"));
+        assert!(body.contains("ready</span></td><td>1</td><td>2</td>"));
         assert!(body.contains("Start-up checks incomplete"));
         assert_eq!(body.matches("start-up checks incomplete").count(), 2);
         assert!(body.contains("Elect unopposed"));
@@ -583,7 +631,7 @@ pub(crate) mod tests {
         assert!(!live.contains("<html"));
         assert!(live.contains("Position 0</strong>, Stage 1: Nomination"));
         assert!(live.contains("open, time left 1:30"));
-        assert!(live.contains("<td>Stage 1: Nomination (open)</td>"));
+        assert!(live.contains("Stage 1: Nomination (open)</span></td>"));
         assert!(live.contains("Close now") && live.contains(">Extend</a>"));
         assert!(live.contains("/void\">Void</a>"));
         assert!(live.contains("another position is unfinished"));

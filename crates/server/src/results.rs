@@ -15,10 +15,11 @@ use axum::{
 use election_core::domain::NomineeId;
 use election_core::rules::{Stage2Decision, Stage2Tally};
 use election_core::session::Stage;
+use maud::{Markup, html};
 use store::{PublishedResult, TallyOverviewRow};
 
 use crate::publish::parse_counts;
-use crate::{AppState, escape_html, operator_error_response, web};
+use crate::{AppState, escape_html, operator_error_response, ui, web};
 
 /// One published position session, ready to show.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -197,7 +198,10 @@ pub(crate) async fn results_page(State(state): State<AppState>) -> Response {
         Ok(results) if results.is_empty() => {
             "<p>No results have been published yet.</p>".to_owned()
         }
-        Ok(results) => results.iter().map(result_html).collect::<String>(),
+        Ok(results) => format!(
+            "<div class=\"result-list\">{}</div>",
+            results.iter().map(result_html).collect::<String>()
+        ),
         Err(error) => {
             tracing::warn!(%error, "cannot read the published results");
             "<p>The results cannot be shown right now.</p>".to_owned()
@@ -372,28 +376,28 @@ fn next_link(
     row: &TallyOverviewRow,
     position_state: &str,
     tie_pending: bool,
-) -> String {
+) -> Markup {
     let base = format!(
         "/operator/elections/{election_id}/sessions/{}",
         row.session_id
     );
     if row.voided || !row.closed {
-        return "&mdash;".to_owned();
+        return html! { "\u{2014}" };
     }
     if !row.tallied {
-        return format!("<a href=\"{base}/reconciliation\">Reconciliation</a>");
+        return html! { a href={ (base) "/reconciliation" } { "Reconciliation" } };
     }
     if !row.published {
         return if tie_pending {
-            format!("<a href=\"{base}/tie\">Tie decision</a>")
+            html! { a href={ (base) "/tie" } { "Tie decision" } }
         } else {
-            format!("<a href=\"{base}/tally\">Tally</a>")
+            html! { a href={ (base) "/tally" } { "Tally" } }
         };
     }
     if position_state == "top3_review" {
-        format!("<a href=\"{base}/top3\">Top-3 review</a>")
+        html! { a href={ (base) "/top3" } { "Top-3 review" } }
     } else {
-        "&mdash;".to_owned()
+        html! { "\u{2014}" }
     }
 }
 
@@ -405,13 +409,13 @@ pub(crate) async fn results_overview(
     Path(election_id): Path<i64>,
 ) -> Response {
     let back = format!("/operator/elections/{election_id}/console");
-    let elections = match state.store.elections().await {
-        Ok(elections) => elections,
+    let election = match state.store.elections().await {
+        Ok(elections) => elections.into_iter().find(|e| e.id == election_id),
         Err(error) => return operator_error_response(error, &back),
     };
-    if !elections.iter().any(|e| e.id == election_id) {
+    let Some(election) = election else {
         return StatusCode::NOT_FOUND.into_response();
-    }
+    };
     let rows = match state.store.tally_overview(election_id).await {
         Ok(rows) => rows,
         Err(error) => return operator_error_response(error, &back),
@@ -430,29 +434,27 @@ pub(crate) async fn results_overview(
             .find(|p| p.id == position_id)
             .map_or("", |p| p.state.as_str())
     };
-    let mut body = String::from(
-        "<table><thead><tr><th>Position</th><th>Stage</th><th>Status</th><th>Next</th></tr>\
-         </thead><tbody>",
-    );
-    if rows.is_empty() {
-        body.push_str("<tr><td colspan=4>No sessions yet.</td></tr>");
-    }
+    let mut table_rows = Vec::with_capacity(rows.len());
     for row in &rows {
         let tie_pending = stage2_tie_pending(&state, row).await;
-        body.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            escape_html(&row.position_title),
-            escape_html(&names.label_for(row.stage)),
-            status_word(row),
+        table_rows.push(vec![
+            html! { (row.position_title) },
+            html! { (names.label_for(row.stage)) },
+            html! { (status_word(row)) },
             next_link(election_id, row, state_of(row.position_id), tie_pending),
-        ));
+        ]);
     }
-    body.push_str("</tbody></table>");
-    web::page(
-        "Results overview",
-        &format!("<h1>Results</h1><p><a href=\"{back}\">Back to the console</a></p>{body}"),
-    )
-    .into_response()
+    let body = ui::card(
+        None,
+        ui::data_table(
+            &["Position", "Stage", "Status", "Next"],
+            &table_rows,
+            "No sessions yet.",
+        ),
+    );
+    let mut shell = ui::Shell::for_election("Results", &election, ui::Tab::Results);
+    shell.actions = Some(ui::link_button("Back to the console", &back));
+    ui::operator_shell(shell, body).into_response()
 }
 
 #[cfg(test)]

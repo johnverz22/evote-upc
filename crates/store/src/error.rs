@@ -30,6 +30,10 @@ pub enum StoreError {
     ReferencesUnconfirmed,
     #[error("invalid managed reference: {0}")]
     InvalidReference(String),
+    /// A district, section or license level of that name already exists.
+    /// Race-tolerant callers treat this as success.
+    #[error("that district, section or level already exists")]
+    ReferenceExists,
     #[error("license level is in use")]
     LicenseLevelInUse,
     #[error("position scope lies outside the event scope")]

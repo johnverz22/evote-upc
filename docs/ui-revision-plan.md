@@ -1,6 +1,6 @@
 # UI revision plan
 
-Status: all decisions confirmed 2026-12-07 (section 2); the answers to the earlier open questions are recorded in section 7; phases 1, 2 and 3A done, phase 3B code complete, not yet run; phase 3 and phase 4 batches 1 to 4 written, tests not yet run (items 1 to 5 done; item 6 is built but the preset values are still to be supplied). Next: phase 4 batch 5.
+Status: all decisions confirmed 2026-12-07 (section 2); the answers to the earlier open questions are recorded in section 7; phases 1, 2 and 3A done, phase 3B code complete and run, phase 4 batches 1 to 4 done and tested; the common-position presets and license levels are supplied (section 4). Next: phase 4 batch 5.
 
 This plan covers four requested changes and a new color palette:
 
@@ -94,20 +94,44 @@ URLs: `GET /operator/elections/new` (step 1, creates nothing until submitted) an
 
 ### Common positions and license levels (presets)
 
-Shown as tick boxes in step 2, in this order. Each row is a preset: the title and the requirements copied into the new position.
+Shown as tick boxes in step 2, filtered by the event's scope (supplied 2026-12-08). Each row is a preset: the title and the requirements copied into the new position. "Any license" means no minimum level.
 
-| Title | Minimum license level | Minimum age | Maximum age | Sex |
-| --- | --- | --- | --- | --- |
-| Presbyter | to supply | to supply | to supply | any |
-| Secretary | to supply | to supply | to supply | any |
-| Apostolic Men's Department President | to supply | to supply | to supply | male only |
-| Apostolic Men's Secretary | to supply | to supply | to supply | male only |
+License levels, lowest to highest: **Local, General, Ordained**. They are loaded into the managed list when it is empty.
 
-The sex column for the two men's positions follows their names and is the only value filled in; the license levels and ages have to come from you, and the plan will not invent them. Until they are supplied the preset is "no requirement" for that field. Ages count as of the election date, as for any position.
+Departmental positions — offered for national, district and section events, any license level:
 
-License levels are preloaded the same way: one ordered list, lowest to highest, loaded into the managed list when it is empty (it is empty on a fresh install). The list is to be supplied (decision 16).
+| Title | Sex |
+| --- | --- |
+| Apostolic Men's Department President | male only |
+| Apostolic Men's Department Secretary | male only |
+| Ladies Ministries Department President | female only |
+| Ladies Ministries Department Secretary | female only |
+| Youth Ministries Department President | any |
+| Youth Ministries Department Secretary | any |
+| Sunday School Department Director | any |
+| Sunday School Department Secretary | any |
+| Home Mission Department Director | any |
+| Home Mission Department Secretary | any |
 
-The operator edits titles and requirements themselves, so a preset only seeds an ordinary position. For a district or section event the title box is prefilled "District [name] Presbyter" or "Section [name] Presbyter" and so on; for a national event the title is used as listed. In code these are `election_core::setup::COMMON_POSITIONS` (title plus requirement preset), `COMMON_LICENSE_LEVELS` and `suggested_title`, with tests that titles and level names are unique, trimmed and not empty, that an age preset is not inverted, and that every level a preset names is in the level list.
+District and section events only — minimum license level Ordained:
+
+| Title |
+| --- |
+| Presbyter |
+| Secretary |
+
+National events only, in addition to the departmental positions — all must be Ordained:
+
+| Title |
+| --- |
+| General Superintendent |
+| General Secretary |
+| General Treasurer |
+| Region 1 Assistant Superintendent |
+| Region 2 Assistant Superintendent |
+| Region 3 Assistant Superintendent |
+
+No preset carries an age range; minimum and maximum age stay "no requirement" for the operator to fill in. In code these are `election_core::setup::COMMON_POSITIONS` (title, offered scopes, requirement preset), `COMMON_LICENSE_LEVELS` and `suggested_title`, with tests that titles are unique, trimmed and not empty, that an age preset is not inverted, that every level a preset names is in the level list, and that each preset is offered only in its scopes.
 
 ### Voter enrollment
 
@@ -195,20 +219,20 @@ Done 2026-12-07: the pure rules and the stage-name storage, with tests, built be
 1. `election-core/src/setup.rs`: `COMMON_POSITIONS` (four titles) with a uniqueness test; `suggested_title` (scope name in front); `validate_stage_name` and `StageNames` (trimmed, 1 to 40 characters, no control characters, default "Nomination" and "Election", label "Stage N: Name"); `plan_sessions` (running order, count of registered voters per position scope, one uniform duration of 10 to 3600 seconds for both stages); `missing_items` over a `ReadinessInput` (position count, roll, enrolled, pending approvals, public key, signing key, backup recipient, start-up checks). The server maps each `MissingItem` to the page that fixes it when the launch step is built.
 2. Migration `0009_stage_names.sql`, `Store::stage_names` and `Store::set_stage_names` (validated, allowed in `draft` and `registration`, an unchanged save writes nothing, an audited `stage_names_changed` entry per change), `StoreError::InvalidStageName` and `StoreError::StageNamesLocked`, mapped to 400 and 409 in the server. Store tests cover the defaults, a change with its audit entry, the unchanged case, invalid names, the lock at `open`, `closed` and `archived`, and the audit chain.
 
-### Phase 3B: rules and carry-through (code done, not run)
+### Phase 3B: rules and carry-through (done, run)
 
-1. **`R` from enrolled devices** (decision 13) (done): `open_election` counts only voters with an `active` device, refuses with none or with any waiting for approval, and still records the roll hash. `enroll_device` is allowed only in `registration` and the voter site says enrollment is not open once voting opens. Store, server and e2e fixtures enroll before opening (`enroll_voters`, `enroll_everyone`, `enroll_unenrolled`, `openElectionNow`); the store R4 fixture keeps one roll voter who never enrolls. `docs/software-plan.md`, `AGENTS.md` and `docs/design-specification.md` are updated. Not yet run: the e2e specs and the server test `publish_is_refused_while_an_r4_flag_is_not_acknowledged` after the fixture revert.
-2. **Dash-free enrollment input** (decision 12) (done): `roll::license_match_key` and `roll::parse_birth_date_input`, used by the match step and the rate-limit key; `Store::find_voter_by_license` compares with dashes, spaces and case removed on both sides, and stored values are unchanged. The enrollment form hints now say to type without dashes. Tests in `roll` and `store`; not yet run.
-3. **Stage names through the system** (done, not run): `StageNames::label_for(Stage)` and `Default` in `election-core`. `PublicInfo` carries the election's names (read in `load_info`), and the live state JSON has a new `stage_label` key (`"Stage 1: Nomination"`, null while waiting) beside the unchanged numeric `stage`. `session-live.js` sets `stage_label` with `textContent`. The announcement block (voter pages and venue display), the console (active session line and the state column, now "Stage 1: Nomination (open)"), the ballot eyebrow ("Ballot, Stage 1: Nomination"), the start page, the results overview, the public result (`result_html`, `result_json`, and the "top three go to Stage 2: Election" line) and the printed results headings all use it, always escaped. Left as they were on purpose: stored and signed values (`stage1_two_thirds` and the like, the stage number in the evidence package), the audit details, the settings and position forms ("Stage 1 (s)") and the operator wording of the void, top-3, tie and approval pages, which still say "stage 1" and "stage 2". Tests: live JSON, console, printed headings (including an escaped name), results; the store test `evidence_facts_and_the_audit_chain_do_not_depend_on_the_stage_names` changes the names directly in the table and shows the evidence facts and the audit chain are unchanged.
-4. **Launch data** (done, not run): `Store::launch_data(election_id)` returns a `LaunchData` (status, roll, enrolled and pending counts, key and recipient flags, positions in running order, the active-device voters with their attributes, the geography, and the common duration when all positions share one). `LaunchData::readiness`, `missing_items` and `plan` call the `election-core` functions, so the launch page only renders. `Store::set_all_stage_durations(election_id, seconds)` sets both stages of every position (10 to 3600 seconds, `draft` and `registration` only, one `stage_durations_set` audit entry, nothing written when unchanged). Store tests cover both. The launch page itself is phase 4.
-6. **Presets** (decisions 10 and 16) (built, not run; values still to supply): `COMMON_POSITIONS` is now four `PositionPreset` values (title, minimum level name, minimum and maximum age, sex rule) with `sex_rule_code`; only the sex of the two men's positions is filled in, the rest is "no requirement". `COMMON_LICENSE_LEVELS` exists and is empty. `Store::seed_common_license_levels` loads it into an empty managed list and `main.rs` calls it at start-up. `Store::create_position_from_preset` resolves the level name (blank when missing) and creates the position through `create_position`, with both durations from the settings defaults. To finish: fill in the levels, ages and the ordered level list in `crates/election-core/src/setup.rs`; the tests that check every named level is in the list already run over them.
+1. **`R` from enrolled devices** (decision 13) (done): `open_election` counts only voters with an `active` device, refuses with none or with any waiting for approval, and still records the roll hash. `enroll_device` is allowed only in `registration` and the voter site says enrollment is not open once voting opens. Store, server and e2e fixtures enroll before opening (`enroll_voters`, `enroll_everyone`, `enroll_unenrolled`, `openElectionNow`); the store R4 fixture keeps one roll voter who never enrolls. `docs/software-plan.md`, `AGENTS.md` and `docs/design-specification.md` are updated. Run: the e2e specs and the server test pass.
+2. **Dash-free enrollment input** (decision 12) (done): `roll::license_match_key` and `roll::parse_birth_date_input`, used by the match step and the rate-limit key; `Store::find_voter_by_license` compares with dashes, spaces and case removed on both sides, and stored values are unchanged. The enrollment form hints now say to type without dashes. Tests in `roll` and `store`; run and passing.
+3. **Stage names through the system** (done, run): `StageNames::label_for(Stage)` and `Default` in `election-core`. `PublicInfo` carries the election's names (read in `load_info`), and the live state JSON has a new `stage_label` key (`"Stage 1: Nomination"`, null while waiting) beside the unchanged numeric `stage`. `session-live.js` sets `stage_label` with `textContent`. The announcement block (voter pages and venue display), the console (active session line and the state column, now "Stage 1: Nomination (open)"), the ballot eyebrow ("Ballot, Stage 1: Nomination"), the start page, the results overview, the public result (`result_html`, `result_json`, and the "top three go to Stage 2: Election" line) and the printed results headings all use it, always escaped. Left as they were on purpose: stored and signed values (`stage1_two_thirds` and the like, the stage number in the evidence package), the audit details, the settings and position forms ("Stage 1 (s)") and the operator wording of the void, top-3, tie and approval pages, which still say "stage 1" and "stage 2". Tests: live JSON, console, printed headings (including an escaped name), results; the store test `evidence_facts_and_the_audit_chain_do_not_depend_on_the_stage_names` changes the names directly in the table and shows the evidence facts and the audit chain are unchanged.
+4. **Launch data** (done, run): `Store::launch_data(election_id)` returns a `LaunchData` (status, roll, enrolled and pending counts, key and recipient flags, positions in running order, the active-device voters with their attributes, the geography, and the common duration when all positions share one). `LaunchData::readiness`, `missing_items` and `plan` call the `election-core` functions, so the launch page only renders. `Store::set_all_stage_durations(election_id, seconds)` sets both stages of every position (10 to 3600 seconds, `draft` and `registration` only, one `stage_durations_set` audit entry, nothing written when unchanged). Store tests cover both. The launch page itself is phase 4.
+6. **Presets** (decisions 10 and 16) (values supplied 2026-12-08): `COMMON_POSITIONS` is eighteen `PositionPreset` values (title, offered scopes, minimum level name, minimum and maximum age, sex rule) with `sex_rule_code` and `offered_in`; the wizard offers only the presets for the event's scope. Departmental positions are offered everywhere with no license minimum (men's positions male only, ladies ministries female only), presbyter and secretary are district and section events requiring Ordained, and the six national offices are national events requiring Ordained. `COMMON_LICENSE_LEVELS` is Local, General, Ordained, lowest to highest. `Store::seed_common_license_levels` loads it into an empty managed list and `main.rs` calls it at start-up. `Store::create_position_from_preset` resolves the level name (blank when missing) and creates the position through `create_position`, with both durations from the settings defaults.
 
 5. **Nominee confirmation rule** (already in place, no change): `ensure_position_editable_for_nominees` allows adding or removing nominees until a position's first session starts, in `draft`, `registration` and `open`.
 
 
 ### Phase 3: component layer and operator shell
 
-Built; compiles and passes clippy, tests not run: `maud` added, `crates/server/src/ui/` (`shell.rs`, `components.rs`), the top bar and election tab row, and `app.css` regenerated. `stepper`, `option_list`, `checklist` and `qr_code` move to phase 4 batch 2 with the wizard. The module allows dead code until phase 4 uses every component; no page shows the election tab row yet, and its "Setup" link needs the wizard route. Phase 4 batch 1 is partly done with it: sign-in, settings and start-up checks use the components (there is no separate step-up page).
+Built; compiles and passes clippy, tests now run green: `maud` added, `crates/server/src/ui/` (`shell.rs`, `components.rs`), the top bar and election tab row, and `app.css` regenerated. `stepper`, `option_list`, `checklist` and `qr_code` move to phase 4 batch 2 with the wizard. The module allows dead code until phase 4 uses every component; no page shows the election tab row yet, and its "Setup" link needs the wizard route. Phase 4 batch 1 is partly done with it: sign-in, settings and start-up checks use the components (there is no separate step-up page).
 
 New module `crates/server/src/ui/` using `maud` (decision 3) (or a small `web-ui` crate if the module grows). Components, each one function with one set of classes:
 
@@ -253,7 +277,7 @@ Uniformity checks per page: same header, same spacing, same table, same button o
 
 ### Phase 5: voter, display and print
 
-Apply the palette and the selected-card rule. No layout or size changes on the voter side beyond what the palette needs, because those were set for older voters. Recheck `print.css` and `display.css` for contrast on projectors. Stage names appear on the voter notice and ballot heading (phase 3B item 3); check that a 40-character name wraps without overflow at 390px and at the largest text size.
+Apply the palette and the selected-card rule. The voter pages are now responsive: below 48em they keep the phone layout (one column, full-width buttons, large type); at 48em and up the page widens to 56rem, ballot choices flow into a multi-column grid, the confirm-record fields go two-up, results list as a grid of cards, and PIN fields stay narrow. Recheck `print.css` and `display.css` for contrast on projectors. Stage names appear on the voter notice and ballot heading (phase 3B item 3); check that a 40-character name wraps without overflow at 390px and at the largest text size.
 
 ### Phase 6: verification and docs
 
@@ -283,8 +307,7 @@ The five earlier questions were answered on 2026-12-07 and are now decisions 9 t
 
 Still needed from you:
 
-- The license levels, in order from lowest to highest.
-- For each of the four common positions: minimum license level, minimum age and maximum age (sex for the two men's positions is set to male only; say if wrong).
+- Minimum and maximum ages for the common positions, if any should be preset (currently all "no requirement").
 
 Assumed, and easy to change if wrong:
 

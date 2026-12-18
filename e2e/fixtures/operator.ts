@@ -111,8 +111,8 @@ export async function seedElection(
   const sRes = await postForm(operatorPage, baseUrl, '/operator/settings', csrf, settingsForm);
   expect([200, 302, 303]).toContain(sRes.status());
 
-  // Create election
-  const eRes = await postForm(operatorPage, baseUrl, '/operator/elections', csrf, {
+  // Step 1: Create draft election via wizard
+  const eRes = await postForm(operatorPage, baseUrl, '/operator/elections/new', csrf, {
     name: 'Test General Election',
     date: '2026-12-07',
     scope: 'national',
@@ -121,14 +121,27 @@ export async function seedElection(
   });
   expect([200, 302, 303]).toContain(eRes.status());
 
-  // Find election ID from /operator/elections
-  await operatorPage.goto(`${baseUrl}/operator/elections`);
-  const posHref = await operatorPage
-    .locator('a[href*="/positions"]')
+  const loc = eRes.headers()['location'] || '';
+  const electionId = Number(loc.match(/\/operator\/elections\/(\d+)\/setup\/positions/)?.[1]);
+  if (!electionId) throw new Error(`Could not determine electionId from location "${loc}"`);
+
+  // Step 2: Add position via wizard
+  const pRes = await postForm(
+    operatorPage,
+    baseUrl,
+    `/operator/elections/${electionId}/setup/positions`,
+    csrf,
+    { custom: 'President' }
+  );
+  expect([200, 302, 303]).toContain(pRes.status());
+
+  await operatorPage.goto(`${baseUrl}/operator/elections/${electionId}/positions`);
+  const nomHref = await operatorPage
+    .locator('a[href*="/nominees"]')
     .last()
     .getAttribute('href');
-  const electionId = Number(posHref?.match(/\/operator\/elections\/(\d+)\/positions/)?.[1]);
-  if (!electionId) throw new Error(`Could not determine electionId from ${posHref}`);
+  const positionId = Number(nomHref?.match(/\/positions\/(\d+)\/nominees/)?.[1]);
+  if (!positionId) throw new Error(`Could not determine positionId from ${nomHref}`);
 
   // Seed license levels so roll rows with Student/Non-Professional/Professional are valid
   for (const level of ['Student', 'Non-Professional', 'Professional']) {
@@ -139,7 +152,7 @@ export async function seedElection(
     expect([200, 302, 303]).toContain(lRes.status());
   }
 
-  // Import roll CSV
+  // Step 4: Import roll CSV
   const voters = generateRoll(voterCount);
   const csv = rollToCsv(voters);
   const importRes = await postForm(
@@ -151,20 +164,21 @@ export async function seedElection(
   );
   expect([200, 302, 303]).toContain(importRes.status());
 
-  // Start registration
+  // Step 5: Start enrollment
   const regRes = await postForm(
     operatorPage,
     baseUrl,
-    `/operator/elections/${electionId}/registration`,
+    `/operator/elections/${electionId}/setup/enrollment`,
     csrf,
     {}
   );
   expect([200, 302, 303]).toContain(regRes.status());
 
-  // Import keys
+  // Step 6: Import keys + backup recipient + set stage names and duration
   const pubKey = fs.readFileSync(path.join(server.keyDir, 'election.pub'), 'utf8').trim();
   const fp = fs.readFileSync(path.join(server.keyDir, 'election.fingerprint'), 'utf8').trim();
   const sigKey = fs.readFileSync(path.join(server.keyDir, 'signing.pub'), 'utf8').trim();
+  const recipient = fs.readFileSync(path.join(server.keyDir, 'backup.recipient'), 'utf8').trim();
 
   const pkRes = await postForm(
     operatorPage,
@@ -184,35 +198,27 @@ export async function seedElection(
   );
   expect([200, 302, 303]).toContain(skRes.status());
 
-  // Create position
-  await operatorPage.goto(`${baseUrl}/operator/elections/${electionId}/positions`);
-  const pRes = await postForm(
+  const brRes = await postForm(
     operatorPage,
     baseUrl,
-    `/operator/elections/${electionId}/positions`,
+    `/operator/elections/${electionId}/backup-recipient`,
+    csrf,
+    { value: recipient }
+  );
+  expect([200, 302, 303]).toContain(brRes.status());
+
+  const launchRes = await postForm(
+    operatorPage,
+    baseUrl,
+    `/operator/elections/${electionId}/setup/launch`,
     csrf,
     {
-      title: 'President',
-      scope: 'national',
-      district: '',
-      section: '',
-      min_license_rank: '1',
-      min_age: '18',
-      max_age: '120',
-      sex_rule: 'any',
-      s1_seconds: String(s1Seconds),
-      s2_seconds: String(s2Seconds),
+      stage1_name: 'Nomination',
+      stage2_name: 'Election',
+      seconds: String(s1Seconds),
     }
   );
-  expect([200, 302, 303]).toContain(pRes.status());
-
-  await operatorPage.goto(`${baseUrl}/operator/elections/${electionId}/positions`);
-  const nomHref = await operatorPage
-    .locator('a[href*="/nominees"]')
-    .last()
-    .getAttribute('href');
-  const positionId = Number(nomHref?.match(/\/positions\/(\d+)\/nominees/)?.[1]);
-  if (!positionId) throw new Error(`Could not determine positionId from ${nomHref}`);
+  expect([200, 302, 303]).toContain(launchRes.status());
 
   // Add nominees from roll
   await operatorPage.goto(`${baseUrl}/operator/elections/${electionId}/positions/${positionId}/nominees`);

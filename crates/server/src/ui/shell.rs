@@ -11,13 +11,19 @@ use crate::web;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Section {
     Elections,
+    References,
     Settings,
     Startup,
     Audit,
 }
 
-const SECTIONS: [(Section, &str, &str); 4] = [
+const SECTIONS: [(Section, &str, &str); 5] = [
     (Section::Elections, "Elections", "/operator/elections"),
+    (
+        Section::References,
+        "References",
+        "/operator/roll/references",
+    ),
     (Section::Settings, "Settings", "/operator/settings"),
     (Section::Startup, "Start-up checks", "/operator/startup"),
     (Section::Audit, "Audit log", "/operator/audit"),
@@ -112,8 +118,10 @@ pub(crate) fn operator_shell(shell: Shell<'_>, content: Markup) -> Html<String> 
     web::page_with_nav(shell.title, &nav.into_string(), &body.into_string())
 }
 
-/// The links are written twice, once per width; CSS hides one set, which also
-/// hides it from assistive technology.
+/// The sticky top bar: brand, the section links (a menu below medium width),
+/// and a sign-out form. The links are written twice, once per width; CSS hides
+/// one set, which also hides it from assistive technology. The sign-out is a
+/// plain POST form, so the CSRF middleware injects the token.
 fn top_bar(current: Section) -> Markup {
     let links = html! {
         ul {
@@ -126,10 +134,14 @@ fn top_bar(current: Section) -> Markup {
     };
     html! {
         nav.topbar aria-label="Sections" {
+            a.topbar-brand href="/operator/elections" { "evote" span.topbar-sub { "operator" } }
             div.topbar-wide { (links) }
             details.topbar-narrow {
                 summary { "Menu" }
                 (links)
+            }
+            form.topbar-logout method="post" action="/operator/logout" {
+                button type="submit" { "Sign out" }
             }
         }
     }
@@ -179,6 +191,15 @@ mod tests {
         assert!(page.contains("<h1>A &lt;title&gt;</h1>"));
         assert!(page.find("class=\"topbar\"").unwrap() < page.find("<main").unwrap());
         assert!(!page.contains("{{nav}}"));
+    }
+
+    #[test]
+    fn the_top_bar_links_every_section_and_signs_out_with_a_post() {
+        let page = operator_shell(Shell::new("T", Section::Elections), html! {}).0;
+        assert!(page.contains("href=\"/operator/roll/references\""));
+        assert!(page.contains("href=\"/operator/audit\""));
+        assert!(page.contains("action=\"/operator/logout\""));
+        assert!(page.contains("method=\"post\""));
     }
 
     #[test]

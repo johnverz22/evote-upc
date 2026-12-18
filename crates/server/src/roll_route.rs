@@ -243,7 +243,7 @@ pub(crate) async fn reference_page(State(store): State<Store>) -> Response {
                 text_field("Remove license level", "name")))
         }))
     };
-    ui::operator_shell(Shell::new("Roll reference data", Section::Settings), body).into_response()
+    ui::operator_shell(Shell::new("Roll reference data", Section::References), body).into_response()
 }
 
 pub(crate) async fn corrections_page(State(store): State<Store>, Path(id): Path<i64>) -> Response {

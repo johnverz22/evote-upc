@@ -7,10 +7,11 @@ use axum::{
     extract::{Query, State},
     response::{IntoResponse, Response},
 };
+use maud::{Markup, html};
 use serde::Deserialize;
 use store::AuditStatus;
 
-use crate::{AppState, escape_html, operator_error_response, web};
+use crate::{AppState, operator_error_response, ui};
 
 /// Rows per page.
 const PAGE: u32 = 50;
@@ -21,16 +22,19 @@ pub(crate) struct AuditQuery {
     before: Option<i64>,
 }
 
-fn banner(status: &AuditStatus) -> String {
+fn banner(status: &AuditStatus) -> Markup {
     match status {
-        AuditStatus::Verified { entries, head_hash } => format!(
-            "<p class=\"audit-ok\">Audit chain verified: {entries} entries, head \
-             <code>{}</code></p>",
-            escape_html(head_hash)
-        ),
-        AuditStatus::Broken { first_bad_id } => {
-            format!("<p class=\"audit-broken\">AUDIT CHAIN BROKEN at entry {first_bad_id}</p>")
-        }
+        AuditStatus::Verified { entries, head_hash } => html! {
+            p.audit-ok {
+                "Audit chain verified: " (entries) " entries, head "
+                code { (head_hash) }
+            }
+        },
+        AuditStatus::Broken { first_bad_id } => html! {
+            p.audit-broken {
+                "AUDIT CHAIN BROKEN at entry " (first_bad_id)
+            }
+        },
     }
 }
 
@@ -58,54 +62,61 @@ pub(crate) async fn audit_page(
         Err(error) => return operator_error_response(error, back),
     };
 
-    let mut options = String::from("<option value=\"\">all actions</option>");
+    let mut options: Vec<(&str, &str)> = Vec::with_capacity(actions.len() + 1);
+    options.push(("", "all actions"));
     for name in &actions {
-        let selected = if action.as_deref() == Some(name.as_str()) {
-            " selected"
-        } else {
-            ""
-        };
-        options.push_str(&format!(
-            "<option value=\"{}\"{selected}>{}</option>",
-            escape_html(name),
-            escape_html(name)
-        ));
+        options.push((name.as_str(), name.as_str()));
     }
-    let mut body = format!(
-        "{}<form method=get action=\"/operator/audit\">\
-         <label>Action <select name=action>{options}</select></label> \
-         <button>Filter</button></form>",
-        banner(&status)
-    );
-    body.push_str(
-        "<table><thead><tr><th>Id</th><th>Time</th><th>Actor</th><th>Action</th>\
-         <th>Detail</th></tr></thead><tbody>",
-    );
-    if rows.is_empty() {
-        body.push_str("<tr><td colspan=5>No audit entries.</td></tr>");
-    }
-    for entry in &rows {
-        body.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            entry.id,
-            escape_html(&entry.at),
-            escape_html(&entry.actor),
-            escape_html(&entry.action),
-            escape_html(&entry.detail),
-        ));
-    }
-    body.push_str("</tbody></table>");
-    if rows.len() as u32 == PAGE
-        && let Some(last) = rows.last()
-    {
-        let mut older = format!("/operator/audit?before={}", last.id);
-        if let Some(action) = &action {
-            older.push_str(&format!("&action={}", urlencoding(action)));
-        }
-        body.push_str(&format!("<p><a href=\"{older}\">Older entries</a></p>"));
-    }
-    body.push_str("<p><a href=\"/operator/audit/chain.json\">Download audit chain (JSON)</a></p>");
-    web::page("Audit log", &body).into_response()
+    let selected = action.as_deref().unwrap_or("");
+    let table_rows: Vec<Vec<Markup>> = rows
+        .iter()
+        .map(|entry| {
+            vec![
+                html! { (entry.id) },
+                html! { (entry.at) },
+                html! { (entry.actor) },
+                html! { (entry.action) },
+                html! { (entry.detail) },
+            ]
+        })
+        .collect();
+    let newer = query.before.map(|_| match &action {
+        Some(action) => format!("/operator/audit?action={}", urlencoding(action)),
+        None => "/operator/audit".to_owned(),
+    });
+    let older = if rows.len() as u32 == PAGE {
+        rows.last().map(|last| {
+            let mut url = format!("/operator/audit?before={}", last.id);
+            if let Some(action) = &action {
+                url.push_str(&format!("&action={}", urlencoding(action)));
+            }
+            url
+        })
+    } else {
+        None
+    };
+
+    let body = html! {
+        (banner(&status))
+        (ui::card(None, html! {
+            form method="get" action="/operator/audit" {
+                (ui::select_field("Action", "action", &options, selected, None))
+                (ui::button("Filter", ui::ButtonKind::Secondary))
+            }
+            (ui::data_table(
+                &["Id", "Time", "Actor", "Action", "Detail"],
+                &table_rows,
+                "No audit entries.",
+            ))
+            (ui::pager(newer.as_deref(), older.as_deref()))
+        }))
+    };
+    let mut shell = ui::Shell::new("Audit log", ui::Section::Audit);
+    shell.actions = Some(ui::link_button(
+        "Download audit chain (JSON)",
+        "/operator/audit/chain.json",
+    ));
+    ui::operator_shell(shell, body).into_response()
 }
 
 /// Percent-encodes an action name for the `older` link. Action names are

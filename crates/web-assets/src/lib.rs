@@ -54,6 +54,10 @@ pub fn asset(path: &str) -> Option<Asset> {
             content_type: "text/javascript; charset=utf-8",
             body: include_bytes!("../assets/ballot.js"),
         }),
+        "stage-preview.js" => Some(Asset {
+            content_type: "text/javascript; charset=utf-8",
+            body: include_bytes!("../assets/stage-preview.js"),
+        }),
         _ => None,
     }
 }

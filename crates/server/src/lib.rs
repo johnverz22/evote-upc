@@ -243,7 +243,7 @@ fn router(state: AppState) -> Router {
         )
         .route(
             "/operator/elections/{id}/setup/details",
-            get(setup_route::details_page),
+            get(setup_route::details_page).post(setup_route::details_submit),
         )
         .route(
             "/operator/elections/{id}/setup/positions",
@@ -266,12 +266,20 @@ fn router(state: AppState) -> Router {
             get(setup_route::enrollment_page).post(setup_route::enrollment_submit),
         )
         .route(
+            "/operator/elections/{id}/setup/enrollment/counts",
+            get(setup_route::enrollment_counts_partial),
+        )
+        .route(
             "/operator/elections/{id}/setup/qr",
             get(setup_route::qr_page),
         )
         .route(
             "/operator/elections/{id}/setup/launch",
             get(setup_route::launch_page).post(setup_route::launch_submit),
+        )
+        .route(
+            "/operator/elections/{id}/setup/launch/plan",
+            get(setup_route::launch_plan_partial),
         )
         .route(
             "/operator/settings",
@@ -349,6 +357,10 @@ fn router(state: AppState) -> Router {
         .route(
             "/operator/roll/references",
             get(roll_route::reference_page).post(edit_reference),
+        )
+        .route(
+            "/operator/references/sections",
+            get(setup_route::sections_partial),
         )
         .route(
             "/operator/elections/{id}/roll/import-preview",
@@ -515,8 +527,14 @@ struct ElectionInput {
     name: String,
     date: String,
     scope: String,
+    /// Select value: an existing district name, or `NEW` to add
+    /// `new_district` as managed reference data.
     district: Option<String>,
+    new_district: Option<String>,
+    /// Select value: an existing section name, or `NEW` to add
+    /// `new_section` under the resolved district.
     section: Option<String>,
+    new_section: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -731,8 +749,10 @@ async fn election_page(State(store): State<Store>) -> Response {
 }
 
 async fn create_election(State(store): State<Store>, Form(input): Form<ElectionInput>) -> Response {
-    let Some(scope) = election_scope(&input.scope, input.district, input.section) else {
-        return (StatusCode::BAD_REQUEST, "Invalid event scope").into_response();
+    const BACK: &str = "/operator/elections";
+    let scope = match setup_route::scope_from_form(&store, &input, BACK).await {
+        Ok(scope) => scope,
+        Err(response) => return response,
     };
     match store.create_election(&input.name, &input.date, scope).await {
         Ok(_) => (
@@ -754,11 +774,17 @@ struct SettingsForm {
     s2_default_seconds: i64,
     approve_enrollments: Option<String>,
     ballot_delay_max_seconds: i64,
+    #[serde(default)]
+    voter_address: String,
 }
 
 async fn settings_page(State(store): State<Store>) -> Response {
     let s = match store.admin_settings().await {
         Ok(s) => s,
+        Err(error) => return operator_error_response(error, "/operator/elections"),
+    };
+    let voter_address = match store.voter_address().await {
+        Ok(addr) => addr,
         Err(error) => return operator_error_response(error, "/operator/elections"),
     };
     let s1 = s.s1_default_seconds.to_string();
@@ -800,6 +826,13 @@ async fn settings_page(State(store): State<Store>) -> Response {
                     hint: Some("0 to 20 seconds. Spreads the start-up burst and does not move the deadline."),
                     ..ui::Field::default()
                 }))
+                (ui::field(ui::Field {
+                    label: "Voter address for enrollment QR (optional)",
+                    name: "voter_address",
+                    value: voter_address.as_deref(),
+                    hint: Some("For example http://192.168.1.10:8080 or https://vote.example.org. Leave blank to use the address you open the server with."),
+                    ..ui::Field::default()
+                }))
             }))
             (ui::button("Save settings", ui::ButtonKind::Primary))
         }
@@ -818,16 +851,17 @@ async fn update_settings(
         approve_enrollments: form.approve_enrollments.as_deref() == Some("true"),
         ballot_delay_max_seconds: form.ballot_delay_max_seconds,
     };
-    match store.update_admin_settings(settings).await {
-        Ok(()) => {
-            // Publish the new delay to every open page.
-            if let Err(error) = controller.refresh_ballot_delay().await {
-                return operator_error_response(error, "/operator/settings");
-            }
-            Redirect::to("/operator/settings").into_response()
-        }
-        Err(error) => operator_error_response(error, "/operator/settings"),
+    if let Err(error) = store.update_admin_settings(settings).await {
+        return operator_error_response(error, "/operator/settings");
     }
+    if let Err(error) = store.set_voter_address(&form.voter_address).await {
+        return operator_error_response(error, "/operator/settings");
+    }
+    // Publish the new delay to every open page.
+    if let Err(error) = controller.refresh_ballot_delay().await {
+        return operator_error_response(error, "/operator/settings");
+    }
+    Redirect::to("/operator/settings").into_response()
 }
 
 #[derive(Deserialize)]
@@ -849,11 +883,17 @@ struct ReasonForm {
 fn require_reason(reason: &str) -> Result<&str, Response> {
     let trimmed = reason.trim();
     if trimmed.is_empty() {
+        let body = maud::html! {
+            (ui::alert(
+                ui::Tone::Error,
+                "A typed reason is required. Go back and enter one.",
+            ))
+        };
         return Err((
             StatusCode::BAD_REQUEST,
-            web::page(
-                "Reason required",
-                "<h1>Reason required</h1><p>A typed reason is required. Go back and enter one.</p>",
+            ui::operator_shell(
+                ui::Shell::new("Reason required", ui::Section::Elections),
+                body,
             ),
         )
             .into_response());
@@ -870,6 +910,7 @@ async fn open_election(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    keys::auto_import_public_keys(&state.store, id, state.tally.key_dir.as_deref()).await;
     match state.store.open_election(id, reason).await {
         Ok(_) if form.setup.is_some() => {
             Redirect::to(&format!("/operator/elections/{id}/console")).into_response()
@@ -1094,7 +1135,8 @@ fn store_error_status(error: &StoreError) -> StatusCode {
         | StoreError::SessionNotSuspended
         | StoreError::DuplicateNominee
         | StoreError::StageNamesLocked
-        | StoreError::KeyAlreadyImported => StatusCode::CONFLICT,
+        | StoreError::KeyAlreadyImported
+        | StoreError::ReferenceExists => StatusCode::CONFLICT,
         StoreError::PositionOutOfScope
         | StoreError::InvalidStageName(_)
         | StoreError::InvalidPositionRule(_)
@@ -1237,6 +1279,7 @@ async fn reorder_positions(
 struct RollNomineeForm {
     voter_id: i64,
     exception_reason: Option<String>,
+    next: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1244,6 +1287,20 @@ struct OutsideNomineeForm {
     name: String,
     note: Option<String>,
     exception_reason: String,
+    next: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NomineeNextForm {
+    next: Option<String>,
+}
+
+fn nominee_back(election_id: i64, position_id: i64, next: Option<&str>) -> String {
+    if next == Some("start") {
+        format!("/operator/elections/{election_id}/positions/{position_id}/start")
+    } else {
+        format!("/operator/elections/{election_id}/positions/{position_id}/nominees")
+    }
 }
 
 async fn add_roll_nominee(
@@ -1251,7 +1308,7 @@ async fn add_roll_nominee(
     Path((election_id, position_id)): Path<(i64, i64)>,
     Form(form): Form<RollNomineeForm>,
 ) -> Response {
-    let back = format!("/operator/elections/{election_id}/positions/{position_id}/nominees");
+    let back = nominee_back(election_id, position_id, form.next.as_deref());
     match store
         .add_roll_nominee(position_id, form.voter_id, form.exception_reason.as_deref())
         .await
@@ -1266,7 +1323,7 @@ async fn add_outside_nominee(
     Path((election_id, position_id)): Path<(i64, i64)>,
     Form(form): Form<OutsideNomineeForm>,
 ) -> Response {
-    let back = format!("/operator/elections/{election_id}/positions/{position_id}/nominees");
+    let back = nominee_back(election_id, position_id, form.next.as_deref());
     match store
         .add_outside_nominee(
             position_id,
@@ -1284,8 +1341,9 @@ async fn add_outside_nominee(
 async fn remove_nominee(
     State(store): State<Store>,
     Path((election_id, position_id, nominee_id)): Path<(i64, i64, i64)>,
+    Form(form): Form<NomineeNextForm>,
 ) -> Response {
-    let back = format!("/operator/elections/{election_id}/positions/{position_id}/nominees");
+    let back = nominee_back(election_id, position_id, form.next.as_deref());
     match store.remove_nominee(nominee_id).await {
         Ok(()) => Redirect::to(&back).into_response(),
         Err(error) => operator_error_response(error, &back),
@@ -2211,5 +2269,130 @@ mod tests {
             .unwrap();
         assert_eq!(good_pos.status(), StatusCode::SEE_OTHER);
         assert_eq!(store.positions(eid).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn election_form_offers_existing_and_creates_missing_references() {
+        let (_dir, store) = setup_store_with_operator().await;
+        store.create_district("North").await.unwrap();
+        store.create_section("North", "Alpha").await.unwrap();
+        let app = super::app_with_store(store.clone(), crate::clock::Clocks::system());
+        let (csrf_cookie, csrf_token) = csrf_for_login(&app).await;
+        let login = post_login(
+            &app,
+            &csrf_cookie,
+            format!("csrf={csrf_token}&username=admin&password=correct%20horse%20battery"),
+        )
+        .await;
+        let session = cookie_pair(&login, "evote_session").unwrap();
+        let cookies = format!("{csrf_cookie}; {session}");
+
+        // The new-election page renders the selects, the on-the-fly fields and
+        // the htmx hook that reloads the section field.
+        let page = app
+            .clone()
+            .oneshot(
+                Request::get("/operator/elections/new")
+                    .header(header::COOKIE, &cookies)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(page.into_body(), 1 << 20)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("name=\"new_district\""));
+        assert!(html.contains("name=\"new_section\""));
+        assert!(html.contains("value=\"North\""));
+        assert!(html.contains("/operator/references/sections"));
+
+        // The section fragment follows the chosen district: North's managed
+        // sections plus "New section…"; an unknown district offers only "New".
+        for (uri, has_alpha) in [
+            ("/operator/references/sections?district=North", true),
+            ("/operator/references/sections?district=East", false),
+        ] {
+            let fragment = app
+                .clone()
+                .oneshot(
+                    Request::get(uri)
+                        .header(header::COOKIE, &cookies)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(fragment.status(), StatusCode::OK);
+            let body = String::from_utf8(
+                axum::body::to_bytes(fragment.into_body(), 1 << 20)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert_eq!(body.contains("value=\"Alpha\""), has_alpha);
+            assert!(body.contains("value=\"__new__\""));
+        }
+
+        // Submitting with "New" values creates the references and the election.
+        let created = app
+            .clone()
+            .oneshot(
+                Request::post("/operator/elections/new")
+                    .header(header::COOKIE, &cookies)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&name=East+Assembly&date=2026-12-07&scope=section&district=__new__&new_district=East&section=__new__&new_section=One"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::SEE_OTHER);
+        let location = created.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(location.ends_with("/setup/positions"));
+        let election_id: i64 = location
+            .trim_start_matches("/operator/elections/")
+            .split('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let elections = store.elections().await.unwrap();
+        let election = elections.iter().find(|e| e.id == election_id).unwrap();
+        assert_eq!(election.scope, "Section: East / One");
+        let refs = store.roll_reference_data().await.unwrap();
+        assert!(refs.districts.iter().any(|d| d == "East"));
+        assert!(refs.sections.iter().any(|(d, s)| d == "East" && s == "One"));
+
+        // The legacy POST resolves the same way: an existing district selected
+        // by name, no duplicate references created.
+        let legacy = app
+            .clone()
+            .oneshot(
+                Request::post("/operator/elections")
+                    .header(header::COOKIE, &cookies)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf_token}&name=North+Assembly&date=2026-12-07&scope=district&district=North"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy.status(), StatusCode::SEE_OTHER);
+        assert_eq!(legacy.headers()[header::LOCATION], "/operator/elections");
+        let elections = store.elections().await.unwrap();
+        assert_eq!(elections.len(), 2);
+        assert!(elections.iter().any(|e| e.scope == "District: North"));
     }
 }

@@ -24,6 +24,7 @@ use election_core::domain::NomineeId;
 use election_core::rules::{Stage1Tally, TallyError, Top3Error, Top3Review};
 use election_core::session::Stage;
 use evidence_format::{ApprovalBody, Candidate, Disqualification, SignedApproval};
+use maud::{Markup, html};
 use store::{ApprovalWrite, Store, StoreError};
 use zeroize::Zeroizing;
 
@@ -31,7 +32,7 @@ use crate::keys::{KeyLoadError, load_signing_key, parse_public_key_hex};
 use crate::limits::SlidingWindowLimiter;
 use crate::publish::parse_counts;
 use crate::tally_route::LoopbackPeer;
-use crate::{AppState, escape_html, operator_error_response, web};
+use crate::{AppState, operator_error_response, operator_message_response, ui};
 
 pub(crate) const PASSPHRASE_LIMIT_KEY: &str = "key-passphrase";
 
@@ -354,17 +355,7 @@ fn console_href(election_id: i64) -> String {
 }
 
 fn refusal(status: StatusCode, message: &str, back: &str) -> Response {
-    (
-        status,
-        web::page(
-            "Top-3 review",
-            &format!(
-                "<h1>Top-3 review</h1><p>{}</p><p><a href=\"{back}\">Back</a></p>",
-                escape_html(message)
-            ),
-        ),
-    )
-        .into_response()
+    operator_message_response(status, message, back)
 }
 
 /// `GET .../sessions/{session_id}/top3`.
@@ -374,6 +365,13 @@ pub(crate) async fn page(
     Path((election_id, session_id)): Path<(i64, i64)>,
 ) -> Response {
     let console = console_href(election_id);
+    let election = match state.store.elections().await {
+        Ok(rows) => rows.into_iter().find(|e| e.id == election_id),
+        Err(error) => return operator_error_response(error, &console),
+    };
+    let Some(election) = election else {
+        return refusal(StatusCode::NOT_FOUND, "Not found.", "/operator/elections");
+    };
     match state.store.session_election_id(session_id).await {
         Ok(Some(id)) if id == election_id => {}
         Ok(_) => return refusal(StatusCode::NOT_FOUND, "Not found.", &console),
@@ -443,40 +441,81 @@ pub(crate) async fn page(
             .find(|n| u64::try_from(n.id).ok() == Some(id.0))
             .map_or_else(|| format!("nominee {}", id.0), |n| n.display_name.clone())
     };
-    let mut rows = String::new();
-    for (rank, (id, votes)) in proposal.ranked().iter().enumerate() {
-        let tied = proposal.boundary_tie().contains(id);
-        rows.push_str(&format!(
-            "<tr><td>{}</td><td>{} (id {})</td><td>{votes}</td><td>{}</td>\
-             <td><input type=checkbox name=\"advance_{}\"{}></td>\
-             <td><input type=checkbox name=\"dq_{}\"> \
-             <input name=\"dqreason_{}\" placeholder=\"reason\"></td></tr>",
-            rank + 1,
-            escape_html(&name(*id)),
-            id.0,
-            if tied { "tied at the cutoff" } else { "" },
-            id.0,
-            if rank < precheck { " checked" } else { "" },
-            id.0,
-            id.0,
-        ));
-    }
-    let body = format!(
-        "<h1>Top-3 review</h1>\
-         <p>No nominee reached two thirds of the roll. Choose the nominees that advance to \
-         stage 2 (at most three). A disqualification needs a typed reason; the next rank \
-         then takes the seat. A tie at the third-place cutoff is your decision and needs a \
-         reason.</p>\
-         <form method=post action=\"{}\">\
-         <table><thead><tr><th>Rank</th><th>Nominee</th><th>Votes</th><th></th><th>Advance</th>\
-         <th>Disqualify</th></tr></thead><tbody>{rows}</tbody></table>\
-         <label>Tie decision reason <input name=tie_reason></label>\
-         <label>Key passphrase <input name=passphrase type=password autocomplete=off required>\
-         </label><button>Approve and sign</button></form>\
-         <p><a href=\"{console}\">Back to the console</a></p>",
-        href(election_id, session_id)
+    let table_rows: Vec<Vec<Markup>> = proposal
+        .ranked()
+        .iter()
+        .enumerate()
+        .map(|(rank, (id, votes))| {
+            let tied = proposal.boundary_tie().contains(id);
+            let nominee_name = name(*id);
+            let adv_name = format!("advance_{}", id.0);
+            let dq_name = format!("dq_{}", id.0);
+            let dq_reason_name = format!("dqreason_{}", id.0);
+            vec![
+                html! { (rank + 1) },
+                html! { (nominee_name) " (id " (id.0) ")" },
+                html! { (votes) },
+                html! {
+                    @if tied {
+                        (ui::status_badge("Tied at cutoff", ui::Tone::Warn))
+                    }
+                },
+                html! {
+                    input type="checkbox" name=(adv_name) checked[rank < precheck]
+                        aria-label={ "Advance " (nominee_name) };
+                },
+                html! {
+                    div {
+                        input type="checkbox" name=(dq_name)
+                            aria-label={ "Disqualify " (nominee_name) };
+                        " "
+                        input name=(dq_reason_name) placeholder="reason"
+                            aria-label={ "Disqualification reason for " (nominee_name) };
+                    }
+                },
+            ]
+        })
+        .collect();
+    let body = ui::card(
+        None,
+        html! {
+            p {
+                "No nominee reached two thirds of the roll. Choose the nominees that advance to \
+                 stage 2 (at most three). A disqualification needs a typed reason; the next rank \
+                 then takes the seat. A tie at the third-place cutoff is your decision and needs \
+                 a reason."
+            }
+            form method="post" action=(href(election_id, session_id)) {
+                (ui::data_table(
+                    &["Rank", "Nominee", "Votes", "Cutoff", "Advance", "Disqualify"],
+                    &table_rows,
+                    "No nominees.",
+                ))
+                (ui::field(ui::Field {
+                    label: "Tie decision reason",
+                    name: "tie_reason",
+                    ..ui::Field::default()
+                }))
+                (ui::field(ui::Field {
+                    label: "Key passphrase",
+                    name: "passphrase",
+                    kind: "password",
+                    autocomplete: Some("off"),
+                    required: true,
+                    ..ui::Field::default()
+                }))
+                div.actions {
+                    (ui::link_button("Cancel", &console))
+                    " "
+                    (ui::button("Approve and sign", ui::ButtonKind::Primary))
+                }
+            }
+        },
     );
-    web::page("Top-3 review", &body).into_response()
+    let crumbs = [("Console", console.as_str())];
+    let mut shell = ui::Shell::for_election("Top-3 review", &election, ui::Tab::Results);
+    shell.breadcrumbs = &crumbs;
+    ui::operator_shell(shell, body).into_response()
 }
 
 /// `POST .../sessions/{session_id}/top3`.

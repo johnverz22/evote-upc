@@ -18,7 +18,10 @@ body > main { max-width: none; margin: 0; padding: 2rem; }
 #session-live { background: transparent; border: 0; padding: 0; }
 .timer { font-size: inherit; }
 a { color: #f1e2a8; }
+h1 + p, .lede, .hint { color: #d6cbb5; }
+:focus-visible { outline-color: #f1e2a8; }
 .result-table { display: table; overflow: visible; }
+.result-table th { background: #221e17; color: #f3ecdc; }
 .result-table th, .result-table td { border-bottom: 1px solid #5a5242; }
 
 :root { font-size: 100%; }

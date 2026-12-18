@@ -7,19 +7,25 @@ use std::collections::HashMap;
 
 use axum::{
     Form,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Redirect, Response},
+    response::{Html, IntoResponse, Redirect, Response},
 };
 use election_core::setup::{
-    COMMON_POSITIONS, MissingItem, ScopeLabel, StageNames, suggested_title,
+    COMMON_POSITIONS, MissingItem, PresetScope, ScopeLabel, StageNames, suggested_title,
 };
 use maud::{Markup, html};
+use roll::ReferenceData;
 use serde::Deserialize;
-use store::{ElectionScope, ElectionSummary, LaunchData, PositionInput, PositionRecord};
+use store::{
+    ElectionScope, ElectionSummary, LaunchData, PositionInput, PositionRecord, Store, StoreError,
+};
 
 use crate::ui::{self, ButtonKind, Field, Step, Tone};
-use crate::{AppState, ElectionInput, election_scope, operator_error_response};
+use crate::{
+    AppState, ElectionInput, election_scope, operator_error_response, operator_message_response,
+    store_error_status,
+};
 
 const LIST: &str = "/operator/elections";
 const STEPS: [(&str, &str); 6] = [
@@ -112,47 +118,262 @@ fn event_scope(summary: &str) -> ElectionScope {
     ElectionScope::National
 }
 
+/// The scope a common-position preset is matched against.
+fn preset_scope(scope: &ElectionScope) -> PresetScope {
+    match scope {
+        ElectionScope::National => PresetScope::National,
+        ElectionScope::District(_) => PresetScope::District,
+        ElectionScope::Section { .. } => PresetScope::Section,
+    }
+}
+
 fn next_link(id: i64, step: &str, text: &str) -> Markup {
     html! { p { (ui::link_button(text, &step_url(id, step))) } }
 }
 
 // Step 1: event.
 
-pub(crate) async fn new_page() -> Response {
-    let body = html! {
-        form method="post" action="/operator/elections/new" {
-            (ui::card(Some("Event details"), html! {
-                (ui::field(Field { label: "Name", name: "name", required: true, ..Field::default() }))
-                (ui::field(Field {
-                    label: "Date",
-                    name: "date",
-                    kind: "date",
-                    required: true,
-                    ..Field::default()
-                }))
-                (ui::select_field(
-                    "Scope",
-                    "scope",
-                    &[("national", "National"), ("district", "District"), ("section", "Section")],
-                    "national",
-                    None,
-                ))
-                (ui::field(Field {
-                    label: "District",
-                    name: "district",
-                    hint: Some("For a district or section event"),
-                    ..Field::default()
-                }))
-                (ui::field(Field {
-                    label: "Section",
-                    name: "section",
-                    hint: Some("For a section event"),
-                    ..Field::default()
-                }))
-            }))
-            (ui::button("Save and continue", ButtonKind::Primary))
+/// Select value meaning "the operator will type a new name below".
+pub(crate) const NEW: &str = "__new__";
+
+/// The scope kind, district and section of an election's current scope.
+fn split_scope(scope: &ElectionScope) -> (&'static str, Option<&str>, Option<&str>) {
+    match scope {
+        ElectionScope::National => ("national", None, None),
+        ElectionScope::District(district) => ("district", Some(district), None),
+        ElectionScope::Section { district, section } => ("section", Some(district), Some(section)),
+    }
+}
+
+/// The district the form's district select should show: the election's own
+/// district when it is managed, otherwise the first managed district, and
+/// `NEW` when none exist yet.
+fn initial_district(refs: &ReferenceData, current: Option<&str>) -> String {
+    if current.is_some_and(|name| refs.districts.iter().any(|d| d == name)) {
+        return current.unwrap().to_owned();
+    }
+    refs.districts
+        .first()
+        .cloned()
+        .unwrap_or_else(|| NEW.to_owned())
+}
+
+/// The district field: a select of managed districts plus `NEW`, followed by
+/// the free-text name used with `NEW`. The select reloads the section field.
+fn district_field(refs: &ReferenceData, selected: &str) -> Markup {
+    html! {
+        label {
+            "District"
+            select name="district"
+                hx-get="/operator/references/sections"
+                hx-trigger="change"
+                hx-include="this"
+                hx-target="#section-field"
+                hx-swap="innerHTML" {
+                @for district in &refs.districts {
+                    option value=(district) selected[*district == selected] { (district) }
+                }
+                option value=(NEW) selected[NEW == selected] { "New district…" }
+            }
+            span.hint { "Needed for district and section events" }
         }
+        (ui::field(Field {
+            label: "New district",
+            name: "new_district",
+            hint: Some("Only when 'New district…' is selected"),
+            ..Field::default()
+        }))
+    }
+}
+
+/// The section field: a select of the chosen district's managed sections plus
+/// `NEW`, followed by the free-text name used with `NEW`. Swapped in whole by
+/// the district select and the fragment route.
+fn section_field(refs: &ReferenceData, district: &str, selected: Option<&str>) -> Markup {
+    let sections: Vec<&str> = if district == NEW {
+        Vec::new()
+    } else {
+        refs.sections
+            .iter()
+            .filter(|(d, _)| d == district)
+            .map(|(_, s)| s.as_str())
+            .collect()
     };
+    let current = selected
+        .filter(|name| sections.contains(name))
+        .or_else(|| sections.first().copied())
+        .map(str::to_owned)
+        .unwrap_or_else(|| NEW.to_owned());
+    let hint = if district == NEW {
+        "The district is new; enter its first section"
+    } else {
+        "Only when 'New section…' is selected"
+    };
+    html! {
+        label {
+            "Section"
+            select name="section" {
+                @for section in &sections {
+                    option value=(section) selected[*section == current] { (section) }
+                }
+                option value=(NEW) selected[NEW == current] { "New section…" }
+            }
+            span.hint { "Needed for a section event" }
+        }
+        (ui::field(Field {
+            label: "New section",
+            name: "new_section",
+            hint: Some(hint),
+            ..Field::default()
+        }))
+    }
+}
+
+/// The event-details form, shared by step 1's new and edit pages. Existing
+/// districts and sections are selects; the operator can also name new ones,
+/// which are created as managed references when the form is saved.
+fn details_form(
+    action: &str,
+    name: &str,
+    date: &str,
+    scope: &ElectionScope,
+    refs: &ReferenceData,
+) -> Markup {
+    let (kind, district, section) = split_scope(scope);
+    let selected_district = initial_district(refs, district);
+    let body = html! {
+        (ui::card(Some("Event details"), html! {
+            (ui::field(Field {
+                label: "Name",
+                name: "name",
+                value: Some(name),
+                required: true,
+                ..Field::default()
+            }))
+            (ui::field(Field {
+                label: "Date",
+                name: "date",
+                kind: "date",
+                value: Some(date),
+                required: true,
+                ..Field::default()
+            }))
+            (ui::select_field(
+                "Scope",
+                "scope",
+                &[("national", "National"), ("district", "District"), ("section", "Section")],
+                kind,
+                None,
+            ))
+            (district_field(refs, &selected_district))
+            div #section-field {
+                (section_field(refs, &selected_district, section))
+            }
+            @if scope != &ElectionScope::National {
+                p.hint { "The scope can change only while the event has no positions." }
+            }
+        }))
+        (ui::button("Save and continue", ButtonKind::Primary))
+    };
+    html! { form method="post" action=(action) { (body) } }
+}
+
+/// Resolves the submitted scope, creating the district or section the operator
+/// named as new. A name that already exists is success, not an error, so a
+/// stale form cannot fail the save.
+pub(crate) async fn scope_from_form(
+    store: &Store,
+    input: &ElectionInput,
+    back: &str,
+) -> Result<ElectionScope, Response> {
+    let refuse = |message: &str| operator_message_response(StatusCode::BAD_REQUEST, message, back);
+    let new_district = input
+        .new_district
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let new_section = input
+        .new_section
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let selected_district = input.district.as_deref().unwrap_or_default().trim();
+    let selected_section = input.section.as_deref().unwrap_or_default().trim();
+
+    match input.scope.as_str() {
+        "national" => Ok(ElectionScope::National),
+        "district" | "section" => {
+            let district = if let Some(name) = new_district {
+                if let Err(error) = store.create_district(name).await
+                    && !matches!(error, StoreError::ReferenceExists)
+                {
+                    return Err(refuse(&error.to_string()));
+                }
+                name.to_owned()
+            } else if !selected_district.is_empty() && selected_district != NEW {
+                selected_district.to_owned()
+            } else {
+                return Err(refuse("select a district or name the new one"));
+            };
+            if input.scope == "district" {
+                return Ok(ElectionScope::District(district));
+            }
+            let section = if let Some(name) = new_section {
+                if let Err(error) = store.create_section(&district, name).await
+                    && !matches!(error, StoreError::ReferenceExists)
+                {
+                    return Err(refuse(&error.to_string()));
+                }
+                name.to_owned()
+            } else if !selected_section.is_empty() && selected_section != NEW {
+                if new_district.is_some() {
+                    return Err(refuse(
+                        "a new district has no sections yet; also enter the new section",
+                    ));
+                }
+                selected_section.to_owned()
+            } else {
+                return Err(refuse("select a section or name the new one"));
+            };
+            Ok(ElectionScope::Section { district, section })
+        }
+        _ => Err(refuse("Invalid event scope")),
+    }
+}
+
+/// `GET /operator/references/sections?district=…`: the section field for the
+/// district the form just switched to.
+pub(crate) async fn sections_partial(
+    State(state): State<AppState>,
+    Query(query): Query<SectionsQuery>,
+) -> Response {
+    let refs = match state.store.roll_reference_data().await {
+        Ok(refs) => refs,
+        Err(error) => return operator_error_response(error, LIST),
+    };
+    let district = query.district.trim();
+    let known = district != NEW && refs.districts.iter().any(|d| d == district);
+    Html(section_field(&refs, if known { district } else { NEW }, None).into_string())
+        .into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SectionsQuery {
+    district: String,
+}
+
+pub(crate) async fn new_page(State(state): State<AppState>) -> Response {
+    let refs = match state.store.roll_reference_data().await {
+        Ok(refs) => refs,
+        Err(error) => return operator_error_response(error, LIST),
+    };
+    let body = details_form(
+        "/operator/elections/new",
+        "",
+        "",
+        &ElectionScope::National,
+        &refs,
+    );
     ui::operator_shell(ui::Shell::new("New election", ui::Section::Elections), body).into_response()
 }
 
@@ -160,8 +381,10 @@ pub(crate) async fn new_submit(
     State(state): State<AppState>,
     Form(input): Form<ElectionInput>,
 ) -> Response {
-    let Some(scope) = election_scope(&input.scope, input.district, input.section) else {
-        return (StatusCode::BAD_REQUEST, "Invalid event scope").into_response();
+    const NEW_PAGE: &str = "/operator/elections/new";
+    let scope = match scope_from_form(&state.store, &input, NEW_PAGE).await {
+        Ok(scope) => scope,
+        Err(response) => return response,
     };
     match state
         .store
@@ -169,7 +392,7 @@ pub(crate) async fn new_submit(
         .await
     {
         Ok(id) => Redirect::to(&step_url(id, "positions")).into_response(),
-        Err(error) => operator_error_response(error, "/operator/elections/new"),
+        Err(error) => operator_error_response(error, NEW_PAGE),
     }
 }
 
@@ -178,16 +401,37 @@ pub(crate) async fn details_page(State(state): State<AppState>, Path(id): Path<i
         Ok(setup) => setup,
         Err(response) => return response,
     };
-    let e = &setup.election;
-    let body = html! {
-        (ui::card(Some("Event details"), ui::definition_list(&[
-            ("Name", html! { (e.name) }),
-            ("Date", html! { (e.date) }),
-            ("Scope", html! { (e.scope) }),
-        ])))
-        (next_link(id, "positions", "Continue"))
+    let refs = match state.store.roll_reference_data().await {
+        Ok(refs) => refs,
+        Err(error) => return operator_error_response(error, LIST),
     };
+    let e = &setup.election;
+    let scope = event_scope(&e.scope);
+    let body = details_form(&step_url(id, "details"), &e.name, &e.date, &scope, &refs);
     setup.render("details", body)
+}
+
+pub(crate) async fn details_submit(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Form(input): Form<ElectionInput>,
+) -> Response {
+    let back = step_url(id, "details");
+    if let Err(response) = Setup::load(&state, id).await {
+        return response;
+    }
+    let scope = match scope_from_form(&state.store, &input, &back).await {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    match state
+        .store
+        .update_election_details(id, &input.name, &input.date, scope)
+        .await
+    {
+        Ok(()) => Redirect::to(&step_url(id, "positions")).into_response(),
+        Err(error) => operator_error_response(error, &back),
+    }
 }
 
 // Step 2: positions.
@@ -207,9 +451,11 @@ pub(crate) async fn positions_page(State(state): State<AppState>, Path(id): Path
         ElectionScope::District(district) => ScopeLabel::District(district),
         ElectionScope::Section { section, .. } => ScopeLabel::Section(section),
     };
+    let offered = preset_scope(&scope);
     let options: Vec<ui::PickOption> = COMMON_POSITIONS
         .iter()
         .enumerate()
+        .filter(|(_, preset)| preset.offered_in(offered))
         .map(|(index, preset)| ui::PickOption {
             name: format!("preset{index}"),
             label: preset.title.to_owned(),
@@ -327,8 +573,9 @@ pub(crate) async fn positions_submit(
     };
     let back = step_url(id, "positions");
     let scope = event_scope(&setup.election.scope);
+    let offered = preset_scope(&scope);
     for (index, preset) in COMMON_POSITIONS.iter().enumerate() {
-        if !form.contains_key(&format!("preset{index}")) {
+        if !preset.offered_in(offered) || !form.contains_key(&format!("preset{index}")) {
             continue;
         }
         let title = form
@@ -371,7 +618,7 @@ fn number(value: Option<i64>) -> String {
     value.map_or_else(String::new, |v| v.to_string())
 }
 
-fn requirements_card(id: i64, p: &PositionRecord, levels: &[String], first: bool) -> Markup {
+fn requirements_card(p: &PositionRecord, levels: &[String], first: bool) -> Markup {
     let ranks: Vec<String> = (1..=levels.len()).map(|rank| rank.to_string()).collect();
     let mut level_options = vec![("", "No requirement")];
     level_options.extend(
@@ -382,7 +629,15 @@ fn requirements_card(id: i64, p: &PositionRecord, levels: &[String], first: bool
     );
     let min_age = number(p.min_age);
     let max_age = number(p.max_age);
-    let age = |label, name, value| {
+    let pid = p.id;
+    let scope_name = format!("scope_{pid}");
+    let district_name = format!("district_{pid}");
+    let section_name = format!("section_{pid}");
+    let license_name = format!("min_license_rank_{pid}");
+    let min_age_name = format!("min_age_{pid}");
+    let max_age_name = format!("max_age_{pid}");
+    let sex_name = format!("sex_rule_{pid}");
+    let age = |label, name: &str, value| {
         ui::field(Field {
             label,
             name,
@@ -393,49 +648,45 @@ fn requirements_card(id: i64, p: &PositionRecord, levels: &[String], first: bool
         })
     };
     let content = html! {
-        form method="post" action=(step_url(id, "requirements")) {
-            input type="hidden" name="position_id" value=(p.id);
-            (ui::form_grid(html! {
-                (ui::select_field(
-                    "Scope",
-                    "scope",
-                    &[("national", "National"), ("district", "District"), ("section", "Section")],
-                    &p.scope_kind,
-                    None,
-                ))
-                (ui::field(Field {
-                    label: "District",
-                    name: "district",
-                    value: p.scope_district.as_deref(),
-                    ..Field::default()
-                }))
-                (ui::field(Field {
-                    label: "Section",
-                    name: "section",
-                    value: p.scope_section.as_deref(),
-                    ..Field::default()
-                }))
-                (ui::select_field(
-                    "Minimum license level",
-                    "min_license_rank",
-                    &level_options,
-                    &number(p.min_license_rank),
-                    None,
-                ))
-                (age("Minimum age", "min_age", &min_age))
-                (age("Maximum age", "max_age", &max_age))
-                (ui::select_field(
-                    "Sex",
-                    "sex_rule",
-                    &[("any", "Any"), ("F", "Female only"), ("M", "Male only")],
-                    &p.sex_rule,
-                    None,
-                ))
+        (ui::form_grid(html! {
+            (ui::select_field(
+                "Scope",
+                &scope_name,
+                &[("national", "National"), ("district", "District"), ("section", "Section")],
+                &p.scope_kind,
+                None,
+            ))
+            (ui::field(Field {
+                label: "District",
+                name: &district_name,
+                value: p.scope_district.as_deref(),
+                ..Field::default()
             }))
-            (ui::button("Save", ButtonKind::Primary))
-            @if !first {
-                button class="secondary" name="copy_previous" value="true" { "Same as above" }
-            }
+            (ui::field(Field {
+                label: "Section",
+                name: &section_name,
+                value: p.scope_section.as_deref(),
+                ..Field::default()
+            }))
+            (ui::select_field(
+                "Minimum license level",
+                &license_name,
+                &level_options,
+                &number(p.min_license_rank),
+                None,
+            ))
+            (age("Minimum age", &min_age_name, &min_age))
+            (age("Maximum age", &max_age_name, &max_age))
+            (ui::select_field(
+                "Sex",
+                &sex_name,
+                &[("any", "Any"), ("F", "Female only"), ("M", "Male only")],
+                &p.sex_rule,
+                None,
+            ))
+        }))
+        @if !first {
+            button class="secondary" type="submit" name="copy_previous" value=(pid) { "Same as above" }
         }
     };
     ui::card(Some(&p.title), content)
@@ -461,88 +712,58 @@ pub(crate) async fn requirements_page(
         Err(error) => return operator_error_response(error, LIST),
     };
     let body = html! {
-        p { "All requirements are optional and advisory. Save each position you change." }
-        @for (index, p) in positions.iter().enumerate() {
-            (requirements_card(id, p, &refs.license_levels, index == 0))
+        p { "All requirements are optional and advisory." }
+        form method="post" action=(step_url(id, "requirements")) {
+            @for (index, p) in positions.iter().enumerate() {
+                (requirements_card(p, &refs.license_levels, index == 0))
+            }
+            (ui::button("Save and continue", ButtonKind::Primary))
         }
-        (next_link(id, "voters", "Continue"))
     };
     setup.render("requirements", body)
 }
 
-#[derive(Deserialize)]
-pub(crate) struct RequirementsForm {
-    position_id: i64,
-    scope: String,
-    district: Option<String>,
-    section: Option<String>,
-    min_license_rank: String,
-    min_age: String,
-    max_age: String,
-    sex_rule: String,
-    copy_previous: Option<String>,
-}
-
-fn optional_number(raw: &str) -> Result<Option<i64>, Response> {
+fn optional_number(raw: &str) -> Result<Option<i64>, &'static str> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Ok(None);
     }
-    raw.parse()
-        .map(Some)
-        .map_err(|_| (StatusCode::BAD_REQUEST, "Enter a whole number").into_response())
+    raw.parse().map(Some).map_err(|_| "Enter a whole number")
 }
 
-fn requirements_input(
-    form: RequirementsForm,
-    positions: &[PositionRecord],
-) -> Result<PositionInput, Response> {
-    let not_found = || (StatusCode::NOT_FOUND, "No such position").into_response();
-    let at = positions
-        .iter()
-        .position(|p| p.id == form.position_id)
-        .ok_or_else(not_found)?;
-    let target = &positions[at];
-    let mut input = PositionInput {
-        title: target.title.clone(),
-        scope: ElectionScope::National,
-        min_license_rank: None,
-        min_age: None,
-        max_age: None,
-        sex_rule: "any".to_owned(),
-        s1_seconds: target.s1_seconds,
-        s2_seconds: target.s2_seconds,
+fn position_input_from_form(
+    p: &PositionRecord,
+    form: &HashMap<String, String>,
+) -> Result<PositionInput, &'static str> {
+    let pid = p.id;
+    let get = |key: &str| form.get(&format!("{key}_{pid}")).map_or("", String::as_str);
+    let opt = |key: &str| form.get(&format!("{key}_{pid}")).cloned();
+    let scope_kind = get("scope");
+    let scope = election_scope(scope_kind, opt("district"), opt("section"))
+        .ok_or("Invalid position scope")?;
+    let min_license_rank = optional_number(get("min_license_rank"))?;
+    let min_age = optional_number(get("min_age"))?;
+    let max_age = optional_number(get("max_age"))?;
+    let sex_rule = match get("sex_rule") {
+        "" => p.sex_rule.clone(),
+        other => other.to_owned(),
     };
-    let (kind, district, section) = if form.copy_previous.is_some() {
-        let above = at
-            .checked_sub(1)
-            .and_then(|i| positions.get(i))
-            .ok_or_else(not_found)?;
-        input.min_license_rank = above.min_license_rank;
-        input.min_age = above.min_age;
-        input.max_age = above.max_age;
-        input.sex_rule.clone_from(&above.sex_rule);
-        (
-            above.scope_kind.clone(),
-            above.scope_district.clone(),
-            above.scope_section.clone(),
-        )
-    } else {
-        input.min_license_rank = optional_number(&form.min_license_rank)?;
-        input.min_age = optional_number(&form.min_age)?;
-        input.max_age = optional_number(&form.max_age)?;
-        input.sex_rule = form.sex_rule;
-        (form.scope, form.district, form.section)
-    };
-    input.scope = election_scope(&kind, district, section)
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid position scope").into_response())?;
-    Ok(input)
+    Ok(PositionInput {
+        title: p.title.clone(),
+        scope,
+        min_license_rank,
+        min_age,
+        max_age,
+        sex_rule,
+        s1_seconds: p.s1_seconds,
+        s2_seconds: p.s2_seconds,
+    })
 }
 
 pub(crate) async fn requirements_submit(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-    Form(form): Form<RequirementsForm>,
+    Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     let back = step_url(id, "requirements");
     if let Err(response) = Setup::load(&state, id).await {
@@ -552,15 +773,51 @@ pub(crate) async fn requirements_submit(
         Ok(rows) => rows,
         Err(error) => return operator_error_response(error, &back),
     };
-    let position_id = form.position_id;
-    let input = match requirements_input(form, &positions) {
-        Ok(input) => input,
-        Err(response) => return response,
-    };
-    match state.store.update_position(position_id, input).await {
-        Ok(()) => Redirect::to(&back).into_response(),
-        Err(error) => operator_error_response(error, &back),
+    let copy_target: Option<i64> = form
+        .get("copy_previous")
+        .and_then(|raw| raw.trim().parse().ok());
+    let mut inputs: Vec<(i64, &str, PositionInput)> = Vec::with_capacity(positions.len());
+    for p in &positions {
+        match position_input_from_form(p, &form) {
+            Ok(input) => inputs.push((p.id, &p.title, input)),
+            Err(msg) => {
+                return operator_message_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("{}: {msg}", p.title),
+                    &back,
+                );
+            }
+        }
     }
+    if let Some(target_id) = copy_target {
+        let Some(at) = inputs.iter().position(|(pid, _, _)| *pid == target_id) else {
+            return (StatusCode::NOT_FOUND, "No such position").into_response();
+        };
+        if at > 0 {
+            let above = inputs[at - 1].2.clone();
+            let target = &mut inputs[at].2;
+            target.scope = above.scope;
+            target.min_license_rank = above.min_license_rank;
+            target.min_age = above.min_age;
+            target.max_age = above.max_age;
+            target.sex_rule = above.sex_rule;
+        }
+    }
+    for (position_id, title, input) in inputs {
+        if let Err(error) = state.store.update_position(position_id, input).await {
+            return operator_message_response(
+                store_error_status(&error),
+                &format!("{title}: {error}"),
+                &back,
+            );
+        }
+    }
+    let next = if copy_target.is_some() {
+        back
+    } else {
+        step_url(id, "voters")
+    };
+    Redirect::to(&next).into_response()
 }
 
 // Step 4: voters.
@@ -635,27 +892,51 @@ pub(crate) async fn voters_page(State(state): State<AppState>, Path(id): Path<i6
 
 // Step 5: enrollment.
 
-/// The address phones open, taken from the one the operator is using.
-fn voter_url(headers: &HeaderMap) -> String {
+/// The address phones open: the operator-confirmed setting when set, or the
+/// address the operator is using.
+async fn voter_url(store: &Store, headers: &HeaderMap) -> Result<String, StoreError> {
+    if let Some(configured) = store.voter_address().await? {
+        let trimmed = configured.trim_end_matches('/');
+        return Ok(format!("{trimmed}/"));
+    }
     let host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("localhost:8080");
-    format!("http://{host}/")
+    Ok(format!("http://{host}/"))
 }
 
 fn qr_block(url: &str) -> Markup {
-    let local = url.starts_with("http://localhost") || url.starts_with("http://127.");
+    let local = url.starts_with("http://localhost")
+        || url.starts_with("http://127.")
+        || url.starts_with("https://localhost")
+        || url.starts_with("https://127.");
     html! {
         @if local {
             (ui::alert(
                 Tone::Warn,
-                "Phones cannot open this address. Open this page using the server's network address.",
+                "Phones cannot open this address. Open this page using the server's network address or set the voter address in Settings.",
             ))
         }
         (ui::qr_code(url))
         p { "Enter your license number and birth date without dashes." }
     }
+}
+
+fn enrollment_counts(data: &LaunchData, approval: &str) -> Markup {
+    ui::definition_list(&[
+        (
+            "Enrolled",
+            html! { (data.enrolled_voters) " of " (data.roll_voters) },
+        ),
+        ("Waiting for approval", html! { (data.pending_approvals) }),
+        (
+            "Operator approval",
+            html! {
+                (approval) " (" a href="/operator/settings" { "change" } ")"
+            },
+        ),
+    ])
 }
 
 pub(crate) async fn enrollment_page(
@@ -674,6 +955,10 @@ pub(crate) async fn enrollment_page(
         Ok(settings) => settings,
         Err(error) => return operator_error_response(error, LIST),
     };
+    let url = match voter_url(&state.store, &headers).await {
+        Ok(url) => url,
+        Err(error) => return operator_error_response(error, LIST),
+    };
     let data = &setup.data;
     let approval = if settings.approve_enrollments {
         "Required"
@@ -687,15 +972,18 @@ pub(crate) async fn enrollment_page(
                 (ui::button("Start enrollment", ButtonKind::Primary))
             }
         } @else {
-            (ui::card(Some("Scan to enroll"), qr_block(&voter_url(&headers))))
-            p { a href=(step_url(id, "qr")) { "Printable QR page" } }
-            (ui::definition_list(&[
-                ("Enrolled", html! { (data.enrolled_voters) " of " (data.roll_voters) }),
-                ("Waiting for approval", html! { (data.pending_approvals) }),
-                ("Operator approval", html! {
-                    (approval) " (" a href="/operator/settings" { "change" } ")"
-                }),
-            ]))
+            (ui::card(Some("Scan to enroll"), qr_block(&url)))
+            p {
+                a href=(step_url(id, "qr")) { "Printable QR page" }
+                " | "
+                a href="/operator/settings" { "Voter address settings" }
+            }
+            div id="enrollment-counts"
+                hx-get=(step_url(id, "enrollment/counts"))
+                hx-trigger="every 5s"
+                hx-swap="innerHTML" {
+                (enrollment_counts(data, approval))
+            }
             p {
                 a href=(step_url(id, "enrollment")) { "Refresh counts" }
                 " | "
@@ -706,6 +994,26 @@ pub(crate) async fn enrollment_page(
         (next_link(id, "launch", "Continue"))
     };
     setup.render("enrollment", body)
+}
+
+pub(crate) async fn enrollment_counts_partial(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    let setup = match Setup::load(&state, id).await {
+        Ok(setup) => setup,
+        Err(response) => return response,
+    };
+    let settings = match state.store.admin_settings().await {
+        Ok(settings) => settings,
+        Err(error) => return operator_error_response(error, LIST),
+    };
+    let approval = if settings.approve_enrollments {
+        "Required"
+    } else {
+        "Not required"
+    };
+    Html(enrollment_counts(&setup.data, approval).into_string()).into_response()
 }
 
 pub(crate) async fn enrollment_submit(
@@ -719,12 +1027,20 @@ pub(crate) async fn enrollment_submit(
     }
 }
 
-pub(crate) async fn qr_page(Path(id): Path<i64>, headers: HeaderMap) -> Response {
+pub(crate) async fn qr_page(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Response {
+    let url = match voter_url(&state.store, &headers).await {
+        Ok(url) => url,
+        Err(error) => return operator_error_response(error, LIST),
+    };
     let mut shell = ui::Shell::new("Enroll to vote", ui::Section::Elections);
     let back = step_url(id, "enrollment");
     let crumbs = [("Enrollment", back.as_str())];
     shell.breadcrumbs = &crumbs;
-    ui::operator_shell(shell, qr_block(&voter_url(&headers))).into_response()
+    ui::operator_shell(shell, qr_block(&url)).into_response()
 }
 
 // Step 6: launch.
@@ -784,7 +1100,48 @@ fn keys_card(id: i64, data: &LaunchData) -> Markup {
     }
 }
 
+fn session_plan_table(id: i64, data: &LaunchData, default_seconds: u32) -> Markup {
+    let seconds = data.common_stage_seconds.unwrap_or(default_seconds);
+    let plan = data.plan(seconds).unwrap_or_default();
+    let rows: Vec<Vec<Markup>> = plan
+        .iter()
+        .map(|session| {
+            let position_id = i64::try_from(session.position_id.0).unwrap_or_default();
+            vec![
+                html! { (session.title) },
+                html! { (session.registered) },
+                html! {
+                    @if data.common_stage_seconds.is_some() { (seconds) " s" }
+                    @else { "Not set to one value" }
+                },
+                row_actions(id, position_id, "launch"),
+            ]
+        })
+        .collect();
+    ui::data_table(
+        &["Position", "Registered so far", "Duration", "Order"],
+        &rows,
+        "No positions.",
+    )
+}
+
+pub(crate) async fn launch_plan_partial(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    let setup = match Setup::load(&state, id).await {
+        Ok(setup) => setup,
+        Err(response) => return response,
+    };
+    let default_seconds = match state.store.default_stage_durations().await {
+        Ok((s1, _)) => u32::try_from(s1).unwrap_or(60),
+        Err(error) => return operator_error_response(error, LIST),
+    };
+    Html(session_plan_table(id, &setup.data, default_seconds).into_string()).into_response()
+}
+
 pub(crate) async fn launch_page(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    crate::keys::auto_import_public_keys(&state.store, id, state.tally.key_dir.as_deref()).await;
     let setup = match Setup::load(&state, id).await {
         Ok(setup) => setup,
         Err(response) => return response,
@@ -806,22 +1163,6 @@ pub(crate) async fn launch_page(State(state): State<AppState>, Path(id): Path<i6
     };
     let data = &setup.data;
     let seconds = data.common_stage_seconds.unwrap_or(default_seconds);
-    let plan = data.plan(seconds).unwrap_or_default();
-    let rows: Vec<Vec<Markup>> = plan
-        .iter()
-        .map(|session| {
-            let position_id = i64::try_from(session.position_id.0).unwrap_or_default();
-            vec![
-                html! { (session.title) },
-                html! { (session.registered) },
-                html! {
-                    @if data.common_stage_seconds.is_some() { (seconds) " s" }
-                    @else { "Not set to one value" }
-                },
-                row_actions(id, position_id, "launch"),
-            ]
-        })
-        .collect();
     let missing = data.missing_items(startup_ok);
     let items: Vec<ui::CheckItem> = missing
         .iter()
@@ -864,15 +1205,18 @@ pub(crate) async fn launch_page(State(state): State<AppState>, Path(id): Path<i6
                         ..Field::default()
                     }))
                 }))
-                p.hint { "Saved: Stage 1: " (names.stage1()) ", Stage 2: " (names.stage2()) }
+                p.hint #stage-name-preview { "Saved: Stage 1: " (names.stage1()) ", Stage 2: " (names.stage2()) }
                 (ui::button("Save", ButtonKind::Secondary))
             }))
         }
-        (ui::section("Session plan", ui::data_table(
-            &["Position", "Registered so far", "Duration", "Order"],
-            &rows,
-            "No positions.",
-        )))
+        (ui::section("Session plan", html! {
+            div id="launch-plan"
+                hx-get=(step_url(id, "launch/plan"))
+                hx-trigger="every 5s"
+                hx-swap="innerHTML" {
+                (session_plan_table(id, data, default_seconds))
+            }
+        }))
         (keys_card(id, data))
         (ui::section("Readiness", html! {
             (ui::checklist(&items))
@@ -892,6 +1236,7 @@ pub(crate) async fn launch_page(State(state): State<AppState>, Path(id): Path<i6
         } @else {
             button disabled { "Open voting" }
         }
+        script src="/assets/stage-preview.js" defer {}
     };
     setup.render("launch", body)
 }

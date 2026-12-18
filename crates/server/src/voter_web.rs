@@ -231,23 +231,6 @@ pub(crate) async fn enroll_match_submit(
             .into_response();
     };
 
-    match state.store.has_live_device(voter.id).await {
-        Ok(true) => {
-            return (
-                StatusCode::CONFLICT,
-                web::page(
-                    "Already Enrolled",
-                    "<h1>Already Enrolled</h1>\
-                     <p>This voter is already enrolled, please see the operator.</p>\
-                     <p><a href=\"/enroll\">Back</a></p>",
-                ),
-            )
-                .into_response();
-        }
-        Ok(false) => {}
-        Err(err) => return store_error_response(err, "/enroll"),
-    }
-
     let birth_date = match store::parse_civil_date(&voter.voter.birth_date) {
         Ok(d) => d,
         Err(err) => return store_error_response(err, "/enroll"),
@@ -295,7 +278,7 @@ fn render_confirm_page(
          <p>Please check each line. If something is wrong, correct it. Then press <strong>Save and continue</strong>.</p>\
          {err_html}\
          <form method=\"post\" action=\"/enroll/confirm\">\
-         <input type=\"hidden\" name=\"csrf\" value=\"{{{{csrf}}}}\">{}{}{}{}{}{}{}{}\
+         <input type=\"hidden\" name=\"csrf\" value=\"{{{{csrf}}}}\"><div class=\"form-grid\">{}{}{}{}{}{}{}{} </div>\
          <button type=\"submit\">Save and continue</button>\
          </form>",
         field_input("first_name", "First name", &voter.first_name, true),
@@ -1046,16 +1029,16 @@ pub(crate) async fn vote_ballot_page(
     let mut choices = String::new();
     for nominee in &candidates {
         choices.push_str(&format!(
-            "<label class=\"choice\"><input type=\"radio\" name=\"choice\" value=\"{}\" data-name=\"{}\" required> <span>{}</span></label>",
+            "<label class=\"choice\"><input type=\"radio\" name=\"choice\" value=\"{}\" data-name=\"{}\" required> <span class=\"choice-name\">{}</span><span class=\"choice-selected\" aria-hidden=\"true\">&#x2713; Selected</span></label>",
             nominee.id, escape_html(&nominee.display_name), escape_html(&nominee.display_name)
         ));
     }
-    choices.push_str("<label class=\"choice choice-abstain\"><input type=\"radio\" name=\"choice\" value=\"0\" data-name=\"Abstain\" required> <span>Abstain (choose nobody)</span></label>");
+    choices.push_str("<label class=\"choice choice-abstain\"><input type=\"radio\" name=\"choice\" value=\"0\" data-name=\"Abstain\" required> <span class=\"choice-name\">Abstain (choose nobody)</span><span class=\"choice-selected\" aria-hidden=\"true\">&#x2713; Selected</span></label>");
     let key = hex::encode(info.election_public_key);
     let body = format!(
         "<div id=\"ballot\" data-session=\"{}\" data-public-key=\"{key}\" data-csrf=\"{{{{csrf}}}}\">\
          <p class=\"eyebrow\">Ballot, {}</p><h1>{}</h1>{}<div id=\"ballot-content\">\
-         <form id=\"ballot-choice\"><fieldset><legend>Choose one, then press the button below.</legend>{choices}</fieldset><button type=\"submit\">Review my choice</button></form>\
+         <form id=\"ballot-choice\"><fieldset><legend>Choose one, then press the button below.</legend><div class=\"choice-list\">{choices}</div></fieldset><button type=\"submit\">Review my choice</button></form>\
          <section id=\"ballot-review\" hidden><h2 id=\"review-heading\" tabindex=\"-1\">Check your choice</h2><p>You chose:</p><p class=\"choice-text\"><strong id=\"choice-text\"></strong></p>\
          <p class=\"notice\">After you submit, you cannot change your vote.</p>\
          <button id=\"submit-ballot\" type=\"button\">Yes, submit my ballot</button> <button id=\"edit-choice\" type=\"button\" class=\"secondary\">No, go back and change</button></section></div>\

@@ -64,3 +64,14 @@ HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8080/health || exit 1
 
 CMD ["/usr/local/bin/server"]
+
+# Minimal image for running the release binary on macOS hosts: the e2e suite
+# (e2e/helpers/binary.ts) and docs/manual-testing-guide.md mount the Linux
+# binary into this image and use socat to publish a loopback port.
+FROM debian:trixie-slim AS e2e-runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends socat \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace

@@ -603,6 +603,47 @@ impl Store {
         self.writer.create_election(name, date, scope).await
     }
 
+    /// Changes an election's name, date or scope while it is in `draft` or
+    /// `registration` (the wizard's editable step 1). The scope may change only
+    /// while the election has no positions. An unchanged save writes nothing;
+    /// each real change is audited as `election_details_changed`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidReference`] for an empty name, an invalid date or an
+    /// unknown district or section, and [`StoreError::ElectionState`] when the
+    /// election does not exist or has opened.
+    pub async fn update_election_details(
+        &self,
+        election_id: i64,
+        name: &str,
+        date: &str,
+        scope: ElectionScope,
+    ) -> Result<(), StoreError> {
+        self.writer
+            .update_election_details(election_id, name, date, scope)
+            .await
+    }
+
+    /// The operator-confirmed voter address the enrollment QR opens, or `None`
+    /// when it has not been set and the address is derived from the operator's
+    /// own request instead.
+    pub async fn voter_address(&self) -> Result<Option<String>, StoreError> {
+        self.write_once_setting(writer::VOTER_ADDRESS_KEY).await
+    }
+
+    /// Stores (or, when empty, clears) the operator-confirmed voter address.
+    /// An unchanged save writes nothing; each real change is audited as
+    /// `voter_address_set` with the new value.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidReference`] for anything that is not empty or a
+    /// plain `http://` or `https://` base address without whitespace.
+    pub async fn set_voter_address(&self, value: &str) -> Result<(), StoreError> {
+        self.writer.set_voter_address(value).await
+    }
+
     /// List events in creation order for the operator setup page.
     pub async fn elections(&self) -> Result<Vec<ElectionSummary>, StoreError> {
         #[derive(sqlx::FromRow)]

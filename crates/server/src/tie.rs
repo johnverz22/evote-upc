@@ -25,6 +25,7 @@ use election_core::domain::NomineeId;
 use election_core::rules::{PositionState, Stage2Decision, Stage2Tally, TieResolution};
 use election_core::session::Stage;
 use evidence_format::{Candidate, SignedTieDecision, TieDecisionBody};
+use maud::{Markup, html};
 use store::{Store, StoreError, TieDecisionWrite};
 use zeroize::Zeroizing;
 
@@ -33,7 +34,7 @@ use crate::keys::KeyLoadError;
 use crate::limits::SlidingWindowLimiter;
 use crate::publish::parse_counts;
 use crate::tally_route::LoopbackPeer;
-use crate::{AppState, escape_html, operator_error_response, web};
+use crate::{AppState, operator_error_response, operator_message_response, ui};
 
 /// What the signature covers besides the resolution.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -260,17 +261,7 @@ fn console_href(election_id: i64) -> String {
 }
 
 fn refusal(status: StatusCode, message: &str, back: &str) -> Response {
-    (
-        status,
-        web::page(
-            "Tie for first place",
-            &format!(
-                "<h1>Tie for first place</h1><p>{}</p><p><a href=\"{back}\">Back</a></p>",
-                escape_html(message)
-            ),
-        ),
-    )
-        .into_response()
+    operator_message_response(status, message, back)
 }
 
 /// `GET .../sessions/{session_id}/tie`.
@@ -280,6 +271,13 @@ pub(crate) async fn page(
     Path((election_id, session_id)): Path<(i64, i64)>,
 ) -> Response {
     let console = console_href(election_id);
+    let election = match state.store.elections().await {
+        Ok(rows) => rows.into_iter().find(|e| e.id == election_id),
+        Err(error) => return operator_error_response(error, &console),
+    };
+    let Some(election) = election else {
+        return refusal(StatusCode::NOT_FOUND, "Not found.", "/operator/elections");
+    };
     match state.store.session_election_id(session_id).await {
         Ok(Some(id)) if id == election_id => {}
         Ok(_) => return refusal(StatusCode::NOT_FOUND, "Not found.", &console),
@@ -347,35 +345,63 @@ pub(crate) async fn page(
         Ok(nominees) => nominees,
         Err(error) => return operator_error_response(error, &console),
     };
-    let mut rows = String::new();
-    for id in &tied {
-        let name = nominees
-            .iter()
-            .find(|n| u64::try_from(n.id).ok() == Some(id.0))
-            .map_or_else(|| format!("nominee {}", id.0), |n| n.display_name.clone());
-        let votes = stage2.votes().get(id).copied().unwrap_or_default();
-        rows.push_str(&format!(
-            "<tr><td><input type=radio name=winner value=\"{}\" required></td>\
-             <td>{} (id {})</td><td>{votes}</td></tr>",
-            id.0,
-            escape_html(&name),
-            id.0
-        ));
-    }
-    let body = format!(
-        "<h1>Tie for first place</h1>\
-         <p>These candidates received the same highest number of votes. Choose the winner \
-         and type the reason. The decision is signed and cannot be changed.</p>\
-         <form method=post action=\"{}\">\
-         <table><thead><tr><th></th><th>Candidate</th><th>Votes</th></tr></thead>\
-         <tbody>{rows}</tbody></table>\
-         <label>Reason <input name=reason required></label>\
-         <label>Key passphrase <input name=passphrase type=password autocomplete=off required>\
-         </label><button>Decide and sign</button></form>\
-         <p><a href=\"{console}\">Back to the console</a></p>",
-        href(election_id, session_id)
+    let table_rows: Vec<Vec<Markup>> = tied
+        .iter()
+        .map(|id| {
+            let name = nominees
+                .iter()
+                .find(|n| u64::try_from(n.id).ok() == Some(id.0))
+                .map_or_else(|| format!("nominee {}", id.0), |n| n.display_name.clone());
+            let votes = stage2.votes().get(id).copied().unwrap_or_default();
+            vec![
+                html! {
+                    input type="radio" name="winner" value=(id.0) required
+                        aria-label={ "Choose " (name) };
+                },
+                html! { (name) " (id " (id.0) ")" },
+                html! { (votes) },
+            ]
+        })
+        .collect();
+    let body = ui::card(
+        None,
+        html! {
+            p {
+                "These candidates received the same highest number of votes. Choose the winner \
+                 and type the reason. The decision is signed and cannot be changed."
+            }
+            form method="post" action=(href(election_id, session_id)) {
+                (ui::data_table(
+                    &["Pick", "Candidate", "Votes"],
+                    &table_rows,
+                    "No tied candidates.",
+                ))
+                (ui::field(ui::Field {
+                    label: "Reason",
+                    name: "reason",
+                    required: true,
+                    ..ui::Field::default()
+                }))
+                (ui::field(ui::Field {
+                    label: "Key passphrase",
+                    name: "passphrase",
+                    kind: "password",
+                    autocomplete: Some("off"),
+                    required: true,
+                    ..ui::Field::default()
+                }))
+                div.actions {
+                    (ui::link_button("Cancel", &console))
+                    " "
+                    (ui::button("Decide and sign", ui::ButtonKind::Primary))
+                }
+            }
+        },
     );
-    web::page("Tie for first place", &body).into_response()
+    let crumbs = [("Console", console.as_str())];
+    let mut shell = ui::Shell::for_election("Tie for first place", &election, ui::Tab::Results);
+    shell.breadcrumbs = &crumbs;
+    ui::operator_shell(shell, body).into_response()
 }
 
 /// `POST .../sessions/{session_id}/tie`.

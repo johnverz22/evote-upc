@@ -109,6 +109,8 @@ test.describe('Voter enrollment and unlock', () => {
       const voter2 = new VoterPage(phone2.page, server.baseUrl);
       await phone2.page.goto(`${server.baseUrl}/enroll`);
       await voter2.match(v0.licenseNumber, v0.birthdate);
+      await voter2.confirmUnchanged();
+      await voter2.setPin('7391');
       await expect(phone2.page.locator('body')).toContainText(/operator/i);
     });
   });

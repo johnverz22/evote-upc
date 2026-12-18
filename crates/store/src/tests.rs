@@ -164,17 +164,26 @@ async fn managed_reference_names_are_unique_without_case_sensitivity() {
     store.create_district("North").await.unwrap();
     assert!(matches!(
         store.create_district("north").await,
-        Err(StoreError::InvalidReference(_))
+        Err(StoreError::ReferenceExists)
     ));
     store.create_section("North", "One").await.unwrap();
     assert!(matches!(
         store.create_section("North", "one").await,
-        Err(StoreError::InvalidReference(_))
+        Err(StoreError::ReferenceExists)
     ));
     store.create_license_level("Local").await.unwrap();
     assert!(matches!(
         store.create_license_level("local").await,
-        Err(StoreError::InvalidReference(_))
+        Err(StoreError::ReferenceExists)
+    ));
+    // Renaming onto an existing name is the same conflict.
+    assert!(matches!(
+        store.rename_district("North", "north").await,
+        Err(StoreError::ReferenceExists)
+    ));
+    assert!(matches!(
+        store.rename_section("North", "One", "one").await,
+        Err(StoreError::ReferenceExists)
     ));
 }
 
@@ -2237,13 +2246,12 @@ async fn a_preset_creates_an_ordinary_position_and_blanks_a_missing_level() {
     };
 
     // A blank title falls back to the preset's own.
+    let men = COMMON_POSITIONS
+        .iter()
+        .find(|preset| preset.title == "Apostolic Men's Department President")
+        .unwrap();
     let men = store
-        .create_position_from_preset(
-            election_id,
-            &COMMON_POSITIONS[2],
-            "  ",
-            ElectionScope::National,
-        )
+        .create_position_from_preset(election_id, men, "  ", ElectionScope::National)
         .await
         .unwrap();
     let men = find(store.positions(election_id).await.unwrap(), men);
@@ -2255,6 +2263,7 @@ async fn a_preset_creates_an_ordinary_position_and_blanks_a_missing_level() {
     // A level the managed list does not have is left blank.
     let preset = PositionPreset {
         title: "Elder",
+        scopes: &[],
         min_license_level: Some("Senior"),
         min_age: Some(25),
         max_age: Some(70),
@@ -2302,4 +2311,180 @@ async fn common_license_levels_load_only_into_an_empty_list() {
     assert_eq!(store.seed_common_license_levels().await.unwrap(), 0);
     let after = store.roll_reference_data().await.unwrap().license_levels;
     assert_eq!(after.len(), COMMON_LICENSE_LEVELS.len() + 1);
+}
+
+#[tokio::test]
+async fn election_details_can_be_updated_in_draft_and_registration_with_scope_lock() {
+    let (_dir, store) = open_temp().await;
+    store.create_district("North").await.unwrap();
+    let eid = store
+        .create_election("Draft Name", "2026-10-01", ElectionScope::National)
+        .await
+        .unwrap();
+
+    // Unchanged save writes no audit entry.
+    store
+        .update_election_details(eid, "Draft Name", "2026-10-01", ElectionScope::National)
+        .await
+        .unwrap();
+    assert_eq!(audit_count(&store, "election_details_changed").await, 0);
+
+    // Updating name, date, and scope succeeds before positions exist.
+    store
+        .update_election_details(
+            eid,
+            "North Conference",
+            "2026-10-02",
+            ElectionScope::District("North".to_owned()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit_count(&store, "election_details_changed").await, 1);
+    let summary = store
+        .elections()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.id == eid)
+        .unwrap();
+    assert_eq!(summary.name, "North Conference");
+    assert_eq!(summary.date, "2026-10-02");
+    assert_eq!(summary.scope, "District: North");
+
+    // Once a position exists, scope cannot change, though name/date still can.
+    store
+        .create_position(
+            eid,
+            PositionInput {
+                title: "Presbyter".to_owned(),
+                scope: ElectionScope::District("North".to_owned()),
+                min_license_rank: None,
+                min_age: None,
+                max_age: None,
+                sex_rule: "any".to_owned(),
+                s1_seconds: 60,
+                s2_seconds: 60,
+            },
+        )
+        .await
+        .unwrap();
+    let err = store
+        .update_election_details(
+            eid,
+            "North Conference",
+            "2026-10-02",
+            ElectionScope::National,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::InvalidReference(_)));
+    store
+        .update_election_details(
+            eid,
+            "North Assembly",
+            "2026-10-03",
+            ElectionScope::District("North".to_owned()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit_count(&store, "election_details_changed").await, 2);
+
+    // Locked once open.
+    store.create_section("North", "Alpha").await.unwrap();
+    store.start_registration(eid).await.unwrap();
+    let mut v = test_voter(1);
+    v.district = "North".to_owned();
+    v.section = "Alpha".to_owned();
+    store.add_roll_voter(eid, v).await.unwrap();
+    enroll_everyone(&store, eid).await;
+    store
+        .import_election_public_key(eid, &[7u8; 32])
+        .await
+        .unwrap();
+    store.open_election(eid, "open").await.unwrap();
+    let err = store
+        .update_election_details(
+            eid,
+            "Too Late",
+            "2026-10-03",
+            ElectionScope::District("North".to_owned()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::ElectionState));
+}
+
+#[tokio::test]
+async fn voter_address_setting_is_validated_stored_cleared_and_audited() {
+    let (_dir, store) = open_temp().await;
+    assert_eq!(store.voter_address().await.unwrap(), None);
+
+    let err = store.set_voter_address("ftp://bad").await.unwrap_err();
+    assert!(matches!(err, StoreError::InvalidReference(_)));
+
+    store
+        .set_voter_address("https://vote.example.org:8443")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.voter_address().await.unwrap().as_deref(),
+        Some("https://vote.example.org:8443")
+    );
+    assert_eq!(audit_count(&store, "voter_address_set").await, 1);
+
+    // Unchanged save writes no audit entry.
+    store
+        .set_voter_address("https://vote.example.org:8443")
+        .await
+        .unwrap();
+    assert_eq!(audit_count(&store, "voter_address_set").await, 1);
+
+    // Empty clears it.
+    store.set_voter_address("   ").await.unwrap();
+    assert_eq!(store.voter_address().await.unwrap(), None);
+    assert_eq!(audit_count(&store, "voter_address_set").await, 2);
+}
+
+#[tokio::test]
+async fn enrolling_a_new_device_voids_the_previous_one() {
+    let (_dir, store) = open_temp().await;
+    store.create_district("North").await.unwrap();
+    store.create_section("North", "One").await.unwrap();
+    let eid = store
+        .create_election("General", "2026-10-01", ElectionScope::National)
+        .await
+        .unwrap();
+    let v = test_voter(1);
+    let license = v.license_number.clone();
+    store.add_roll_voter(eid, v).await.unwrap();
+    let vid = store
+        .find_voter_by_license(eid, &license)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    store.start_registration(eid).await.unwrap();
+
+    store
+        .enroll_device(eid, vid, "tok-1", "pin-1", "Phone A", vec![])
+        .await
+        .unwrap();
+    store
+        .enroll_device(eid, vid, "tok-2", "pin-2", "Phone B", vec![])
+        .await
+        .unwrap();
+
+    let list = store.list_enrollments(eid).await.unwrap();
+    assert_eq!(list.rows.len(), 2);
+    let first = list.rows.iter().find(|d| d.label == "Phone A").unwrap();
+    let second = list.rows.iter().find(|d| d.label == "Phone B").unwrap();
+    assert_eq!(first.status, "revoked");
+    assert_eq!(
+        first.revoked_reason.as_deref(),
+        Some("Replaced by new device enrollment")
+    );
+    assert_eq!(second.status, "active");
+    assert_eq!(audit_count(&store, "device_revoked").await, 1);
+    assert_eq!(audit_count(&store, "device_enrolled").await, 2);
+    assert!(store.verify_audit_chain().await.unwrap() >= 3);
 }

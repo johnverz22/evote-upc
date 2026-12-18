@@ -166,6 +166,17 @@ enum Command {
         seconds: u32,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
+    UpdateElectionDetails {
+        election_id: i64,
+        name: String,
+        date: String,
+        scope: ElectionScope,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    SetVoterAddress {
+        value: String,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
     RemovePosition {
         position_id: i64,
         reply: oneshot::Sender<Result<(), StoreError>>,
@@ -635,6 +646,34 @@ impl WriterHandle {
         })
         .await
     }
+    pub(crate) async fn update_election_details(
+        &self,
+        election_id: i64,
+        name: &str,
+        date: &str,
+        scope: ElectionScope,
+    ) -> Result<(), StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::UpdateElectionDetails {
+                election_id,
+                name: name.to_owned(),
+                date: date.to_owned(),
+                scope,
+                reply,
+            })
+            .map_err(map_send_error)?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
+    }
+
+    pub(crate) async fn set_voter_address(&self, value: &str) -> Result<(), StoreError> {
+        self.reference_command(|reply| Command::SetVoterAddress {
+            value: value.to_owned(),
+            reply,
+        })
+        .await
+    }
+
     pub(crate) async fn remove_position(&self, position_id: i64) -> Result<(), StoreError> {
         self.reference_command(|reply| Command::RemovePosition { position_id, reply })
             .await
@@ -1021,6 +1060,21 @@ async fn run(mut conn: SqliteConnection, mut side: BallotSide, mut rx: mpsc::Rec
                 let result = set_all_stage_durations(&mut conn, election_id, seconds).await;
                 let _ = reply.send(result);
             }
+            Command::UpdateElectionDetails {
+                election_id,
+                name,
+                date,
+                scope,
+                reply,
+            } => {
+                let result =
+                    update_election_details(&mut conn, election_id, &name, &date, scope).await;
+                let _ = reply.send(result);
+            }
+            Command::SetVoterAddress { value, reply } => {
+                let result = set_voter_address(&mut conn, &value).await;
+                let _ = reply.send(result);
+            }
             Command::RemovePosition { position_id, reply } => {
                 let result = remove_position(&mut conn, position_id).await;
                 let _ = reply.send(result);
@@ -1113,13 +1167,29 @@ async fn rename_name(
     if new.trim().is_empty() {
         return Err(StoreError::InvalidReference("name is required".into()));
     }
+    // `name <> new` is a binary comparison: a rename onto the same letters in
+    // different case still counts as the name being taken.
     let (matches,): (i64,) = match table {
-        "districts" => sqlx::query_as("SELECT count(*) FROM districts WHERE name=? COLLATE NOCASE AND name<>? COLLATE NOCASE").bind(new.trim()).bind(old.trim()).fetch_one(&mut *conn).await?,
-        "license_levels" => sqlx::query_as("SELECT count(*) FROM license_levels WHERE name=? COLLATE NOCASE AND name<>? COLLATE NOCASE").bind(new.trim()).bind(old.trim()).fetch_one(&mut *conn).await?,
+        "districts" => {
+            sqlx::query_as("SELECT count(*) FROM districts WHERE name=? COLLATE NOCASE AND name<>?")
+                .bind(new.trim())
+                .bind(new.trim())
+                .fetch_one(&mut *conn)
+                .await?
+        }
+        "license_levels" => {
+            sqlx::query_as(
+                "SELECT count(*) FROM license_levels WHERE name=? COLLATE NOCASE AND name<>?",
+            )
+            .bind(new.trim())
+            .bind(new.trim())
+            .fetch_one(&mut *conn)
+            .await?
+        }
         _ => unreachable!(),
     };
     if matches > 0 {
-        return Err(StoreError::InvalidReference("name already exists".into()));
+        return Err(StoreError::ReferenceExists);
     }
     let query = match table {
         "districts" => "UPDATE districts SET name=? WHERE name=? COLLATE NOCASE",
@@ -1147,12 +1217,10 @@ async fn rename_section(
     if new.trim().is_empty() {
         return Err(StoreError::InvalidReference("name is required".into()));
     }
-    let (matches,): (i64,) = sqlx::query_as("SELECT count(*) FROM sections WHERE district_id=(SELECT id FROM districts WHERE name=? COLLATE NOCASE) AND name=? COLLATE NOCASE AND name<>? COLLATE NOCASE")
-        .bind(district.trim()).bind(new.trim()).bind(old.trim()).fetch_one(&mut *conn).await?;
+    let (matches,): (i64,) = sqlx::query_as("SELECT count(*) FROM sections WHERE district_id=(SELECT id FROM districts WHERE name=? COLLATE NOCASE) AND name=? COLLATE NOCASE AND name<>?")
+        .bind(district.trim()).bind(new.trim()).bind(new.trim()).fetch_one(&mut *conn).await?;
     if matches > 0 {
-        return Err(StoreError::InvalidReference(
-            "section already exists in that district".into(),
-        ));
+        return Err(StoreError::ReferenceExists);
     }
     let result = sqlx::query("UPDATE sections SET name=? WHERE district_id=(SELECT id FROM districts WHERE name=? COLLATE NOCASE) AND name=? COLLATE NOCASE")
         .bind(new.trim()).bind(district.trim()).bind(old.trim()).execute(&mut *conn).await.map_err(map_unique)?;
@@ -1166,7 +1234,7 @@ async fn rename_section(
 
 fn map_unique(error: sqlx::Error) -> StoreError {
     if error.to_string().contains("UNIQUE") {
-        StoreError::InvalidReference("name already exists".into())
+        StoreError::ReferenceExists
     } else {
         StoreError::Database(error)
     }
@@ -1238,7 +1306,7 @@ async fn create_reference(
             .fetch_one(&mut *conn)
             .await?;
     if matches > 0 {
-        return Err(StoreError::InvalidReference("name already exists".into()));
+        return Err(StoreError::ReferenceExists);
     }
     // Table names are selected only by the internal enum-like call sites above.
     let query = match table {
@@ -1252,7 +1320,7 @@ async fn create_reference(
         .map(|_| ())
         .map_err(|error| {
             if error.to_string().contains("UNIQUE") {
-                StoreError::InvalidReference("name already exists".into())
+                StoreError::ReferenceExists
             } else {
                 StoreError::Database(error)
             }
@@ -1270,9 +1338,7 @@ async fn create_section(
     let (matches,): (i64,) = sqlx::query_as("SELECT count(*) FROM sections WHERE district_id=(SELECT id FROM districts WHERE name=? COLLATE NOCASE) AND name=? COLLATE NOCASE")
         .bind(district.trim()).bind(name.trim()).fetch_one(&mut *conn).await?;
     if matches > 0 {
-        return Err(StoreError::InvalidReference(
-            "section already exists in that district".into(),
-        ));
+        return Err(StoreError::ReferenceExists);
     }
     let (district_id,): (i64,) =
         sqlx::query_as("SELECT id FROM districts WHERE name=? COLLATE NOCASE")
@@ -1288,7 +1354,7 @@ async fn create_section(
         .map(|_| ())
         .map_err(|error| {
             if error.to_string().contains("UNIQUE") {
-                StoreError::InvalidReference("section already exists in that district".into())
+                StoreError::ReferenceExists
             } else {
                 StoreError::Database(error)
             }
@@ -1305,7 +1371,7 @@ async fn create_license_level(conn: &mut SqliteConnection, name: &str) -> Result
             .fetch_one(&mut *conn)
             .await?;
     if matches > 0 {
-        return Err(StoreError::InvalidReference("name already exists".into()));
+        return Err(StoreError::ReferenceExists);
     }
     let (rank,): (i64,) = sqlx::query_as("SELECT coalesce(max(rank), 0) + 1 FROM license_levels")
         .fetch_one(&mut *conn)
@@ -1318,7 +1384,7 @@ async fn create_license_level(conn: &mut SqliteConnection, name: &str) -> Result
         .map(|_| ())
         .map_err(|error| {
             if error.to_string().contains("UNIQUE") {
-                StoreError::InvalidReference("name already exists".into())
+                StoreError::ReferenceExists
             } else {
                 StoreError::Database(error)
             }
@@ -3474,6 +3540,171 @@ async fn set_all_stage_durations(
     Ok(())
 }
 
+/// Changes an election's name, date and scope while it is still in `draft` or
+/// `registration` (the setup wizard's editable step 1). The scope may change
+/// only while the election has no positions, because every position must stay
+/// inside the event's scope. A save that changes nothing writes nothing. Each
+/// real change writes one `election_details_changed` audit entry with the old
+/// and new values in the same transaction.
+async fn update_election_details(
+    conn: &mut SqliteConnection,
+    election_id: i64,
+    name: &str,
+    date: &str,
+    scope: ElectionScope,
+) -> Result<(), StoreError> {
+    let name = name.trim();
+    if name.is_empty()
+        || date.len() != 10
+        || date.as_bytes().get(4) != Some(&b'-')
+        || date.as_bytes().get(7) != Some(&b'-')
+    {
+        return Err(StoreError::InvalidReference(
+            "enter an event name and a valid YYYY-MM-DD date".into(),
+        ));
+    }
+    let mut tx = conn.begin().await?;
+    let date_valid: (Option<String>,) = sqlx::query_as("SELECT date(?)")
+        .bind(date)
+        .fetch_one(&mut *tx)
+        .await?;
+    if date_valid.0.as_deref() != Some(date) {
+        return Err(StoreError::InvalidReference(
+            "enter a valid YYYY-MM-DD date".into(),
+        ));
+    }
+    #[derive(sqlx::FromRow)]
+    struct CurrentElection {
+        status: String,
+        name: String,
+        date: String,
+        scope_kind: String,
+        scope_district_id: Option<i64>,
+        scope_section_id: Option<i64>,
+    }
+    let current: Option<CurrentElection> = sqlx::query_as(
+        "SELECT status, name, date, scope_kind, scope_district_id, scope_section_id
+         FROM elections WHERE id = ?",
+    )
+    .bind(election_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(CurrentElection {
+        status,
+        name: old_name,
+        date: old_date,
+        scope_kind: old_kind,
+        scope_district_id: old_district_id,
+        scope_section_id: old_section_id,
+    }) = current
+    else {
+        return Err(StoreError::ElectionState);
+    };
+    if !matches!(status.as_str(), "draft" | "registration") {
+        return Err(StoreError::ElectionState);
+    }
+    let (new_kind, new_district_id, new_section_id) = resolve_scope(&mut tx, scope).await?;
+    let scope_changes = new_kind != old_kind
+        || new_district_id != old_district_id
+        || new_section_id != old_section_id;
+    if scope_changes {
+        let (positions,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM positions WHERE election_id = ?")
+                .bind(election_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if positions > 0 {
+            return Err(StoreError::InvalidReference(
+                "the event scope can change only before positions are added".into(),
+            ));
+        }
+    }
+    if !scope_changes && old_name == name && old_date == date {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE elections
+         SET name = ?, date = ?, scope_kind = ?, scope_district_id = ?, scope_section_id = ?
+         WHERE id = ?",
+    )
+    .bind(name)
+    .bind(date)
+    .bind(new_kind)
+    .bind(new_district_id)
+    .bind(new_section_id)
+    .bind(election_id)
+    .execute(&mut *tx)
+    .await?;
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "election_details_changed",
+        &format!(
+            "election_id={election_id}; old_name={old_name}; new_name={name}; \
+             old_date={old_date}; new_date={date}; old_scope={old_kind}; new_scope={new_kind}"
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The `settings` key that holds the operator-confirmed voter address.
+pub(crate) const VOTER_ADDRESS_KEY: &str = "voter_address";
+
+/// Stores the voter address the enrollment QR opens (decision: the Host
+/// header is only a fallback). An empty value clears it and the address is
+/// derived from the operator's own request again. The value is validated to a
+/// plain `http://` or `https://` base address with no whitespace. A save that
+/// changes nothing writes nothing; each real change writes one
+/// `voter_address_set` audit entry with the new value.
+async fn set_voter_address(conn: &mut SqliteConnection, value: &str) -> Result<(), StoreError> {
+    let value = value.trim();
+    let valid = value.is_empty()
+        || (value.len() <= 200
+            && !value.bytes().any(|b| b.is_ascii_whitespace())
+            && (value.starts_with("http://") || value.starts_with("https://"))
+            && value.len() > "http://".len());
+    if !valid {
+        return Err(StoreError::InvalidReference(
+            "enter the address as http://host[:port] or leave it empty".into(),
+        ));
+    }
+    let mut tx = conn.begin().await?;
+    let existing: Option<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = ?")
+        .bind(VOTER_ADDRESS_KEY)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if existing.as_ref().map_or("", |r| r.0.as_str()) == value {
+        return Ok(());
+    }
+    if value.is_empty() {
+        sqlx::query("DELETE FROM settings WHERE key = ?")
+            .bind(VOTER_ADDRESS_KEY)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES (?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(VOTER_ADDRESS_KEY)
+        .bind(value)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let shown = if value.is_empty() { "(cleared)" } else { value };
+    append_audit_in_tx(
+        &mut tx,
+        "operator",
+        "voter_address_set",
+        &format!("voter_address={shown}"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn remove_position(conn: &mut SqliteConnection, position_id: i64) -> Result<(), StoreError> {
     let mut tx = conn.begin().await?;
     let row: Option<(i64, String, String, i64)> = sqlx::query_as(
@@ -3905,14 +4136,27 @@ async fn enroll_device(
         return Err(StoreError::ElectionState);
     }
 
-    let live_device: Option<(i64,)> = sqlx::query_as(
-        "SELECT id FROM devices WHERE voter_id = ? AND status IN ('active', 'pending_approval') LIMIT 1",
+    let previous_devices: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, label FROM devices WHERE voter_id = ? AND status IN ('active', 'pending_approval')",
     )
     .bind(voter_id)
-    .fetch_optional(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
-    if live_device.is_some() {
-        return Err(StoreError::DeviceAlreadyLive);
+    for (prev_id, prev_label) in previous_devices {
+        sqlx::query("UPDATE devices SET status = 'revoked', revoked_reason = ? WHERE id = ?")
+            .bind("Replaced by new device enrollment")
+            .bind(prev_id)
+            .execute(&mut *tx)
+            .await?;
+        append_audit_in_tx(
+            &mut tx,
+            "voter",
+            "device_revoked",
+            &format!(
+                "election_id={election_id}; voter_id={voter_id}; device_id={prev_id}; label={prev_label}; reason=Replaced by new device enrollment"
+            ),
+        )
+        .await?;
     }
 
     let approve_setting: Option<(String,)> =
