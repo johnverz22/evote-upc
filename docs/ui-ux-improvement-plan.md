@@ -4,6 +4,21 @@ Status: proposal, 2026-12-18. Based on six operator screenshots (elections list,
 
 This plan builds on `docs/ui-revision-plan.md` (palette, maud components, guided setup). That plan delivered the structure. What is left is **visual polish, information hierarchy, and flow clarity**. Nothing here changes election rules, data, or the secrecy invariants.
 
+## Progress
+
+| Item | State |
+| --- | --- |
+| A1 tokens, A2 top bar, A3 election header, A4 icon / empty state / callout / kpi / disabled-button components, busy state | Done |
+| A5 flash toasts | Not started |
+| B1 real stepper (numbered circles, connector, check / padlock shapes, hidden state text, "Step 2 of 6" below medium width) | Done, needs visual review |
+| B4 duplicate prefix ("Section Section 3") fixed in `suggested_title` with tests | Done |
+| C1 console on a draft or enrollment election: "still in setup" callout with the next step, no start-up warning, no Start column | Done, needs visual review |
+| C3 (partly): "R" renamed "Registered voters", "not fixed" now "Fixed when voting opens", rules text folded into "How starting works", real empty state for no positions | Done |
+| C3 (rest): one reason line per distinct block, grouped rows, nominee warning on the row | Not started |
+| B2, B3, B5 to B8, C2, C4, C5, D, E, F | Not started |
+
+Not yet compiled or run: the changes above were written without a Rust toolchain in the authoring environment, so run `./scripts/in-rust-container.sh ./scripts/check.sh` first.
+
 ---
 
 ## 1. Ground rules (constraints that shape every change)

@@ -247,7 +247,18 @@ pub fn suggested_title(scope: ScopeLabel<'_>, common_title: &str) -> String {
     if name.is_empty() {
         return common_title.to_owned();
     }
+    if names_its_own_kind(name, prefix) {
+        return format!("{name} {common_title}");
+    }
     format!("{prefix} {name} {common_title}")
+}
+
+/// Whether `name` already begins with the kind word, as a whole word and in any
+/// letter case ("Section 3" for a section, "District North" for a district).
+/// Prefixing it again would read "Section Section 3".
+fn names_its_own_kind(name: &str, kind: &str) -> bool {
+    let mut words = name.split_whitespace();
+    words.next().is_some_and(|first| first.eq_ignore_ascii_case(kind)) && words.next().is_some()
 }
 
 /// Longest stage name, in characters. The error text in [`StageNameError`] repeats
@@ -637,6 +648,35 @@ mod tests {
         assert_eq!(
             suggested_title(ScopeLabel::Section("  "), "Presbyter"),
             "Presbyter"
+        );
+    }
+
+    #[test]
+    fn suggested_title_does_not_repeat_the_kind_word_a_scope_name_already_has() {
+        assert_eq!(
+            suggested_title(
+                ScopeLabel::Section("Section 3"),
+                "Apostolic Men's Department President"
+            ),
+            "Section 3 Apostolic Men's Department President"
+        );
+        assert_eq!(
+            suggested_title(ScopeLabel::Section(" section 3 "), "President"),
+            "section 3 President"
+        );
+        assert_eq!(
+            suggested_title(ScopeLabel::District("District North"), "Secretary"),
+            "District North Secretary"
+        );
+        // A name that merely starts with the letters is not the kind word, and a
+        // lone "Section" is a name, not a prefix.
+        assert_eq!(
+            suggested_title(ScopeLabel::Section("Sectional"), "President"),
+            "Section Sectional President"
+        );
+        assert_eq!(
+            suggested_title(ScopeLabel::Section("Section"), "President"),
+            "Section Section President"
         );
     }
 

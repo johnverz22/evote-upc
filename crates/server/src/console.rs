@@ -13,7 +13,7 @@ use election_core::rules::PositionState;
 use election_core::session::Stage;
 use election_core::setup::StageNames;
 use maud::{Markup, html};
-use store::{ElectionSummary, PositionRecord, SessionRecord, StoreError};
+use store::{ElectionSummary, LaunchData, PositionRecord, SessionRecord, StoreError};
 
 use crate::controller::{PublicPhase, SessionController};
 use crate::operator_error_response;
@@ -77,6 +77,26 @@ fn start_block(
         return Some(StartBlock::ChecksIncomplete);
     }
     None
+}
+
+/// How far setup has got and where to go next, from the same facts the setup
+/// wizard marks as done: `(steps done of six, next step label, next step path)`.
+fn setup_progress(data: &LaunchData) -> (usize, &'static str, &'static str) {
+    let has_positions = !data.positions.is_empty();
+    let done = 1
+        + 2 * usize::from(has_positions)
+        + usize::from(data.roll_voters > 0)
+        + usize::from(data.enrolled_voters > 0);
+    let (label, path) = if !has_positions {
+        ("Positions", "positions")
+    } else if data.roll_voters == 0 {
+        ("Voters", "voters")
+    } else if data.enrolled_voters == 0 {
+        ("Enrollment", "enrollment")
+    } else {
+        ("Launch", "launch")
+    };
+    (done, label, path)
 }
 
 fn mm_ss(milliseconds: u64) -> String {
@@ -195,6 +215,14 @@ async fn live_data(
         return Ok(None);
     };
     let election_open = election.status == "open";
+    // Before voting opens nothing can start, and the start-up checks do not
+    // matter yet: the console points back to setup instead.
+    let in_setup = matches!(election.status.as_str(), "draft" | "registration");
+    let launch = if in_setup {
+        store.launch_data(election_id).await?
+    } else {
+        None
+    };
     let positions = store.positions(election_id).await?;
     let names = store.stage_names(election_id).await?.unwrap_or_default();
     let session = store.unfinished_session().await?;
@@ -210,12 +238,26 @@ async fn live_data(
     for position in &positions {
         let r = position
             .registered_count
-            .map_or_else(|| "not fixed".to_owned(), |r| r.to_string());
+            .map_or_else(|| "Fixed when voting opens".to_owned(), |r| r.to_string());
         let base = format!(
             "/operator/elections/{election_id}/positions/{}",
             position.id
         );
         let parsed = PositionState::parse(&position.state);
+        let mut cells = vec![
+            html! { (position.title) },
+            html! { (position.scope_label) },
+            ui::status_badge(
+                &state_label(&position.state, &names),
+                state_tone(&position.state),
+            ),
+            html! { (r) },
+            html! { (position.nominee_count) },
+        ];
+        if in_setup {
+            rows.push(cells);
+            continue;
+        }
         let start_action = match start_block(election_open, gate, position, &positions) {
             None => ui::link_button("Start", &format!("{base}/start")),
             Some(StartBlock::Unopposed) if election_open => html! {
@@ -266,23 +308,37 @@ async fn live_data(
                 ))
             }
         };
-        rows.push(vec![
-            html! { (position.title) },
-            html! { (position.scope_label) },
-            ui::status_badge(
-                &state_label(&position.state, &names),
-                state_tone(&position.state),
-            ),
-            html! { (r) },
-            html! { (position.nominee_count) },
-            actions,
-        ]);
+        cells.push(actions);
+        rows.push(cells);
     }
 
     let not_open_msg = format!(
         "This election is {}, not open. No session can start.",
         election.status
     );
+    let setup_callout = launch.as_ref().map(|data| {
+        let (done, next, path) = setup_progress(data);
+        let href = format!("/operator/elections/{election_id}/setup/{path}");
+        ui::callout(
+            Tone::Info,
+            "This election is still in setup.",
+            &format!("{done} of 6 steps done. Next: {next}."),
+            Some(("Continue setup", &href)),
+        )
+    });
+    let columns: &[&str] = if in_setup {
+        &["Position", "Scope", "State", "Registered voters", "Nominees"]
+    } else {
+        &[
+            "Position",
+            "Scope",
+            "State",
+            "Registered voters",
+            "Nominees",
+            "Actions",
+        ]
+    };
+    let positions_href = format!("/operator/elections/{election_id}/setup/positions");
     let markup = html! {
         @if controller.clock_jump_seen() {
             (ui::alert(
@@ -290,29 +346,43 @@ async fn live_data(
                 "The server clock jumped. Check the time on the start-up page. Deadlines are not affected.",
             ))
         }
-        @if let Some(refusal) = gate {
-            p.alert.tone-warn role="alert" {
-                span aria-hidden="true" { "! " }
-                "Start-up checks incomplete: " (refusal.to_string()) ". "
-                a href="/operator/startup" { "Open the start-up page" }
-                "."
+        @if let Some(callout) = setup_callout {
+            (callout)
+        } @else {
+            @if let Some(refusal) = gate {
+                p.alert.tone-warn role="alert" {
+                    span aria-hidden="true" { "! " }
+                    "Start-up checks incomplete: " (refusal.to_string()) ". "
+                    a href="/operator/startup" { "Open the start-up page" }
+                    "."
+                }
             }
-        }
-        @if !election_open {
-            (ui::alert(Tone::Info, &not_open_msg))
+            @if !election_open {
+                (ui::alert(Tone::Info, &not_open_msg))
+            }
         }
         (session_panel(session.as_ref(), &positions, controller, turnout, &names))
         (ui::card(Some("Positions"), html! {
-            p.hint {
-                "A closed position blocks every other start until its result is published. "
-                "Void it to run the vote again. An elected position can be vacated, which "
-                "opens a new round of it."
+            @if !in_setup {
+                details.how-it-works {
+                    summary { "How starting works" }
+                    ul {
+                        li { "A closed position blocks every other start until its result is published." }
+                        li { "Void a position to run the vote again." }
+                        li { "An elected position can be vacated, which opens a new round of it." }
+                    }
+                }
             }
-            (ui::data_table(
-                &["Position", "Scope", "State", "R", "Nominees", "Actions"],
-                &rows,
-                "No positions yet.",
-            ))
+            @if rows.is_empty() {
+                (ui::empty_state(
+                    ui::Icon::List,
+                    "No positions yet",
+                    "Add the positions to be voted on in setup.",
+                    Some(ui::link_button("Add positions", &positions_href)),
+                ))
+            } @else {
+                (ui::data_table(columns, &rows, "No positions yet."))
+            }
         }))
         (ui::card(Some("Recent audit events"), html! {
             @if audit.is_empty() {
@@ -589,14 +659,25 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn an_election_that_is_not_open_says_so_and_blocks_every_start() {
+    async fn an_election_in_setup_points_back_to_setup_and_offers_no_start() {
         let fixture = fixture(false).await;
         let (status, body) = fetch(&fixture, &console(&fixture)).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("/setup/details\">Setup</a>"));
         assert!(body.contains("/console\" aria-current=\"page\">Console</a>"));
-        assert!(body.contains("registration, not open"));
-        assert_eq!(body.matches("election not open").count(), 3);
+        assert!(body.contains("This election is still in setup."));
+        // Positions and roll are in place; nobody has enrolled yet.
+        assert!(body.contains("4 of 6 steps done. Next: Enrollment."));
+        assert!(body.contains(&format!(
+            "/operator/elections/{}/setup/enrollment\">Continue setup</a>",
+            fixture.election
+        )));
+        // No start controls and no start-up warning before voting can open.
+        assert!(!body.contains("Start-up checks incomplete"));
+        assert!(!body.contains("election not open"));
+        assert!(!body.contains(">Start</"));
+        assert!(!body.contains(">Actions</th>"));
+        assert!(body.contains("Registered voters") && body.contains("Fixed when voting opens"));
         assert!(body.contains("No session is running."));
         let (status, _) = fetch(&fixture, "/operator/elections/999/console").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -615,6 +696,7 @@ pub(crate) mod tests {
         assert!(body.contains("Elect unopposed"));
         assert!(body.contains("hx-trigger=\"every 2s\""));
         assert!(body.contains("blocks every other start"));
+        assert!(body.contains(">Registered voters</th>") && !body.contains(">R</th>"));
 
         fixture.controller.confirm_clock("admin").await.unwrap();
         fixture

@@ -427,15 +427,53 @@
   }
   @keyframes evote-spin { to { transform: rotate(360deg); } }
 
+  /* A rule the operator can look up without it crowding the list. */
+  .how-it-works { margin: 0 0 var(--space-4); }
+  .how-it-works summary { @apply text-secondary; font-weight: 700; cursor: pointer; }
+  .how-it-works ul { margin: var(--space-2) 0 0; padding-inline-start: 1.25rem; }
+
   /* Setup wizard. */
-  .stepper ol { display: flex; flex-wrap: wrap; gap: 0.25rem 1.25rem; padding-inline-start: 1.25rem; }
+  /* A numbered circle per step, joined by a line. State is a shape (number,
+     check, padlock) plus hidden text, so it never rests on colour. Below medium
+     width only the "Step 2 of 6" summary shows. */
+  .visually-hidden {
+    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden;
+    clip-path: inset(50%); white-space: nowrap; border: 0;
+  }
+  .stepper { margin: var(--space-4) 0; }
+  .stepper-summary { @apply text-muted; margin: 0; font-weight: 700; }
+  .stepper ol { display: none; margin: 0; padding: 0; list-style: none; }
+  @media (min-width: 48em) {
+    .stepper-summary { display: none; }
+    .stepper ol { display: flex; }
+  }
+  .step { position: relative; flex: 1 1 0; min-width: 0; margin: 0; text-align: center; }
+  .step + .step::before {
+    content: ""; position: absolute; top: 1.125rem; right: 50%; width: 100%; height: 2px;
+    background: var(--divider);
+  }
+  .step.is-done + .step::before, .step.is-current::before { background: var(--secondary); }
+  .step-link { position: relative; display: flex; flex-direction: column; align-items: center; gap: var(--space-1); padding: 0 var(--space-1); text-decoration: none; color: inherit; }
+  .step-dot {
+    @apply bg-bg text-muted;
+    display: inline-flex; align-items: center; justify-content: center; width: 2.25rem; height: 2.25rem;
+    border-radius: 999px; border: 2px solid var(--border); font-weight: 800; font-variant-numeric: tabular-nums;
+  }
+  .step-dot .icon { width: 1.1rem; height: 1.1rem; }
+  .step-label { font-size: 0.875rem; font-weight: 600; overflow-wrap: normal; }
+  .step.is-done .step-dot { @apply bg-ok-bg text-ok border-ok; }
+  .step.is-current .step-dot { @apply bg-primary text-on-primary border-primary; box-shadow: 0 0 0 3px var(--bg), 0 0 0 5px var(--primary); }
+  .step.is-current .step-label { font-weight: 800; }
+  .step.is-locked { @apply text-muted; }
+  a.step-link:hover .step-label { text-decoration: underline; }
+  @media (forced-colors: active) {
+    .step.is-current .step-dot { outline: 3px solid Highlight; }
+  }
   /* Published results: one column on a phone, a grid of result cards on wide
      screens. */
   @media (min-width: 48em) {
     .result-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(24rem, 1fr)); gap: 0 1.5rem; align-items: start; }
   }
-  .stepper li[aria-current="step"] { font-weight: 800; text-decoration: underline; text-decoration-thickness: 3px; }
-  .step-done { @apply text-ok; font-size: 0.85rem; }
   .option-list { display: grid; gap: 1rem; }
   @media (min-width: 48em) { .option-list { grid-template-columns: 1fr 1fr; } }
   .checklist { padding: 0; list-style: none; }

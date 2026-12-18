@@ -396,24 +396,57 @@ pub(crate) struct Step {
     pub current: bool,
 }
 
+/// The wizard header: numbered circles joined by a line. A step's state is a
+/// shape (check mark, number, padlock) and a word for assistive technology,
+/// never colour alone. Below medium width the list folds into "Step 2 of 6".
 pub(crate) fn stepper(steps: &[Step]) -> Markup {
+    let position = steps.iter().position(|step| step.current);
     html! {
         nav.stepper aria-label="Setup steps" {
+            @if let Some(index) = position {
+                p.stepper-summary {
+                    "Step " (index + 1) " of " (steps.len()) ": " (steps[index].label)
+                }
+            }
             ol {
-                @for step in steps {
-                    li aria-current=[step.current.then_some("step")] {
+                @for (index, step) in steps.iter().enumerate() {
+                    li.step.is-done[step.done && !step.current].is-current[step.current]
+                        .is-locked[step.href.is_none()]
+                        aria-current=[step.current.then_some("step")] {
                         @if let Some(href) = &step.href {
-                            a href=(href) { (step.label) }
+                            a.step-link href=(href) { (step_body(index, step)) }
                         } @else {
-                            span { (step.label) " (locked)" }
-                        }
-                        @if step.done {
-                            span.step-done { " \u{2713} done" }
+                            span.step-link { (step_body(index, step)) }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+fn step_body(index: usize, step: &Step) -> Markup {
+    let state = if step.current {
+        "current"
+    } else if step.href.is_none() {
+        "locked"
+    } else if step.done {
+        "completed"
+    } else {
+        "not started"
+    };
+    html! {
+        span.step-dot aria-hidden="true" {
+            @if step.href.is_none() && !step.current {
+                (icon(Icon::Lock))
+            } @else if step.done && !step.current {
+                (icon(Icon::Check))
+            } @else {
+                (index + 1)
+            }
+        }
+        span.step-label { (step.label) }
+        span.visually-hidden { " (" (state) ")" }
     }
 }
 
@@ -538,5 +571,37 @@ mod tests {
         assert!(badge.contains("Open") && badge.contains('\u{2713}'));
         let table = data_table(&["A"], &[], "Nothing yet").into_string();
         assert!(table.contains("Nothing yet") && !table.contains("<table"));
+    }
+
+    fn step(label: &str, href: Option<&str>, done: bool, current: bool) -> Step {
+        Step {
+            label: label.to_owned(),
+            href: href.map(str::to_owned),
+            done,
+            current,
+        }
+    }
+
+    #[test]
+    fn the_stepper_names_each_state_in_words_and_marks_only_the_current_step() {
+        let html = stepper(&[
+            step("Event", Some("/e"), true, false),
+            step("Positions", Some("/p"), false, true),
+            step("Voters", None, false, false),
+        ])
+        .into_string();
+        assert_eq!(html.matches("aria-current=\"step\"").count(), 1);
+        assert!(html.contains("Step 2 of 3: Positions"));
+        assert!(html.contains("(completed)") && html.contains("(current)"));
+        assert!(html.contains("(locked)"));
+        // Locked steps are not links.
+        assert!(html.contains("href=\"/e\"") && !html.contains("href=\"/v\""));
+        assert_eq!(html.matches("<a ").count(), 2);
+    }
+
+    #[test]
+    fn the_stepper_escapes_labels() {
+        let html = stepper(&[step("<i>x</i>", Some("/a"), false, true)]).into_string();
+        assert!(!html.contains("<i>"));
     }
 }
