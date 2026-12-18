@@ -28,6 +28,8 @@ fn shell<'a>(title: &'a str, election: &'a ElectionSummary) -> ui::Shell<'a> {
     let mut shell = ui::Shell::new(title, ui::Section::Elections);
     shell.election = Some(ui::ElectionNav {
         id: election.id,
+        name: &election.name,
+        date: &election.date,
         status: &election.status,
         current: ui::Tab::Positions,
     });

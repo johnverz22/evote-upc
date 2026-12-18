@@ -95,6 +95,13 @@
     }
   }
   :root {
+    --space-1: 0.25rem;
+    --space-2: 0.5rem;
+    --space-3: 0.75rem;
+    --space-4: 1rem;
+    --space-5: 1.5rem;
+    --space-6: 2rem;
+    --shadow-1: 0 1px 2px rgb(17 24 39 / 0.08);
     --radius: 0.75rem;
     --shadow: 0 1px 2px rgb(17 24 39 / 0.12), 0 6px 18px rgb(17 24 39 / 0.1);
     --target: 3.5rem;
@@ -116,6 +123,7 @@
   @media (prefers-color-scheme: dark) {
     :root {
       --shadow: 0 1px 2px rgb(0 0 0 / 0.5), 0 6px 18px rgb(0 0 0 / 0.4);
+      --shadow-1: 0 1px 2px rgb(0 0 0 / 0.4);
       --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23a9b4c6' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 7.5l6 6 6-6'/%3E%3C/svg%3E");
     }
   }
@@ -164,6 +172,14 @@
   }
   .ui-operator {
     line-height: 1.5;
+  }
+  body.ui-operator {
+    background-color: var(--surface);
+  }
+  .ui-operator h2 {
+    font-size: 1.15rem;
+    font-weight: 700;
+    margin: var(--space-5) 0 var(--space-2);
   }
   h1, h2 {
     font-weight: 800;
@@ -601,10 +617,19 @@
     letter-spacing: -0.02em;
     text-decoration: none;
   }
+  .topbar-name {
+    font-size: 1.15rem;
+  }
   .topbar-sub {
-    font-size: 0.75rem;
+    margin-left: 0.15rem;
+    padding: 0 0.5rem;
+    font-size: 0.7rem;
     font-weight: 700;
-    opacity: 0.8;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    border: 1px solid currentColor;
+    border-radius: 999px;
+    opacity: 0.85;
   }
   .topbar ul, .tabs ul, .breadcrumbs ol {
     display: flex;
@@ -630,8 +655,13 @@
     }
   }
   .topbar a[aria-current="page"] {
+    background: var(--on-primary);
+    @supports (color: color-mix(in lab, red, red)) {
+      background: color-mix(in srgb, var(--on-primary) 20%, transparent);
+    }
     text-decoration: underline;
     text-decoration-thickness: 3px;
+    text-underline-offset: 0.3em;
   }
   .topbar :focus-visible {
     outline-color: var(--on-primary);
@@ -719,6 +749,12 @@
     border: 1px solid var(--divider);
     margin: 1rem 0;
     padding: 1rem;
+  }
+  .ui-operator .card {
+    background-color: var(--bg);
+    box-shadow: var(--shadow-1);
+    margin: var(--space-4) 0;
+    padding: var(--space-5);
   }
   .card > h2 {
     margin-top: 0;
@@ -815,6 +851,193 @@
     display: flex;
     gap: 1rem;
     margin: 1rem 0;
+  }
+  .election-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2) var(--space-3);
+    margin: var(--space-3) 0 0;
+  }
+  .election-name {
+    font-size: 1.05rem;
+    font-weight: 800;
+  }
+  .meta {
+    color: var(--muted);
+    font-size: 0.875rem;
+  }
+  .ui-operator .tabs {
+    margin-top: var(--space-1);
+  }
+  .empty-state {
+    border-radius: var(--radius);
+    background-color: var(--bg);
+    border: 1px dashed var(--border);
+    margin: var(--space-4) 0;
+    padding: var(--space-6) var(--space-4);
+    text-align: center;
+  }
+  .empty-icon {
+    background-color: var(--surface);
+    color: var(--secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 3rem;
+    height: 3rem;
+    border-radius: 999px;
+  }
+  .empty-icon .icon {
+    width: 1.5rem;
+    height: 1.5rem;
+  }
+  .empty-title {
+    margin: var(--space-3) 0 var(--space-1);
+    font-size: 1.1rem;
+    font-weight: 700;
+  }
+  .empty-body {
+    color: var(--muted);
+    margin: 0 auto;
+    max-width: 32rem;
+  }
+  .empty-action {
+    margin-top: var(--space-4);
+  }
+  .empty-action .button, .empty-action button {
+    margin: 0;
+  }
+  .icon {
+    width: 1.1em;
+    height: 1.1em;
+    flex: none;
+    vertical-align: -0.15em;
+  }
+  .callout {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-3);
+    margin: var(--space-4) 0;
+    padding: var(--space-3) var(--space-4);
+    border-width: 2px;
+    border-style: solid;
+    border-radius: var(--radius);
+  }
+  .callout.tone-info {
+    border-color: var(--secondary);
+    background-color: var(--surface);
+  }
+  .callout.tone-ok {
+    border-color: var(--ok);
+    background-color: var(--ok-bg);
+  }
+  .callout.tone-warn {
+    border-color: var(--warn);
+    background-color: var(--warn-bg);
+  }
+  .callout.tone-error {
+    border-color: var(--error);
+    background-color: var(--error-bg);
+  }
+  .callout-icon {
+    font-weight: 800;
+    font-size: 1.25rem;
+    width: 1.5rem;
+    text-align: center;
+  }
+  .callout-text {
+    flex: 1 1 16rem;
+  }
+  .callout p {
+    margin: 0;
+  }
+  .callout-title {
+    font-weight: 700;
+  }
+  .callout .button {
+    margin: 0;
+  }
+  .stat-row {
+    display: grid;
+    gap: var(--space-3);
+    grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+    margin: var(--space-4) 0;
+  }
+  .kpi {
+    border-radius: var(--radius);
+    background-color: var(--bg);
+    display: flex;
+    flex-direction: column;
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid var(--divider);
+    box-shadow: var(--shadow-1);
+  }
+  .kpi-label {
+    color: var(--muted);
+    font-size: 0.875rem;
+    font-weight: 600;
+  }
+  .kpi-value {
+    font-size: 1.75rem;
+    font-weight: 800;
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
+  }
+  .icon-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: var(--target);
+    min-width: var(--target);
+    padding: 0;
+    margin: 0;
+  }
+  .ui-operator .icon-button {
+    margin: 0;
+    padding: 0;
+  }
+  .icon-button .icon {
+    width: 1.25rem;
+    height: 1.25rem;
+  }
+  button.ghost {
+    background-color: transparent;
+    color: var(--secondary);
+    border-color: transparent;
+    box-shadow: none;
+  }
+  button:disabled, button[aria-disabled="true"] {
+    cursor: not-allowed;
+  }
+  .reason {
+    color: var(--muted);
+    margin: var(--space-1) 0 0;
+    font-size: 0.9rem;
+  }
+  button.htmx-request, .htmx-request button[type="submit"] {
+    cursor: progress;
+    opacity: 0.7;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    button.htmx-request::after, .htmx-request button[type="submit"]::after {
+      content: "";
+      display: inline-block;
+      width: 0.9em;
+      height: 0.9em;
+      margin-left: 0.5rem;
+      border: 2px solid currentColor;
+      border-right-color: transparent;
+      border-radius: 999px;
+      vertical-align: -0.1em;
+      animation: evote-spin 0.8s linear infinite;
+    }
+  }
+  @keyframes evote-spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
   .stepper ol {
     display: flex;

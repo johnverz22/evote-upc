@@ -7,6 +7,8 @@ use store::ElectionSummary;
 
 use crate::web;
 
+use super::{Tone, status_badge};
+
 /// The top bar section a page belongs to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Section {
@@ -46,6 +48,8 @@ pub(crate) enum Tab {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ElectionNav<'a> {
     pub id: i64,
+    pub name: &'a str,
+    pub date: &'a str,
     /// The stored status; "Setup" shows only for `draft` and `registration`.
     pub status: &'a str,
     pub current: Tab,
@@ -84,6 +88,8 @@ impl<'a> Shell<'a> {
         let mut shell = Self::new(title, Section::Elections);
         shell.election = Some(ElectionNav {
             id: election.id,
+            name: &election.name,
+            date: &election.date,
             status: &election.status,
             current,
         });
@@ -96,6 +102,7 @@ pub(crate) fn operator_shell(shell: Shell<'_>, content: Markup) -> Html<String> 
     let nav = top_bar(shell.section);
     let body = html! {
         @if let Some(election) = shell.election {
+            (election_header(election))
             (election_tabs(election))
         }
         @if !shell.breadcrumbs.is_empty() {
@@ -134,7 +141,7 @@ fn top_bar(current: Section) -> Markup {
     };
     html! {
         nav.topbar aria-label="Sections" {
-            a.topbar-brand href="/operator/elections" { "evote" span.topbar-sub { "operator" } }
+            a.topbar-brand href="/operator/elections" { span.topbar-name { "evote" } span.topbar-sub { "operator" } }
             div.topbar-wide { (links) }
             details.topbar-narrow {
                 summary { "Menu" }
@@ -147,6 +154,25 @@ fn top_bar(current: Section) -> Markup {
     }
 }
 
+/// The election the tabs below belong to: name, status and date in one line,
+/// so the operator always knows which election a page is about.
+fn election_header(election: ElectionNav<'_>) -> Markup {
+    let (label, tone) = match election.status {
+        "draft" => ("Draft", Tone::Info),
+        "registration" => ("Enrollment open", Tone::Info),
+        "open" => ("Voting open", Tone::Success),
+        "closed" => ("Closed", Tone::Warn),
+        other => (other, Tone::Info),
+    };
+    html! {
+        div.election-head {
+            span.election-name { (election.name) }
+            (status_badge(label, tone))
+            span.meta { (election.date) }
+        }
+    }
+}
+
 fn election_tabs(election: ElectionNav<'_>) -> Markup {
     let setup = matches!(election.status, "draft" | "registration");
     let tabs = [
@@ -154,7 +180,7 @@ fn election_tabs(election: ElectionNav<'_>) -> Markup {
         (Tab::Console, "Console", "console"),
         (Tab::Positions, "Positions", "positions"),
         (Tab::Roll, "Roll", "roll"),
-        (Tab::Registration, "Registration", "enrollments"),
+        (Tab::Registration, "Enrollment", "enrollments"),
         (Tab::Corrections, "Corrections", "corrections"),
         (Tab::Results, "Results", "results"),
         (Tab::Print, "Print", "print"),
@@ -203,10 +229,39 @@ mod tests {
     }
 
     #[test]
+    fn the_election_header_names_the_election_and_its_state() {
+        let header = election_header(ElectionNav {
+            id: 1,
+            name: "Section <3>",
+            date: "2026-12-19",
+            status: "draft",
+            current: Tab::Console,
+        })
+        .into_string();
+        assert!(header.contains("Section &lt;3&gt;") && header.contains("Draft"));
+        assert!(header.contains("2026-12-19"));
+    }
+
+    #[test]
+    fn the_enrollment_tab_uses_the_setup_step_name() {
+        let tabs = election_tabs(ElectionNav {
+            id: 7,
+            name: "E",
+            date: "d",
+            status: "open",
+            current: Tab::Console,
+        })
+        .into_string();
+        assert!(tabs.contains(">Enrollment<") && !tabs.contains("Registration"));
+    }
+
+    #[test]
     fn the_setup_tab_shows_only_before_voting_opens() {
         for (status, shown) in [("draft", true), ("registration", true), ("open", false)] {
             let tabs = election_tabs(ElectionNav {
                 id: 7,
+                name: "E",
+                date: "2026-12-19",
                 status,
                 current: Tab::Console,
             })

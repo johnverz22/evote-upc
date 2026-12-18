@@ -265,6 +265,129 @@ pub(crate) fn pager(newer: Option<&str>, older: Option<&str>) -> Markup {
     }
 }
 
+/// Small inline icons: drawn from paths, coloured by the text colour, hidden
+/// from assistive technology (the text beside them carries the meaning).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Icon {
+    Check,
+    Alert,
+    Info,
+    Lock,
+    Users,
+    List,
+    Clock,
+    ArrowUp,
+    ArrowDown,
+    Plus,
+    Trash,
+    Edit,
+    Upload,
+}
+
+impl Icon {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Check => "M4 10.5l4 4 8-9",
+            Self::Alert => "M10 4v7M10 14.5v.5",
+            Self::Info => "M10 9v6M10 5.5v.5",
+            Self::Lock => "M5 9h10v8H5zM7 9V6.5a3 3 0 016 0V9",
+            Self::Users => {
+                "M7 9a3 3 0 100-6 3 3 0 000 6zM1.5 17a5.5 5.5 0 0111 0M14 4.5a3 3 0 010 5M15 12a5 5 0 013.5 5"
+            }
+            Self::List => "M6 5h11M6 10h11M6 15h11M3 5h.5M3 10h.5M3 15h.5",
+            Self::Clock => "M10 17a7 7 0 100-14 7 7 0 000 14zM10 6v4l3 2",
+            Self::ArrowUp => "M10 16V4M5 9l5-5 5 5",
+            Self::ArrowDown => "M10 4v12M5 11l5 5 5-5",
+            Self::Plus => "M10 4v12M4 10h12",
+            Self::Trash => "M4 6h12M8 6V4h4v2M6 6l.7 10h6.6L14 6",
+            Self::Edit => "M4 16l1-4 8-8 3 3-8 8zM11.5 5.5l3 3",
+            Self::Upload => "M10 14V4M5.5 8.5L10 4l4.5 4.5M4 16h12",
+        }
+    }
+}
+
+pub(crate) fn icon(icon: Icon) -> Markup {
+    html! {
+        svg.icon viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" {
+            path d=(icon.path());
+        }
+    }
+}
+
+/// What a list or panel says when there is nothing in it yet, and the one
+/// thing to do about it.
+pub(crate) fn empty_state(symbol: Icon, title: &str, body: &str, action: Option<Markup>) -> Markup {
+    html! {
+        div.empty-state {
+            span.empty-icon { (icon(symbol)) }
+            p.empty-title { (title) }
+            p.empty-body { (body) }
+            @if let Some(action) = action {
+                div.empty-action { (action) }
+            }
+        }
+    }
+}
+
+/// A message with a heading and an optional link to the fix. Errors and
+/// warnings are announced (`role=alert`), the rest are `role=status`.
+pub(crate) fn callout(tone: Tone, title: &str, body: &str, action: Option<(&str, &str)>) -> Markup {
+    let role = match tone {
+        Tone::Warn | Tone::Error => "alert",
+        Tone::Info | Tone::Success => "status",
+    };
+    html! {
+        div class={ "callout " (tone.class()) } role=(role) {
+            span.callout-icon aria-hidden="true" { (tone.icon()) }
+            div.callout-text {
+                p.callout-title { (title) }
+                p.callout-body { (body) }
+            }
+            @if let Some((text, href)) = action {
+                a.button.secondary href=(href) { (text) }
+            }
+        }
+    }
+}
+
+/// One headline number with its label.
+pub(crate) fn kpi(label: &str, value: &str, hint: Option<&str>) -> Markup {
+    html! {
+        div.kpi {
+            span.kpi-label { (label) }
+            span.kpi-value { (value) }
+            @if let Some(hint) = hint {
+                span.hint { (hint) }
+            }
+        }
+    }
+}
+
+pub(crate) fn stat_row(items: &[Markup]) -> Markup {
+    html! { div.stat-row { @for item in items { (item) } } }
+}
+
+/// A button that shows only an icon: the label is for assistive technology and
+/// the tooltip.
+pub(crate) fn icon_button(label: &str, symbol: Icon, kind: ButtonKind) -> Markup {
+    let class = match kind.class() {
+        Some(kind) => format!("icon-button {kind}"),
+        None => "icon-button".to_owned(),
+    };
+    html! { button class=(class) aria-label=(label) title=(label) { (icon(symbol)) } }
+}
+
+/// A button that cannot be used right now. `reason_id` is the id of the text
+/// that says why (see [`reason_text`]); the reason is written once and linked.
+pub(crate) fn disabled_button(text: &str, reason_id: &str) -> Markup {
+    html! { button type="button" disabled aria-disabled="true" aria-describedby=(reason_id) { (text) } }
+}
+
+pub(crate) fn reason_text(id: &str, text: &str) -> Markup {
+    html! { p.reason id=(id) { (text) } }
+}
+
 /// One entry of the setup wizard header. No `href` means not reachable yet.
 pub(crate) struct Step {
     pub label: String,
@@ -383,6 +506,30 @@ mod tests {
         assert!(html.starts_with("<form method=\"post\""));
         assert!(html.contains("name=\"reason\"") && html.contains("required"));
         assert!(html.contains("class=\"danger\""));
+    }
+
+    #[test]
+    fn icons_are_hidden_and_an_empty_state_names_its_action() {
+        let svg = icon(Icon::Check).into_string();
+        assert!(svg.contains("aria-hidden=\"true\""));
+        let empty = empty_state(Icon::List, "None <yet>", "Add one.", None).into_string();
+        assert!(empty.contains("None &lt;yet&gt;") && empty.contains("Add one."));
+    }
+
+    #[test]
+    fn callouts_announce_problems_and_link_the_fix() {
+        let warn = callout(Tone::Warn, "T", "B", Some(("Fix", "/x"))).into_string();
+        assert!(warn.contains("role=\"alert\"") && warn.contains("href=\"/x\""));
+        let info = callout(Tone::Info, "T", "B", None).into_string();
+        assert!(info.contains("role=\"status\"") && !info.contains("<a "));
+    }
+
+    #[test]
+    fn a_disabled_button_points_at_its_reason_and_icon_buttons_have_a_name() {
+        let b = disabled_button("Start", "why").into_string();
+        assert!(b.contains("disabled") && b.contains("aria-describedby=\"why\""));
+        let i = icon_button("Move up", Icon::ArrowUp, ButtonKind::Secondary).into_string();
+        assert!(i.contains("aria-label=\"Move up\"") && i.contains("icon-button secondary"));
     }
 
     #[test]

@@ -94,6 +94,8 @@ impl Setup {
         let mut shell = ui::Shell::new(&title, ui::Section::Elections);
         shell.election = Some(ui::ElectionNav {
             id,
+            name: &self.election.name,
+            date: &self.election.date,
             status: &self.election.status,
             current: ui::Tab::Setup,
         });
