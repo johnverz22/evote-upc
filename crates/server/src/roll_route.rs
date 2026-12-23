@@ -74,8 +74,16 @@ pub(crate) async fn roll_page(State(store): State<Store>, Path(id): Path<i64>) -
             ("Districts", html! { (districts.len()) }),
             ("Sections", html! { (sections.len()) }),
         ]))
-        (reception_card(id, "roll"))
-        (workbook_card(id))
+        div.segmented role="tablist" aria-label="Add voters" {
+            button.segmented-btn type="button" role="tab" aria-selected="true" data-voter-tab="excel" { "Excel import" }
+            button.segmented-btn type="button" role="tab" aria-selected="false" data-voter-tab="single" { "Add one voter" }
+        }
+        div data-voter-panel="excel" {
+            (workbook_card(id))
+        }
+        div data-voter-panel="single" {
+            (reception_card(id, "roll"))
+        }
         (ui::card(Some("Export and reference data"), html! {
             ul {
                 li { a href={ "/operator/elections/" (id) "/roll.csv" } { "Export CSV" } }
@@ -83,6 +91,7 @@ pub(crate) async fn roll_page(State(store): State<Store>, Path(id): Path<i64>) -
                 li { a href=(REFERENCES) { "Districts, sections and license levels" } }
             }
         }))
+        script src="/assets/voters-upload.js" defer {}
     };
     ui::operator_shell(Shell::for_election("Roll", &election, Tab::Roll), body).into_response()
 }
@@ -182,67 +191,121 @@ pub(crate) async fn reference_page(State(store): State<Store>) -> Response {
         Ok(data) => data,
         Err(error) => return operator_error_response(error, LIST),
     };
+    let district_rows: Vec<Vec<Markup>> = data
+        .districts
+        .iter()
+        .map(|district| {
+            vec![
+                html! { (district) },
+                html! {
+                    details.inline-confirm {
+                        summary { "Rename" }
+                        (reference_form("rename_district", "Save", ButtonKind::Secondary, html! {
+                            input type="hidden" name="old_name" value=(district);
+                            (text_field("New name", "name"))
+                        }))
+                    }
+                },
+            ]
+        })
+        .collect();
     let section_rows: Vec<Vec<Markup>> = data
         .sections
         .iter()
-        .map(|(district, section)| vec![html! { (district) }, html! { (section) }])
+        .map(|(district, section)| {
+            vec![
+                html! { (district) },
+                html! { (section) },
+                html! {
+                    details.inline-confirm {
+                        summary { "Rename" }
+                        (reference_form("rename_section", "Save", ButtonKind::Secondary, html! {
+                            input type="hidden" name="district" value=(district);
+                            input type="hidden" name="old_name" value=(section);
+                            (text_field("New name", "name"))
+                        }))
+                    }
+                },
+            ]
+        })
+        .collect();
+    let level_rows: Vec<Vec<Markup>> = data
+        .license_levels
+        .iter()
+        .enumerate()
+        .map(|(index, level)| {
+            vec![
+                html! { (index + 1) },
+                html! { (level) },
+                html! {
+                    details.inline-confirm {
+                        summary { "Rename" }
+                        (reference_form("rename_level", "Save", ButtonKind::Secondary, html! {
+                            input type="hidden" name="old_name" value=(level);
+                            (text_field("New name", "name"))
+                        }))
+                    }
+                    " "
+                    details.inline-confirm {
+                        summary { "Remove" }
+                        (reference_form("remove_level", "Confirm remove", ButtonKind::Danger, html! {
+                            input type="hidden" name="name" value=(level);
+                        }))
+                    }
+                },
+            ]
+        })
+        .collect();
+    let levels_csv = data.license_levels.join(", ");
+    let district_options: Vec<(&str, &str)> = data
+        .districts
+        .iter()
+        .map(|d| (d.as_str(), d.as_str()))
         .collect();
     let body = html! {
-        (ui::card(Some("Districts"), html! {
-            @if data.districts.is_empty() {
-                p.empty { "No districts yet." }
-            } @else {
-                ul { @for district in &data.districts { li { (district) } } }
-            }
-        }))
-        (ui::card(Some("Sections"), ui::data_table(
-            &["District", "Section"],
-            &section_rows,
-            "No sections yet.",
-        )))
-        (ui::card(Some("License levels, lowest to highest"), html! {
-            @if data.license_levels.is_empty() {
-                p.empty { "No license levels yet." }
-            } @else {
-                ol { @for level in &data.license_levels { li { (level) } } }
-            }
-        }))
         p { a href="/operator/roll/template.xlsx" { "Download the Excel template" } }
-        (ui::card(Some("Add"), html! {
-            (reference_form("district", "Add district", ButtonKind::Primary,
-                text_field("District", "name")))
-            (reference_form("section", "Add section", ButtonKind::Primary, html! {
-                (text_field("District", "district"))
-                (text_field("Section", "name"))
-            }))
-            (reference_form("level", "Add level", ButtonKind::Primary,
-                text_field("License level", "name")))
+        (ui::card(Some("Districts"), html! {
+            (ui::data_table(
+                &["District", "Actions"],
+                &district_rows,
+                "No districts yet.",
+            ))
+            (reference_form("district", "Add district", ButtonKind::Secondary,
+                text_field("New district", "name")))
         }))
-        (ui::card(Some("Rename"), html! {
-            (reference_form("rename_district", "Rename district", ButtonKind::Secondary, html! {
-                (text_field("Current district", "old_name"))
-                (text_field("New district", "name"))
-            }))
-            (reference_form("rename_section", "Rename section", ButtonKind::Secondary, html! {
-                (text_field("District", "district"))
-                (text_field("Current section", "old_name"))
+        (ui::card(Some("Sections"), html! {
+            (ui::data_table(
+                &["District", "Section", "Actions"],
+                &section_rows,
+                "No sections yet.",
+            ))
+            (reference_form("section", "Add section", ButtonKind::Secondary, html! {
+                @if district_options.is_empty() {
+                    (text_field("District", "district"))
+                } @else {
+                    (ui::select_field("District", "district", &district_options, district_options[0].0, None))
+                }
                 (text_field("New section", "name"))
             }))
-            (reference_form("rename_level", "Rename level", ButtonKind::Secondary, html! {
-                (text_field("Current level", "old_name"))
-                (text_field("New level", "name"))
-            }))
         }))
-        (ui::card(Some("License level order and removal"), html! {
-            (reference_form("reorder_levels", "Save order", ButtonKind::Secondary,
-                ui::field(Field {
-                    label: "License levels, lowest to highest (comma-separated)",
-                    name: "levels",
-                    required: true,
-                    ..Field::default()
-                })))
-            (reference_form("remove_level", "Remove level", ButtonKind::Danger,
-                text_field("Remove license level", "name")))
+        (ui::card(Some("License levels, lowest to highest"), html! {
+            (ui::data_table(
+                &["Order", "Level", "Actions"],
+                &level_rows,
+                "No license levels yet.",
+            ))
+            (reference_form("level", "Add level", ButtonKind::Secondary,
+                text_field("New license level", "name")))
+            @if data.license_levels.len() > 1 {
+                (reference_form("reorder_levels", "Save order", ButtonKind::Secondary,
+                    ui::field(Field {
+                        label: "Order, lowest to highest (comma-separated)",
+                        name: "levels",
+                        value: Some(&levels_csv),
+                        required: true,
+                        ..Field::default()
+                    })))
+            }
         }))
     };
     ui::operator_shell(Shell::new("Roll reference data", Section::References), body).into_response()

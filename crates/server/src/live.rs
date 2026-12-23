@@ -256,6 +256,17 @@ pub(crate) async fn events(State(state): State<AppState>) -> Response {
 /// session is open.
 #[must_use]
 pub fn live_block(snapshot: &LiveSnapshot, ballot_link: bool) -> String {
+    live_block_inner(snapshot, ballot_link, true)
+}
+
+/// Live session status for the ballot page, which already displays the
+/// position title and stage label in its own heading.
+#[must_use]
+pub fn live_block_for_ballot(snapshot: &LiveSnapshot) -> String {
+    live_block_inner(snapshot, false, false)
+}
+
+fn live_block_inner(snapshot: &LiveSnapshot, ballot_link: bool, show_title: bool) -> String {
     let phase = phase_name(snapshot.state.phase);
     let (title, scope) = snapshot
         .info
@@ -270,10 +281,12 @@ pub fn live_block(snapshot: &LiveSnapshot, ballot_link: bool) -> String {
         |info| info.stage_names.label_for(stage),
     );
     let announcement = html! {
-        p {
-            strong data-field="title" { (title) }
-            ", "
-            span data-field="stage_label" { (stage_label) }
+        @if show_title {
+            p {
+                strong data-field="title" { (title) }
+                ", "
+                span data-field="stage_label" { (stage_label) }
+            }
         }
         p {
             "Who may vote: "

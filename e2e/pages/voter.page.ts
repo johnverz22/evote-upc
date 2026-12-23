@@ -16,7 +16,7 @@ export class VoterPage {
 
   async confirmUnchanged(): Promise<void> {
     await expect(this.page).toHaveURL(/\/enroll\/confirm$/);
-    await this.page.getByRole('button', { name: 'Save and continue' }).click();
+    await this.page.getByRole('button', { name: 'Correct, continue' }).click();
   }
 
   async setPin(pin: string, confirmPin = pin): Promise<void> {
@@ -45,7 +45,9 @@ export class VoterPage {
     inclusionCode: string;
     stamp: string;
   }> {
-    await this.page.locator('a[href="/vote/ballot"]').click();
+    if (!this.page.url().endsWith('/vote/ballot')) {
+      await this.page.locator('a[href="/vote/ballot"]').click();
+    }
     await expect(this.page).toHaveURL(/\/vote\/ballot$/);
 
     if (choiceIndexOrAbstain === 'abstain') {

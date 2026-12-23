@@ -90,19 +90,15 @@ fn start_block(
 }
 
 /// How far setup has got and where to go next, from the same facts the setup
-/// wizard marks as done: `(steps done of six, next step label, next step path)`.
+/// wizard marks as done: `(steps done of four, next step label, next step path)`.
 fn setup_progress(data: &LaunchData) -> (usize, &'static str, &'static str) {
     let has_positions = !data.positions.is_empty();
-    let done = 1
-        + 2 * usize::from(has_positions)
-        + usize::from(data.roll_voters > 0)
-        + usize::from(data.enrolled_voters > 0);
+    let has_voters_and_enrolled = data.roll_voters > 0 && data.enrolled_voters > 0;
+    let done = 1 + usize::from(has_positions) + usize::from(has_voters_and_enrolled);
     let (label, path) = if !has_positions {
         ("Positions", "positions")
-    } else if data.roll_voters == 0 {
+    } else if !has_voters_and_enrolled {
         ("Voters", "voters")
-    } else if data.enrolled_voters == 0 {
-        ("Enrollment", "enrollment")
     } else {
         ("Launch", "launch")
     };
@@ -419,7 +415,7 @@ async fn live_data(
         ui::callout(
             Tone::Info,
             "This election is still in setup.",
-            &format!("{done} of 6 steps done. Next: {next}."),
+            &format!("{done} of 4 steps done. Next: {next}."),
             Some(("Continue setup", &href)),
         )
     });
@@ -775,9 +771,9 @@ pub(crate) mod tests {
         assert!(!body.contains("/console\""));
         assert!(body.contains("This election is still in setup."));
         // Positions and roll are in place; nobody has enrolled yet.
-        assert!(body.contains("4 of 6 steps done. Next: Enrollment."));
+        assert!(body.contains("2 of 4 steps done. Next: Voters."));
         assert!(body.contains(&format!(
-            "/operator/elections/{}/setup/enrollment\">Continue setup</a>",
+            "/operator/elections/{}/setup/voters\">Continue setup</a>",
             fixture.election
         )));
         // No start controls and no start-up warning before voting can open.

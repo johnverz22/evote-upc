@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { expect, Page } from '@playwright/test';
 import { EvoteServer } from './server.js';
-import { generateRoll, rollToCsv, TestVoter } from './roll.js';
+import { generateRoll, rollToXlsx, TestVoter } from './roll.js';
 
 export interface SeedOptions {
   voterCount?: number;
@@ -149,15 +149,22 @@ export async function seedElection(
     expect([200, 302, 303]).toContain(lRes.status());
   }
 
-  // Step 4: Import roll CSV
+  // Step 3: Import roll Excel workbook
   const voters = generateRoll(voterCount);
-  const csv = rollToCsv(voters);
-  const importRes = await postForm(
-    operatorPage,
-    baseUrl,
-    `/operator/elections/${electionId}/roll/import-commit`,
-    csrf,
-    { csv, confirm_new_references: 'true' }
+  const importRes = await operatorPage.request.post(
+    `${baseUrl}/operator/elections/${electionId}/roll/import-xlsx/commit`,
+    {
+      headers: { origin: baseUrl, 'x-csrf-token': csrf },
+      multipart: {
+        confirm_new_references: 'true',
+        file: {
+          name: 'roll.xlsx',
+          mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          buffer: rollToXlsx(voters),
+        },
+      },
+      maxRedirects: 0,
+    }
   );
   expect([200, 302, 303]).toContain(importRes.status());
 

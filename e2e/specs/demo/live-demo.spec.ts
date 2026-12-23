@@ -76,9 +76,6 @@ test.describe('Live Watchable Demo', () => {
     await operatorPage.getByRole('button', { name: 'Count the ballots' }).click();
     await operatorPage.waitForTimeout(pauseMs);
 
-    await operatorPage.locator('form[action$="/publish"] input[name="reason"]').fill('Demo official count');
-    await operatorPage.getByRole('button', { name: 'Publish' }).click();
-
     // Show venue display & public results
     await operatorPage.goto(`${server.baseUrl}/display`);
     await expect(operatorPage.locator('body')).toContainText(seeded.nomineeNames[0]);

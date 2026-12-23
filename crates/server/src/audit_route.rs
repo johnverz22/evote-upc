@@ -38,6 +38,22 @@ fn banner(status: &AuditStatus) -> Markup {
     }
 }
 
+/// Formats an ISO-8601 timestamp like `2026-12-22T14:05:09Z` into a
+/// readable `2026-12-22 14:05:09` string; falls back to the raw value.
+fn format_time(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((date, time)) = trimmed.split_once('T') {
+        let time = time
+            .strip_suffix('Z')
+            .unwrap_or(time)
+            .split('.')
+            .next()
+            .unwrap_or(time);
+        return format!("{date} {time}");
+    }
+    trimmed.to_owned()
+}
+
 /// `GET /operator/audit?action=&before=`: the audit viewer. Operator session
 /// required (the route sits in the protected router).
 pub(crate) async fn audit_page(
@@ -73,7 +89,7 @@ pub(crate) async fn audit_page(
         .map(|entry| {
             vec![
                 html! { (entry.id) },
-                html! { (entry.at) },
+                html! { (format_time(&entry.at)) },
                 html! { (entry.actor) },
                 html! { (entry.action) },
                 html! { (entry.detail) },
@@ -103,11 +119,13 @@ pub(crate) async fn audit_page(
                 (ui::select_field("Action", "action", &options, selected, None))
                 (ui::button("Filter", ui::ButtonKind::Secondary))
             }
-            (ui::data_table(
-                &["Id", "Time", "Actor", "Action", "Detail"],
-                &table_rows,
-                "No audit entries.",
-            ))
+            div.audit-table {
+                (ui::data_table(
+                    &["Id", "Time", "Actor", "Action", "Detail"],
+                    &table_rows,
+                    "No audit entries.",
+                ))
+            }
             (ui::pager(newer.as_deref(), older.as_deref()))
         }))
     };

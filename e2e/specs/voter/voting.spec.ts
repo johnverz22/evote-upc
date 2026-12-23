@@ -37,12 +37,6 @@ test.describe('Voter ballot & live console', () => {
       expect([200, 302, 303]).toContain(startRes.status());
 
       await voter.unlock('7391');
-      await expect(phone.page).toHaveURL(/\/vote$/);
-
-      // VO-19: Ballot link appears as soon as voting opens
-      const ballotLink = phone.page.locator('a[href="/vote/ballot"]');
-      await expect(ballotLink).toBeVisible({ timeout: 5_000 });
-      await ballotLink.click();
       await expect(phone.page).toHaveURL(/\/vote\/ballot$/);
 
       // VO-22: Nothing selected -> review blocked
@@ -113,7 +107,7 @@ test.describe('Voter ballot & live console', () => {
       );
 
       await voter.unlock('7391');
-      await phone.page.locator('a[href="/vote/ballot"]').click();
+      await expect(phone.page).toHaveURL(/\/vote\/ballot$/);
       await phone.page.locator('input[name="choice"]:not([value="0"])').first().check({ force: true });
       await phone.page.getByRole('button', { name: 'Review my choice' }).click();
 

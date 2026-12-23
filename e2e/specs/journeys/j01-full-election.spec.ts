@@ -75,7 +75,10 @@ test.describe('Golden journey J-01 @p0', () => {
     await operatorPage.getByRole('button', { name: 'Run again' }).click();
     await expect(operatorPage.locator('body')).toContainText(/25/);
 
-    // OP-26 & OP-27: Tally (wrong passphrase refused, right passphrase succeeds with Stage 1 winner)
+    // OP-30: Before counting, /results shows nothing; after counting, auto-release publishes to /results & /display
+    await operatorPage.goto(`${server.baseUrl}/results`);
+    await expect(operatorPage.locator('body')).not.toContainText(seeded.nomineeNames[0]);
+
     await operatorPage.goto(
       `${server.baseUrl}/operator/elections/${seeded.electionId}/sessions/${sessionId}/tally`
     );
@@ -86,28 +89,15 @@ test.describe('Golden journey J-01 @p0', () => {
 
     await operatorPage.locator('input[name="passphrase"]').fill(DEFAULT_KEY_PASSPHRASE);
     await operatorPage.getByRole('button', { name: 'Count the ballots' }).click();
-    // Tally table is sorted most votes first: 17, 5, 3 for the three choices.
-    const tallyRows = operatorPage.locator('table tbody tr');
-    await expect(tallyRows.nth(0)).toContainText('17');
-    await expect(tallyRows.nth(1)).toContainText('5');
-    await expect(tallyRows.nth(2)).toContainText('3');
+
+    // VO-34: Public results & display show the auto-released result with 17, 5, 3 votes
+    await operatorPage.goto(`${server.baseUrl}/results`);
     const winnerName =
-      (await tallyRows.nth(0).locator('td').first().textContent())?.trim() || '';
+      (await operatorPage.locator('.result-winner strong').first().textContent())?.trim() || '';
     expect(winnerName.length).toBeGreaterThan(0);
-
-    // OP-30: Before publish, /results shows nothing; after publish, /results & /display show winner
-    await operatorPage.goto(`${server.baseUrl}/results`);
-    await expect(operatorPage.locator('body')).not.toContainText(winnerName);
-
-    await operatorPage.goto(
-      `${server.baseUrl}/operator/elections/${seeded.electionId}/sessions/${sessionId}/tally`
-    );
-    await operatorPage.locator('form[action$="/publish"] input[name="reason"]').fill('Official count');
-    await operatorPage.getByRole('button', { name: 'Publish' }).click();
-
-    // VO-34: Public results & display
-    await operatorPage.goto(`${server.baseUrl}/results`);
-    await expect(operatorPage.locator('body')).toContainText(winnerName);
+    await expect(operatorPage.locator('article.result').first()).toContainText('17');
+    await expect(operatorPage.locator('article.result').first()).toContainText('5');
+    await expect(operatorPage.locator('article.result').first()).toContainText('3');
     await operatorPage.goto(`${server.baseUrl}/display`);
     await expect(operatorPage.locator('body')).toContainText(winnerName);
 

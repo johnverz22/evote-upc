@@ -67,12 +67,9 @@ test.describe('Quality: Accessibility, Mobile & Elderly UX', () => {
     await phone.page.goto(`${server.baseUrl}/vote/unlock`);
     await checkPage('vote-unlock');
 
-    // Vote waiting/open
+    // Unlock goes straight to ballot
     await voter.unlock('7391');
-    await checkPage('vote-open');
-
-    // Ballot
-    await phone.page.locator('a[href="/vote/ballot"]').click();
+    await expect(phone.page).toHaveURL(/\/vote\/ballot$/);
     await checkPage('vote-ballot');
 
     // Q-05: fieldset/legend on ballot
@@ -136,7 +133,7 @@ test.describe('Quality: Accessibility, Mobile & Elderly UX', () => {
     await phone.page.keyboard.press('Enter');
 
     await expect(phone.page).toHaveURL(/\/enroll\/confirm$/);
-    await phone.page.getByRole('button', { name: 'Save and continue' }).focus();
+    await phone.page.getByRole('button', { name: 'Correct, continue' }).focus();
     await phone.page.keyboard.press('Enter');
 
     await expect(phone.page).toHaveURL(/\/enroll\/pin$/);

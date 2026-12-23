@@ -132,15 +132,15 @@ test.describe('Voter enrollment and unlock', () => {
     await voter.match(v0.licenseNumber, v0.birthdate);
     await expect(phone.page).toHaveURL(/\/enroll\/confirm$/);
 
+    await phone.page.locator('details summary', { hasText: 'Something is wrong' }).click();
     await phone.page.locator('input[name="first_name"]').fill('CorrectedName');
-    await phone.page.getByRole('button', { name: 'Save and continue' }).click();
+    await phone.page.getByRole('button', { name: 'Save corrections' }).click();
     await voter.setPin('7391');
     await expect(phone.page).toHaveURL(/\/enroll\/done$/);
 
     // Operator sees correction and approves
     await operatorPage.goto(`${server.baseUrl}/operator/elections/${seeded.electionId}/corrections`);
     await expect(operatorPage.locator('body')).toContainText('CorrectedName');
-    await operatorPage.locator('form[action$="/approve"] input[name="reason"]').first().fill('Verified ID');
     await operatorPage.locator('form[action$="/approve"] button').first().click();
     await expect(operatorPage.locator('body')).toContainText(/approved/i);
   });
@@ -203,14 +203,13 @@ test.describe('Voter enrollment and unlock', () => {
       await operatorPage.goto(`${server.baseUrl}/operator/elections/${seeded.electionId}/enrollments`);
       await operatorPage.locator('form[action$="/clear-lockout"] button').first().click();
 
-      // VO-14: Voter unlocks and sees open session + ballot link
+      // VO-14: Voter unlocks and goes straight to the ballot
       await voter.unlock('7391');
-      await expect(phone.page).toHaveURL(/\/vote$/);
-      await expect(phone.page.locator('a[href="/vote/ballot"]')).toBeVisible();
+      await expect(phone.page).toHaveURL(/\/vote\/ballot$/);
 
       // VO-17: Operator revokes device
       await operatorPage.goto(`${server.baseUrl}/operator/elections/${seeded.electionId}/enrollments`);
-      await operatorPage.locator('form[action$="/revoke"] input[name="reason"]').first().fill('Lost phone');
+      await operatorPage.locator('details.inline-confirm summary', { hasText: 'Revoke' }).first().click();
       await operatorPage.locator('form[action$="/revoke"] button').first().click();
 
       await phone.page.goto(`${server.baseUrl}/vote`);

@@ -718,7 +718,7 @@ async fn election_page(State(store): State<Store>) -> Response {
                     .unwrap_or((1, "positions", "Positions"));
                 (
                     maud::html! {
-                        (format!("Setup {done} of 6"))
+                        (format!("Setup {done} of 4"))
                         div.meta { "Next: " (label) }
                     },
                     format!("{base}/setup/{slug}"),
@@ -1384,8 +1384,7 @@ async fn add_voter(
     Form(input): Form<ReceptionInput>,
 ) -> Response {
     let next = match input.setup.as_deref() {
-        Some("voters") => format!("/operator/elections/{id}/setup/voters"),
-        Some("enrollment") => format!("/operator/elections/{id}/setup/enrollment"),
+        Some("voters") | Some("enrollment") => format!("/operator/elections/{id}/setup/voters"),
         _ => format!("/operator/elections/{id}/roll"),
     };
     match store.add_roll_voter(id, input.into()).await {

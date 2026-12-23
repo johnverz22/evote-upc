@@ -64,13 +64,11 @@ test.describe('Screenshot tour of every page', () => {
     });
     const { electionId, positionId } = seeded;
 
-    // Setup wizard step pages (election is in "registration", so all render).
+    // Setup wizard step pages (election is in "registration", so all 4 render).
     for (const [step, label] of [
       ['details', 'operator-setup-details'],
       ['positions', 'operator-setup-positions'],
-      ['requirements', 'operator-setup-requirements'],
       ['voters', 'operator-setup-voters'],
-      ['enrollment', 'operator-setup-enrollment'],
       ['launch', 'operator-setup-launch'],
     ] as const) {
       await op.goto(`${base}/operator/elections/${electionId}/setup/${step}`);
@@ -141,9 +139,6 @@ test.describe('Screenshot tour of every page', () => {
     await phone.goto(`${base}/vote/unlock`);
     await shot(phone, 'voter-unlock');
     await voter.unlock('7391');
-    await expect(phone).toHaveURL(/\/vote$/);
-    await shot(phone, 'voter-vote');
-    await phone.locator('a[href="/vote/ballot"]').click();
     await expect(phone).toHaveURL(/\/vote\/ballot$/);
     await shot(phone, 'voter-ballot');
     await phone.locator('input[name="choice"]:not([value="0"])').nth(0).check({ force: true });
@@ -191,8 +186,6 @@ test.describe('Screenshot tour of every page', () => {
     await shot(op, 'operator-tally');
     await op.locator('input[name="passphrase"]').fill(DEFAULT_KEY_PASSPHRASE);
     await op.getByRole('button', { name: 'Count the ballots' }).click();
-    await op.locator('form[action$="/publish"] input[name="reason"]').fill('Official count');
-    await op.getByRole('button', { name: 'Publish' }).click();
 
     await op.goto(`${base}/operator/audit`);
     await shot(op, 'operator-audit-final');

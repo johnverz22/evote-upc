@@ -64,21 +64,14 @@ test.describe('Guided setup wizard journey J-05 @p0', () => {
     await secretaryOption.locator('input[type="checkbox"]').check();
     await operatorPage.getByRole('button', { name: 'Add positions' }).click();
 
-    // Reload mid-step on Step 2 and verify both positions persist
+    // Reload mid-step on Step 2 and verify both positions persist, then continue
     await operatorPage.reload();
     await expect(operatorPage.locator('body')).toContainText('District North Presbyter');
     await expect(operatorPage.locator('body')).toContainText('District North Secretary');
-    await operatorPage.getByRole('link', { name: 'Continue' }).click();
+    await operatorPage.getByRole('button', { name: 'Continue' }).click();
 
-    // Step 3: Requirements — reload mid-step, then save and continue
-    await expect(operatorPage).toHaveURL(
-      new RegExp(`/operator/elections/${electionId}/setup/requirements$`)
-    );
-    await operatorPage.reload();
-    await expect(operatorPage.locator('body')).toContainText('District North Presbyter');
-    await operatorPage.getByRole('button', { name: 'Save and continue' }).click();
-
-    // Step 4: Voters — upload XLSX workbook, preview, commit, reload mid-step
+    // Step 3: Voters — upload XLSX workbook, preview, commit, reload mid-step,
+    // then start enrollment and enroll one North voter via QR URL without dashes
     await expect(operatorPage).toHaveURL(
       new RegExp(`/operator/elections/${electionId}/setup/voters$`)
     );
@@ -112,12 +105,7 @@ test.describe('Guided setup wizard journey J-05 @p0', () => {
     await operatorPage.goto(`${server.baseUrl}/operator/elections/${electionId}/setup/voters`);
     await operatorPage.reload();
     await expect(operatorPage.locator('.kpi', { hasText: 'Voters' })).toContainText('10');
-    await operatorPage.getByRole('link', { name: 'Continue' }).click();
 
-    // Step 5: Enrollment — start enrollment, reload, enroll one North voter via QR URL without dashes
-    await expect(operatorPage).toHaveURL(
-      new RegExp(`/operator/elections/${electionId}/setup/enrollment$`)
-    );
     await operatorPage.getByRole('button', { name: 'Start enrollment' }).click();
     await operatorPage.reload();
     await expect(operatorPage.locator('.qr svg')).toBeVisible();
@@ -139,12 +127,12 @@ test.describe('Guided setup wizard journey J-05 @p0', () => {
     await voter.setPin('7391');
     await expect(phone.page).toHaveURL(/\/enroll\/done$/);
 
-    // Reload Step 5 and verify enrolled count is 1 of 10
+    // Reload Step 3 and verify enrolled count is 1 of 10
     await operatorPage.reload();
     await expect(operatorPage.locator('#enrollment-counts')).toContainText('1 of 10');
     await operatorPage.getByRole('link', { name: 'Continue' }).click();
 
-    // Step 6: Launch — every readiness item is met, so the checklist collapses
+    // Step 4: Launch — every readiness item is met, so the checklist collapses
     // to the "Ready to open" badge and "Open voting" is enabled.
     await expect(operatorPage).toHaveURL(
       new RegExp(`/operator/elections/${electionId}/setup/launch$`)
@@ -186,10 +174,8 @@ test.describe('Guided setup wizard journey J-05 @p0', () => {
     await expect(operatorPage.locator('body')).toContainText('Confirm nominees');
     await operatorPage.locator('form[action$="/nominees/1/remove"] button').click();
     await operatorPage.locator('form[action$="/nominees/roll"] button').first().click();
+    await operatorPage.locator('details.inline-confirm summary', { hasText: 'Add outside person' }).click();
     await operatorPage.locator('form[action$="/nominees/outside"] input[name="name"]').fill('On The Fly Nominee');
-    await operatorPage
-      .locator('form[action$="/nominees/outside"] input[name="exception_reason"]')
-      .fill('Nominated from floor');
     await operatorPage.getByRole('button', { name: 'Add outside nominee' }).click();
     await expect(operatorPage.locator('body')).toContainText('On The Fly Nominee');
     await operatorPage.getByRole('button', { name: 'Confirm nominees and start' }).click();
@@ -197,9 +183,10 @@ test.describe('Guided setup wizard journey J-05 @p0', () => {
       new RegExp(`/operator/elections/${electionId}/console$`)
     );
 
-    // Verify stage name appears on voter notice (/vote) and venue display (/display)
+    // Verify stage name appears on voter ballot (/vote/ballot) and venue display (/display)
     await voter.unlock('7391');
-    await expect(phone.page.locator('#session-live')).toContainText('Stage 1: First Ballot');
+    await expect(phone.page).toHaveURL(/\/vote\/ballot$/);
+    await expect(phone.page.locator('body')).toContainText('Stage 1: First Ballot');
 
     await page.goto(`${server.baseUrl}/display`);
     await expect(page.locator('#session-live')).toContainText('Stage 1: First Ballot');
@@ -216,16 +203,11 @@ test.describe('Guided setup wizard journey J-05 @p0', () => {
     );
     await operatorPage.locator('input[name="passphrase"]').fill(DEFAULT_KEY_PASSPHRASE);
     await operatorPage.getByRole('button', { name: 'Count the ballots' }).click();
-    await expect(
-      operatorPage.locator('table td').filter({ hasText: /^1$/ }).first()
-    ).toBeVisible();
 
-    // Publish and verify stage name & nominees on /results (1 of 1 = 100% >= 2/3 -> Elected in Stage 1)
-    await operatorPage.locator('form[action$="/publish"] input[name="reason"]').fill('Official count');
-    await operatorPage.getByRole('button', { name: 'Publish' }).click();
+    // Auto-release publishes immediately on tally (1 of 1 = 100% >= 2/3 -> Elected in Stage 1)
     await page.goto(`${server.baseUrl}/results`);
     await expect(page.locator('body')).toContainText('Stage 1: First Ballot');
     await expect(page.locator('body')).toContainText('On The Fly Nominee');
-    await expect(page.locator('body')).toContainText('Elected:');
+    await expect(page.locator('.result-winner')).toContainText('Elected');
   });
 });

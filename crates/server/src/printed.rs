@@ -82,6 +82,14 @@ pub fn render_print(facts: &PrintFacts) -> String {
                     }
                     @for stage in &position.stages {
                         h3 { (facts.stage_names.label_for(stage.stage)) }
+                        @if let Some((name, rule)) = &stage.winner {
+                            p.print-winner {
+                                strong { "Winner: " (name) }
+                                " \u{2014} rule " (rule)
+                            }
+                        } @else {
+                            p.print-winner { "No winner at this stage." }
+                        }
                         table.tally {
                             thead {
                                 tr {
@@ -106,17 +114,10 @@ pub fn render_print(facts: &PrintFacts) -> String {
                                 }
                             }
                         }
-                        @if let Some((name, rule)) = &stage.winner {
-                            p { "Winner: " (name) " \u{2014} rule " (rule) }
-                        } @else {
-                            p { "No winner at this stage." }
-                        }
-                        p {
-                            "Merkle root: "
-                            code { (stage.merkle_root) }
-                            " \u{2014} "
+                        p.print-meta {
                             (stage.ballot_count)
-                            " ballots"
+                            " ballots \u{2014} Merkle root: "
+                            code { (stage.merkle_root) }
                         }
                     }
                     @for line in &position.vacancy_history {
@@ -259,7 +260,7 @@ pub(crate) async fn print_page(
                 link rel="stylesheet" href="/assets/print.css" media="print";
             }
             body.ui-operator {
-                p { a href=(back) { "Back to the console" } }
+                p.print-back { a href=(back) { "Back to the console" } }
                 (maud::PreEscaped(render_print(&facts)))
             }
         }

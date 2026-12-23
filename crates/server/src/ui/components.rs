@@ -418,7 +418,7 @@ pub(crate) struct Step {
 
 /// The wizard header: numbered circles joined by a line. A step's state is a
 /// shape (check mark, number, padlock) and a word for assistive technology,
-/// never colour alone. Below medium width the list folds into "Step 2 of 6".
+/// never colour alone. Below medium width the list folds into "Step 2 of 4".
 pub(crate) fn stepper(steps: &[Step]) -> Markup {
     let position = steps.iter().position(|step| step.current);
     html! {

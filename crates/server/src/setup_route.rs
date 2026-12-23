@@ -28,12 +28,10 @@ use crate::{
 };
 
 const LIST: &str = "/operator/elections";
-const STEPS: [(&str, &str); 6] = [
+const STEPS: [(&str, &str); 4] = [
     ("details", "Event"),
     ("positions", "Positions"),
-    ("requirements", "Requirements"),
     ("voters", "Voters"),
-    ("enrollment", "Enrollment"),
     ("launch", "Launch"),
 ];
 
@@ -71,9 +69,8 @@ impl Setup {
     fn done(&self, step: &str) -> bool {
         match step {
             "details" => true,
-            "positions" | "requirements" => !self.data.positions.is_empty(),
-            "voters" => self.data.roll_voters > 0,
-            "enrollment" => self.data.enrolled_voters > 0,
+            "positions" => !self.data.positions.is_empty(),
+            "voters" => self.data.roll_voters > 0 && self.data.enrolled_voters > 0,
             _ => false,
         }
     }
@@ -108,23 +105,19 @@ impl Setup {
     }
 }
 
-/// Setup progress for the elections list: how many of the six wizard steps
+/// Setup progress for the elections list: how many of the four wizard steps
 /// are done and which step is next. Mirrors [`Setup::done`]; the launch step
 /// itself is never "done" — opening voting moves the election out of setup.
 pub(crate) fn setup_progress(
     progress: &store::SetupProgress,
 ) -> (usize, &'static str, &'static str) {
     let positions_done = progress.positions > 0;
-    let done = 1
-        + usize::from(positions_done) * 2
-        + usize::from(progress.voters > 0)
-        + usize::from(progress.enrolled > 0);
+    let voters_done = progress.voters > 0 && progress.enrolled > 0;
+    let done = 1 + usize::from(positions_done) + usize::from(voters_done);
     let next = if !positions_done {
         ("positions", "Positions")
-    } else if progress.voters == 0 {
+    } else if !voters_done {
         ("voters", "Voters")
-    } else if progress.enrolled == 0 {
-        ("enrollment", "Enrollment")
     } else {
         ("launch", "Launch")
     };
@@ -135,14 +128,10 @@ fn step_intro(slug: &str) -> &'static str {
     match slug {
         "details" => "Name the event, set its date, and choose who votes in it.",
         "positions" => {
-            "Pick the offices on the ballot and put them in the order you will run them."
+            "Pick the offices on the ballot, set their order, and adjust any optional eligibility rules."
         }
-        "requirements" => {
-            "Set who is eligible for each office. Leave defaults if everyone on the roll qualifies."
-        }
-        "voters" => "Load the voter roll from an Excel workbook or add voters one at a time.",
-        "enrollment" => {
-            "Have voters scan the QR code on their phones to enroll before voting opens."
+        "voters" => {
+            "Load the voter roll, then have voters scan the QR code to enroll before voting opens."
         }
         "launch" => "Check that every requirement is met, then open voting when you are ready.",
         _ => "",
@@ -194,10 +183,6 @@ fn scope_label(scope: &ElectionScope) -> ScopeLabel<'_> {
         ElectionScope::District(district) => ScopeLabel::District(district),
         ElectionScope::Section { section, .. } => ScopeLabel::Section(section),
     }
-}
-
-fn next_link(id: i64, step: &str, text: &str) -> Markup {
-    html! { p { (ui::link_button(text, &step_url(id, step))) } }
 }
 
 // Step 1: event.
@@ -522,6 +507,10 @@ pub(crate) async fn positions_page(State(state): State<AppState>, Path(id): Path
         Ok(rows) => rows,
         Err(error) => return operator_error_response(error, LIST),
     };
+    let refs = match state.store.roll_reference_data().await {
+        Ok(refs) => refs,
+        Err(error) => return operator_error_response(error, LIST),
+    };
     let scope = event_scope(&setup.election.scope);
     let label = scope_label(&scope);
     let offered = preset_scope(&scope);
@@ -552,6 +541,11 @@ pub(crate) async fn positions_page(State(state): State<AppState>, Path(id): Path
             ]
         })
         .collect();
+    let add_button = if positions.is_empty() {
+        ButtonKind::Primary
+    } else {
+        ButtonKind::Secondary
+    };
     let body = html! {
         @if positions.is_empty() {
             p.meta { "No positions yet. Pick the offices on the ballot below." }
@@ -568,12 +562,29 @@ pub(crate) async fn positions_page(State(state): State<AppState>, Path(id): Path
             }))
         } @else {
             form method="post" action=(action) {
-                (ui::card(Some("Common positions"), ui::option_list(&options)))
-                (step_actions(Some(&step_url(id, "details")), "Add positions"))
+                (ui::card(Some("Common positions"), html! {
+                    (ui::option_list(&options))
+                    div.step-actions {
+                        @if positions.is_empty() {
+                            a.btn.btn-secondary href=(step_url(id, "details")) { "Back" }
+                        } @else {
+                            span {}
+                        }
+                        (ui::button("Add positions", add_button))
+                    }
+                }))
             }
         }
         @if !positions.is_empty() {
-            (next_link(id, "requirements", "Continue"))
+            form method="post" action=(step_url(id, "requirements")) {
+                (ui::section("Eligibility rules (optional)", html! {
+                    p.meta { "All requirements are optional and advisory. Open a position below to restrict who qualifies." }
+                    @for (index, p) in positions.iter().enumerate() {
+                        (requirements_card(p, &refs.license_levels, index == 0))
+                    }
+                }))
+                (step_actions(Some(&step_url(id, "details")), "Continue"))
+            }
         }
     };
     setup.render("positions", body)
@@ -758,7 +769,7 @@ fn requirements_card(p: &PositionRecord, levels: &[String], first: bool) -> Mark
         }
     };
     html! {
-        details.card.req-card open[first || has_custom] {
+        details.card.req-card open[has_custom] {
             summary.req-summary {
                 span.req-title {
                     strong { (p.title) }
@@ -775,31 +786,10 @@ pub(crate) async fn requirements_page(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Response {
-    let setup = match Setup::load(&state, id).await {
-        Ok(setup) => setup,
-        Err(response) => return response,
-    };
-    if !setup.done("positions") {
-        return Redirect::to(&step_url(id, "positions")).into_response();
+    if let Err(response) = Setup::load(&state, id).await {
+        return response;
     }
-    let positions = match state.store.positions(id).await {
-        Ok(rows) => rows,
-        Err(error) => return operator_error_response(error, LIST),
-    };
-    let refs = match state.store.roll_reference_data().await {
-        Ok(refs) => refs,
-        Err(error) => return operator_error_response(error, LIST),
-    };
-    let body = html! {
-        p { "All requirements are optional and advisory." }
-        form method="post" action=(step_url(id, "requirements")) {
-            @for (index, p) in positions.iter().enumerate() {
-                (requirements_card(p, &refs.license_levels, index == 0))
-            }
-            (step_actions(Some(&step_url(id, "positions")), "Save and continue"))
-        }
-    };
-    setup.render("requirements", body)
+    Redirect::to(&step_url(id, "positions")).into_response()
 }
 
 fn optional_number(raw: &str) -> Result<Option<i64>, &'static str> {
@@ -844,7 +834,7 @@ pub(crate) async fn requirements_submit(
     Path(id): Path<i64>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
-    let back = step_url(id, "requirements");
+    let back = step_url(id, "positions");
     if let Err(response) = Setup::load(&state, id).await {
         return response;
     }
@@ -938,7 +928,11 @@ pub(crate) fn reception_card(id: i64, step: &str) -> Markup {
     )
 }
 
-pub(crate) async fn voters_page(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+pub(crate) async fn voters_page(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Response {
     let setup = match Setup::load(&state, id).await {
         Ok(setup) => setup,
         Err(response) => return response,
@@ -950,6 +944,19 @@ pub(crate) async fn voters_page(State(state): State<AppState>, Path(id): Path<i6
         Ok(rows) => rows,
         Err(error) => return operator_error_response(error, LIST),
     };
+    let settings = match state.store.admin_settings().await {
+        Ok(settings) => settings,
+        Err(error) => return operator_error_response(error, LIST),
+    };
+    let url = match voter_url(&state.store, &headers).await {
+        Ok(url) => url,
+        Err(error) => return operator_error_response(error, LIST),
+    };
+    let approval = if settings.approve_enrollments {
+        "Required"
+    } else {
+        "Not required"
+    };
     let districts: std::collections::BTreeSet<&str> =
         voters.iter().map(|v| v.district.as_str()).collect();
     let sections: std::collections::BTreeSet<(&str, &str)> = voters
@@ -959,6 +966,7 @@ pub(crate) async fn voters_page(State(state): State<AppState>, Path(id): Path<i6
     let voters_count = voters.len().to_string();
     let districts_count = districts.len().to_string();
     let sections_count = sections.len().to_string();
+    let data = &setup.data;
     let body = html! {
         div.kpi-row {
             (ui::kpi("Voters", &voters_count, None))
@@ -983,9 +991,38 @@ pub(crate) async fn voters_page(State(state): State<AppState>, Path(id): Path<i6
         div data-voter-panel="single" {
             (reception_card(id, "voters"))
         }
+        @if setup.election.status == "draft" {
+            (ui::card(Some("Enrollment"), html! {
+                p { "Starting enrollment lets phones on the roll register." }
+                form method="post" action=(step_url(id, "enrollment")) {
+                    (ui::button(
+                        "Start enrollment",
+                        if voters.is_empty() { ButtonKind::Secondary } else { ButtonKind::Primary },
+                    ))
+                }
+            }))
+        } @else {
+            (ui::card(Some("Scan to enroll"), html! {
+                (qr_block(&url))
+                p {
+                    a href=(step_url(id, "qr")) { "Printable QR page" }
+                    " | "
+                    a href="/operator/settings" { "Voter address settings" }
+                }
+                div id="enrollment-counts"
+                    hx-get=(step_url(id, "enrollment/counts"))
+                    hx-trigger="every 5s"
+                    hx-swap="innerHTML" {
+                    (enrollment_counts(data, approval))
+                }
+                p {
+                    a href={ "/operator/elections/" (id) "/enrollments" } { "Enrollment list" }
+                }
+            }))
+        }
         div.step-actions {
-            a.btn.btn-secondary href=(step_url(id, "requirements")) { "Back" }
-            a.btn.btn-primary href=(step_url(id, "enrollment")) {
+            a.btn.btn-secondary href=(step_url(id, "positions")) { "Back" }
+            a.btn.btn-primary href=(step_url(id, "launch")) {
                 @if voters.is_empty() { "Skip for now" } @else { "Continue" }
             }
         }
@@ -1033,11 +1070,8 @@ fn enrollment_counts(data: &LaunchData, approval: &str) -> Markup {
         div.enrollment-progress {
             div.enrollment-progress-head {
                 strong { (data.enrolled_voters) " of " (data.roll_voters) " enrolled" }
-                span.meta { (data.pending_approvals) " waiting for approval" }
             }
-            progress.progress value=(data.enrolled_voters) max=(total) aria-label="Enrolled voters" {
-                (data.enrolled_voters) " of " (data.roll_voters)
-            }
+            progress.progress value=(data.enrolled_voters) max=(total) aria-label="Enrolled voters" {}
         }
         (ui::definition_list(&[
             ("Waiting for approval", html! { (data.pending_approvals) }),
@@ -1054,58 +1088,11 @@ fn enrollment_counts(data: &LaunchData, approval: &str) -> Markup {
 pub(crate) async fn enrollment_page(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-    headers: HeaderMap,
 ) -> Response {
-    let setup = match Setup::load(&state, id).await {
-        Ok(setup) => setup,
-        Err(response) => return response,
-    };
-    if !setup.done("positions") {
-        return Redirect::to(&step_url(id, "positions")).into_response();
+    if let Err(response) = Setup::load(&state, id).await {
+        return response;
     }
-    let settings = match state.store.admin_settings().await {
-        Ok(settings) => settings,
-        Err(error) => return operator_error_response(error, LIST),
-    };
-    let url = match voter_url(&state.store, &headers).await {
-        Ok(url) => url,
-        Err(error) => return operator_error_response(error, LIST),
-    };
-    let data = &setup.data;
-    let approval = if settings.approve_enrollments {
-        "Required"
-    } else {
-        "Not required"
-    };
-    let body = html! {
-        @if setup.election.status == "draft" {
-            p { "Starting enrollment lets phones on the roll register." }
-            form method="post" action=(step_url(id, "enrollment")) {
-                (ui::button("Start enrollment", ButtonKind::Primary))
-            }
-        } @else {
-            (ui::card(Some("Scan to enroll"), qr_block(&url)))
-            p {
-                a href=(step_url(id, "qr")) { "Printable QR page" }
-                " | "
-                a href="/operator/settings" { "Voter address settings" }
-            }
-            div id="enrollment-counts"
-                hx-get=(step_url(id, "enrollment/counts"))
-                hx-trigger="every 5s"
-                hx-swap="innerHTML" {
-                (enrollment_counts(data, approval))
-            }
-            p {
-                a href=(step_url(id, "enrollment")) { "Refresh counts" }
-                " | "
-                a href={ "/operator/elections/" (id) "/enrollments" } { "Enrollment list" }
-            }
-            (reception_card(id, "enrollment"))
-        }
-        (next_link(id, "launch", "Continue"))
-    };
-    setup.render("enrollment", body)
+    Redirect::to(&step_url(id, "voters")).into_response()
 }
 
 pub(crate) async fn enrollment_counts_partial(
@@ -1132,7 +1119,7 @@ pub(crate) async fn enrollment_submit(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Response {
-    let back = step_url(id, "enrollment");
+    let back = step_url(id, "voters");
     match state.store.start_registration(id).await {
         Ok(()) => Redirect::to(&back).into_response(),
         Err(error) => operator_error_response(error, &back),
@@ -1149,20 +1136,19 @@ pub(crate) async fn qr_page(
         Err(error) => return operator_error_response(error, LIST),
     };
     let mut shell = ui::Shell::new("Enroll to vote", ui::Section::Elections);
-    let back = step_url(id, "enrollment");
-    let crumbs = [("Enrollment", back.as_str())];
+    let back = step_url(id, "voters");
+    let crumbs = [("Voters", back.as_str())];
     shell.breadcrumbs = &crumbs;
     ui::operator_shell(shell, qr_block(&url)).into_response()
 }
 
-// Step 6: launch.
+// Step 4: launch.
 
 /// Where each missing item is fixed.
 fn fix_url(id: i64, item: MissingItem) -> String {
     match item {
         MissingItem::NoPositions => step_url(id, "positions"),
-        MissingItem::EmptyRoll => step_url(id, "voters"),
-        MissingItem::NoEnrolledVoters => step_url(id, "enrollment"),
+        MissingItem::EmptyRoll | MissingItem::NoEnrolledVoters => step_url(id, "voters"),
         MissingItem::PendingApprovals => format!("/operator/elections/{id}/enrollments"),
         MissingItem::NoPublicKey | MissingItem::NoSigningKey | MissingItem::NoBackupRecipient => {
             "#keys".to_owned()
@@ -1289,17 +1275,6 @@ pub(crate) async fn launch_page(State(state): State<AppState>, Path(id): Path<i6
             (ui::checklist(&items))
             p { "Nominees are confirmed on the console before each position starts." }
         }))
-        @if missing.is_empty() {
-            form method="post" action={ "/operator/elections/" (id) "/open" } {
-                input type="hidden" name="setup" value="launch";
-                (ui::button("Open voting", ButtonKind::Primary))
-            }
-        } @else {
-            div.step-actions {
-                p #open-blocked-reason.meta { "Complete every readiness item above before opening voting." }
-                (ui::disabled_button("Open voting", "open-blocked-reason"))
-            }
-        }
         form method="post" action=(step_url(id, "launch")) {
             (ui::card(Some("Stage names and duration"), html! {
                 p {
@@ -1345,6 +1320,20 @@ pub(crate) async fn launch_page(State(state): State<AppState>, Path(id): Path<i6
             }
         }))
         (keys_card(id, data))
+        div.step-actions {
+            a.btn.btn-secondary href=(step_url(id, "voters")) { "Back" }
+            @if missing.is_empty() {
+                form method="post" action={ "/operator/elections/" (id) "/open" } {
+                    input type="hidden" name="setup" value="launch";
+                    (ui::button("Open voting", ButtonKind::Primary))
+                }
+            } @else {
+                div {
+                    p #open-blocked-reason.meta { "Complete every readiness item above before opening voting." }
+                    (ui::disabled_button("Open voting", "open-blocked-reason"))
+                }
+            }
+        }
         script src="/assets/stage-preview.js" defer {}
     };
     setup.render("launch", body)

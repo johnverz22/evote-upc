@@ -44,9 +44,9 @@ test.describe('Journey J-04: Restart mid-session @p0', () => {
     const receipt0 = await voter0.castBallot(0);
     expect(receipt0.inclusionCode.length).toBeGreaterThan(4);
 
-    // Voter 1 unlocks, sees open ballot link
+    // Voter 1 unlocks and goes straight to the ballot
     await voter1.unlock('7391');
-    await expect(phone1.page.locator('a[href="/vote/ballot"]')).toBeVisible();
+    await expect(phone1.page).toHaveURL(/\/vote\/ballot$/);
 
     // Restart server mid-session
     await server.restart();
@@ -64,7 +64,6 @@ test.describe('Journey J-04: Restart mid-session @p0', () => {
     await operatorPage.goto(`${server.baseUrl}/operator/elections/${seeded.electionId}/console`);
     await expect(operatorPage.locator('body')).toContainText(/suspended/i);
     await operatorPage.locator('a[href*="/resume"]').click();
-    await operatorPage.locator('input[name="reason"]').fill('Power restored');
     await operatorPage.locator('input[name="seconds"]').fill('60');
     await operatorPage.getByRole('button', { name: /resume/i }).click();
 

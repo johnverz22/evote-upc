@@ -1,6 +1,6 @@
 import { test, expect } from '../../fixtures/test.js';
 import { DEFAULT_OPERATOR, EvoteServer } from '../../fixtures/server.js';
-import { badRollCsv, generateRoll, rollToCsv } from '../../fixtures/roll.js';
+import { generateRoll, rollToCsv, rollToXlsx } from '../../fixtures/roll.js';
 import { getCsrfToken } from '../../fixtures/operator.js';
 import { VoterPage } from '../../pages/voter.page.js';
 
@@ -93,31 +93,42 @@ test.describe('Operator setup flows', () => {
       await operatorPage.locator('form:has(input[value="level"]) button').click();
     }
 
-    // OP-11: CSV preview with bad rows then commit valid roll
+    // OP-11: Excel workbook preview with bad rows then commit valid roll
     const voters = generateRoll(20);
+    const badVoters = voters.map((v, i) => (i === 0 ? { ...v, licenseNumber: '' } : v));
     await operatorPage.goto(`${server.baseUrl}/operator/elections/${electionId}/roll`);
     await operatorPage
-      .locator(`form[action="/operator/elections/${electionId}/roll/import-preview"] textarea[name="csv"]`)
-      .fill(badRollCsv(voters));
-    await operatorPage
-      .locator(`form[action="/operator/elections/${electionId}/roll/import-preview"] button`)
-      .click();
+      .locator(`form[action="/operator/elections/${electionId}/roll/import-xlsx/preview"] input[name="file"]`)
+      .setInputFiles({
+        name: 'bad.xlsx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        buffer: rollToXlsx(badVoters),
+      });
+    await operatorPage.getByRole('button', { name: 'Preview workbook' }).click();
     await expect(operatorPage.locator('body')).toContainText(/rejected/i);
 
-    // Commit clean CSV
+    // Commit clean workbook
+    const goodXlsx = rollToXlsx(voters);
     await operatorPage.goto(`${server.baseUrl}/operator/elections/${electionId}/roll`);
     await operatorPage
-      .locator(`form[action="/operator/elections/${electionId}/roll/import-preview"] textarea[name="csv"]`)
-      .fill(rollToCsv(voters));
+      .locator(`form[action="/operator/elections/${electionId}/roll/import-xlsx/preview"] input[name="file"]`)
+      .setInputFiles({
+        name: 'roll.xlsx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        buffer: goodXlsx,
+      });
     await operatorPage
-      .locator(`form[action="/operator/elections/${electionId}/roll/import-preview"] input[name="confirm_new_references"]`)
+      .locator(`form[action="/operator/elections/${electionId}/roll/import-xlsx/preview"] input[name="confirm_new_references"]`)
       .check();
+    await operatorPage.getByRole('button', { name: 'Preview workbook' }).click();
     await operatorPage
-      .locator(`form[action="/operator/elections/${electionId}/roll/import-preview"] button`)
-      .click();
-    await operatorPage
-      .locator(`form[action="/operator/elections/${electionId}/roll/import-commit"] button`)
-      .click();
+      .locator(`form[action="/operator/elections/${electionId}/roll/import-xlsx/commit"] input[name="file"]`)
+      .setInputFiles({
+        name: 'roll.xlsx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        buffer: goodXlsx,
+      });
+    await operatorPage.getByRole('button', { name: 'Commit valid rows atomically' }).click();
 
     // OP-14: Roll export matches
     const csvRes = await operatorPage.request.get(`${server.baseUrl}/operator/elections/${electionId}/roll.csv`);
@@ -142,7 +153,7 @@ test.describe('Operator setup flows', () => {
     await operatorPage.getByRole('button', { name: 'Mark position ready' }).click();
 
     // Start registration, import keys (OP-16), open election (OP-17)
-    await operatorPage.goto(`${server.baseUrl}/operator/elections/${electionId}/setup/enrollment`);
+    await operatorPage.goto(`${server.baseUrl}/operator/elections/${electionId}/setup/voters`);
     await operatorPage.getByRole('button', { name: 'Start enrollment' }).click();
     await operatorPage.goto(`${server.baseUrl}/operator/elections/${electionId}/setup/launch`);
 
