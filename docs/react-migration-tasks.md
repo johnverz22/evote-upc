@@ -6,7 +6,7 @@ Marks: `[x]` done and tested, `[~]` written but **not yet built or tested**, `[ 
 
 ## Before you start
 
-- [ ] B1 Apply the patch, then run `./scripts/in-rust-container.sh ./scripts/check.sh` and `cd frontend && npm ci && npm run build`. Fix failures before T1.
+- [x] B1 Apply the patch, then run `./scripts/in-rust-container.sh ./scripts/check.sh` and `cd frontend && npm ci && npm run build`. Fix failures before T1.
 
 ## Phase 0: rules
 
