@@ -54,25 +54,6 @@
     var stamp = receipt.receipt_stamp;
     document.getElementById("receipt-code").textContent = receiptCode;
     document.getElementById("receipt-stamp").textContent = stamp;
-    var canvas = document.getElementById("receipt-qr");
-    try {
-      var payload = "EVOTE1:" + receiptCode + ":" + stamp;
-      var qr = window.qrcodegen.QrCode.encodeText(payload, window.qrcodegen.QrCode.Ecc.MEDIUM);
-      var scale = 5;
-      var border = 4;
-      canvas.width = canvas.height = (qr.size + border * 2) * scale;
-      var context = canvas.getContext("2d");
-      context.fillStyle = "#fff";
-      context.fillRect(0, 0, canvas.width, canvas.height);
-      context.fillStyle = "#000";
-      for (var y = 0; y < qr.size; y++) {
-        for (var x = 0; x < qr.size; x++) {
-          if (qr.getModule(x, y)) context.fillRect((x + border) * scale, (y + border) * scale, scale, scale);
-        }
-      }
-    } catch (ignored) {
-      canvas.hidden = true;
-    }
     document.getElementById("ballot-content").hidden = true;
     form.replaceChildren();
     choiceText.textContent = "";

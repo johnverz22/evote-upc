@@ -191,7 +191,7 @@ The operator orders the positions before the election opens, and may reorder or 
 
 1. The operator selects the next position and presses **Start**.
 2. The start dialog shows the stage and the duration pre-filled from the position's default. The operator sets the system-wide default on the admin settings page (initially 60 seconds); a position may override it. The operator can edit it for this session.
-3. The session opens. Phones are notified by push (SSE), with jittered polling as a fallback (section 7.6). A voter who unlocks with the PIN gets the ballot after a random delay of 0 to `ballot_delay_max_seconds` (setting, default 20), chosen in the browser. The delay does not extend the deadline.
+3. The session opens. Phones are notified by push (SSE), with jittered polling as a fallback (section 7.6). A voter who unlocks with the PIN gets the ballot link at once.
 4. A countdown runs on the server's monotonic clock, held in memory only. At zero, or on **Close now**, new submits are refused at once and the session drains for at most 10 seconds: submits admitted before the deadline may finish committing, and the session closes when they finish or the grace ends. The operator can also **Extend** (TOTP and a reason; 10 to 600 seconds per extension, any number of times). Extend is refused after the deadline, while draining and while suspended. Durations are 10 to 3,600 seconds.
 5. At close, reconciliation runs and the tally is prepared. The operator reviews and publishes it.
 6. A stage 2 session follows the same loop after top-3 review.
@@ -221,7 +221,7 @@ If the server restarts mid-session, then before it accepts connections it replay
 
 ### 7.7 Live state
 
-One public state value with a version number (phase, position title, scope in words, stage, remaining time, ballot delay maximum) drives the voter notice, the venue display and the console. It carries no `R`, turnout, nominee or voter data, so it needs no login. `GET /session/events` streams it over SSE (at most 1,500 streams; beyond that, 503 with `Retry-After`) and `GET /session/state` returns the same body for polling. Phones that lose the stream poll every 5 to 15 seconds at random. A voter can unlock only while a session is open, and the unlock works only for that session: when it closes, is voided or is suspended, the voter unlocks again at the next one.
+One public state value with a version number (phase, position title, scope in words, stage, remaining time) drives the voter notice, the venue display and the console. It carries no `R`, turnout, nominee or voter data, so it needs no login. `GET /session/events` streams it over SSE (at most 1,500 streams; beyond that, 503 with `Retry-After`) and `GET /session/state` returns the same body for polling. Phones that lose the stream poll every 5 to 15 seconds at random. A voter can unlock only while a session is open, and the unlock works only for that session: when it closes, is voided or is suspended, the voter unlocks again at the next one.
 
 ## 8. Voting and secrecy
 

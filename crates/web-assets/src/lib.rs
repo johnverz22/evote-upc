@@ -46,10 +46,6 @@ pub fn asset(path: &str) -> Option<Asset> {
             content_type: "text/javascript; charset=utf-8",
             body: include_bytes!("../assets/seal.js"),
         }),
-        "qrcodegen.js" => Some(Asset {
-            content_type: "text/javascript; charset=utf-8",
-            body: include_bytes!("../assets/qrcodegen.js"),
-        }),
         "ballot.js" => Some(Asset {
             content_type: "text/javascript; charset=utf-8",
             body: include_bytes!("../assets/ballot.js"),
@@ -57,6 +53,18 @@ pub fn asset(path: &str) -> Option<Asset> {
         "stage-preview.js" => Some(Asset {
             content_type: "text/javascript; charset=utf-8",
             body: include_bytes!("../assets/stage-preview.js"),
+        }),
+        "toast.js" => Some(Asset {
+            content_type: "text/javascript; charset=utf-8",
+            body: include_bytes!("../assets/toast.js"),
+        }),
+        "setup-scope.js" => Some(Asset {
+            content_type: "text/javascript; charset=utf-8",
+            body: include_bytes!("../assets/setup-scope.js"),
+        }),
+        "voters-upload.js" => Some(Asset {
+            content_type: "text/javascript; charset=utf-8",
+            body: include_bytes!("../assets/voters-upload.js"),
         }),
         _ => None,
     }
@@ -129,12 +137,7 @@ mod tests {
         let js = asset("session-live.js").unwrap();
         assert!(js.content_type.starts_with("text/javascript"));
         let text = std::str::from_utf8(js.body).unwrap();
-        for needed in [
-            "EventSource",
-            "/session/state",
-            "getRandomValues",
-            "performance.now",
-        ] {
+        for needed in ["EventSource", "/session/state", "performance.now"] {
             assert!(text.contains(needed), "{needed}");
         }
         for forbidden in [
@@ -178,19 +181,9 @@ mod tests {
     }
 
     #[test]
-    fn receipt_scripts_are_embedded_and_local() {
-        let qr = asset("qrcodegen.js").unwrap();
-        let qr_text = std::str::from_utf8(qr.body).unwrap();
-        assert!(qr_text.contains("Project Nayuki"));
-        assert!(qr_text.contains("window.qrcodegen"));
+    fn receipt_script_is_embedded_and_local() {
         let ballot = std::str::from_utf8(asset("ballot.js").unwrap().body).unwrap();
-        for needed in [
-            "receipt-code",
-            "receipt-stamp",
-            "qrcodegen",
-            "sessionStorage",
-            "unlock",
-        ] {
+        for needed in ["receipt-code", "receipt-stamp", "sessionStorage", "unlock"] {
             assert!(ballot.contains(needed), "{needed}");
         }
         for forbidden in ["innerHTML", "document.write", "http://", "https://"] {

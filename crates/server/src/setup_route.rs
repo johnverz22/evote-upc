@@ -99,8 +99,66 @@ impl Setup {
             status: &self.election.status,
             current: ui::Tab::Setup,
         });
-        let body = html! { (ui::stepper(&steps)) (content) };
+        let body = html! {
+            (ui::stepper(&steps))
+            p.step-intro.meta { (step_intro(current)) }
+            (content)
+        };
         ui::operator_shell(shell, body).into_response()
+    }
+}
+
+/// Setup progress for the elections list: how many of the six wizard steps
+/// are done and which step is next. Mirrors [`Setup::done`]; the launch step
+/// itself is never "done" — opening voting moves the election out of setup.
+pub(crate) fn setup_progress(
+    progress: &store::SetupProgress,
+) -> (usize, &'static str, &'static str) {
+    let positions_done = progress.positions > 0;
+    let done = 1
+        + usize::from(positions_done) * 2
+        + usize::from(progress.voters > 0)
+        + usize::from(progress.enrolled > 0);
+    let next = if !positions_done {
+        ("positions", "Positions")
+    } else if progress.voters == 0 {
+        ("voters", "Voters")
+    } else if progress.enrolled == 0 {
+        ("enrollment", "Enrollment")
+    } else {
+        ("launch", "Launch")
+    };
+    (done, next.0, next.1)
+}
+
+fn step_intro(slug: &str) -> &'static str {
+    match slug {
+        "details" => "Name the event, set its date, and choose who votes in it.",
+        "positions" => {
+            "Pick the offices on the ballot and put them in the order you will run them."
+        }
+        "requirements" => {
+            "Set who is eligible for each office. Leave defaults if everyone on the roll qualifies."
+        }
+        "voters" => "Load the voter roll from an Excel workbook or add voters one at a time.",
+        "enrollment" => {
+            "Have voters scan the QR code on their phones to enroll before voting opens."
+        }
+        "launch" => "Check that every requirement is met, then open voting when you are ready.",
+        _ => "",
+    }
+}
+
+fn step_actions(back_href: Option<&str>, primary_label: &str) -> Markup {
+    html! {
+        div.step-actions {
+            @if let Some(href) = back_href {
+                a.btn.btn-secondary href=(href) { "Back" }
+            } @else {
+                span {}
+            }
+            (ui::button(primary_label, ButtonKind::Primary))
+        }
     }
 }
 
@@ -126,6 +184,15 @@ fn preset_scope(scope: &ElectionScope) -> PresetScope {
         ElectionScope::National => PresetScope::National,
         ElectionScope::District(_) => PresetScope::District,
         ElectionScope::Section { .. } => PresetScope::Section,
+    }
+}
+
+/// How the event's scope is named when a common title is built.
+fn scope_label(scope: &ElectionScope) -> ScopeLabel<'_> {
+    match scope {
+        ElectionScope::National => ScopeLabel::National,
+        ElectionScope::District(district) => ScopeLabel::District(district),
+        ElectionScope::Section { section, .. } => ScopeLabel::Section(section),
     }
 }
 
@@ -179,12 +246,14 @@ fn district_field(refs: &ReferenceData, selected: &str) -> Markup {
             }
             span.hint { "Needed for district and section events" }
         }
-        (ui::field(Field {
-            label: "New district",
-            name: "new_district",
-            hint: Some("Only when 'New district…' is selected"),
-            ..Field::default()
-        }))
+        div data-new-district-wrap {
+            (ui::field(Field {
+                label: "New district",
+                name: "new_district",
+                hint: Some("Enter the new district name"),
+                ..Field::default()
+            }))
+        }
     }
 }
 
@@ -209,7 +278,7 @@ fn section_field(refs: &ReferenceData, district: &str, selected: Option<&str>) -
     let hint = if district == NEW {
         "The district is new; enter its first section"
     } else {
-        "Only when 'New section…' is selected"
+        "Enter the new section name"
     };
     html! {
         label {
@@ -222,12 +291,14 @@ fn section_field(refs: &ReferenceData, district: &str, selected: Option<&str>) -
             }
             span.hint { "Needed for a section event" }
         }
-        (ui::field(Field {
-            label: "New section",
-            name: "new_section",
-            hint: Some(hint),
-            ..Field::default()
-        }))
+        div data-new-section-wrap {
+            (ui::field(Field {
+                label: "New section",
+                name: "new_section",
+                hint: Some(hint),
+                ..Field::default()
+            }))
+        }
     }
 }
 
@@ -257,6 +328,7 @@ fn details_form(
                 name: "date",
                 kind: "date",
                 value: Some(date),
+                hint: Some("Voting happens on this date"),
                 required: true,
                 ..Field::default()
             }))
@@ -265,17 +337,20 @@ fn details_form(
                 "scope",
                 &[("national", "National"), ("district", "District"), ("section", "Section")],
                 kind,
-                None,
+                Some("National: whole church · District: one district · Section: one local section's election"),
             ))
-            (district_field(refs, &selected_district))
-            div #section-field {
+            div data-district-wrap {
+                (district_field(refs, &selected_district))
+            }
+            div #section-field data-section-wrap {
                 (section_field(refs, &selected_district, section))
             }
             @if scope != &ElectionScope::National {
                 p.hint { "The scope can change only while the event has no positions." }
             }
         }))
-        (ui::button("Save and continue", ButtonKind::Primary))
+        (step_actions(None, "Save and continue"))
+        script src="/assets/setup-scope.js" defer {}
     };
     html! { form method="post" action=(action) { (body) } }
 }
@@ -448,21 +523,20 @@ pub(crate) async fn positions_page(State(state): State<AppState>, Path(id): Path
         Err(error) => return operator_error_response(error, LIST),
     };
     let scope = event_scope(&setup.election.scope);
-    let label = match &scope {
-        ElectionScope::National => ScopeLabel::National,
-        ElectionScope::District(district) => ScopeLabel::District(district),
-        ElectionScope::Section { section, .. } => ScopeLabel::Section(section),
-    };
+    let label = scope_label(&scope);
     let offered = preset_scope(&scope);
+    let existing_titles: std::collections::HashSet<&str> =
+        positions.iter().map(|p| p.title.as_str()).collect();
     let options: Vec<ui::PickOption> = COMMON_POSITIONS
         .iter()
         .enumerate()
         .filter(|(_, preset)| preset.offered_in(offered))
-        .map(|(index, preset)| ui::PickOption {
-            name: format!("preset{index}"),
-            label: preset.title.to_owned(),
-            text_name: format!("title{index}"),
-            text: suggested_title(label, preset.title),
+        .filter_map(|(index, preset)| {
+            let title = suggested_title(label, preset.title);
+            (!existing_titles.contains(title.as_str())).then(|| ui::PickOption {
+                name: format!("preset{index}"),
+                label: title,
+            })
         })
         .collect();
     let action = step_url(id, "positions");
@@ -479,20 +553,24 @@ pub(crate) async fn positions_page(State(state): State<AppState>, Path(id): Path
         })
         .collect();
     let body = html! {
-        (ui::section("Selected positions", ui::data_table(
-            &["Order", "Title", "Scope", "Actions"],
-            &rows,
-            "No positions yet.",
-        )))
-        form method="post" action=(action) {
-            (ui::card(Some("Common positions"), ui::option_list(&options)))
-            (ui::card(Some("Another position"), ui::field(Field {
-                label: "Position title",
-                name: "custom",
-                hint: Some("Include the department, for example Treasurer, Finance."),
-                ..Field::default()
-            })))
-            (ui::button("Add", ButtonKind::Secondary))
+        @if positions.is_empty() {
+            p.meta { "No positions yet. Pick the offices on the ballot below." }
+        } @else {
+            (ui::section("Selected positions", ui::data_table(
+                &["Order", "Title", "Scope", "Actions"],
+                &rows,
+                "No positions yet.",
+            )))
+        }
+        @if options.is_empty() {
+            (ui::card(Some("Common positions"), html! {
+                p.meta { "Every common position for this event is already added." }
+            }))
+        } @else {
+            form method="post" action=(action) {
+                (ui::card(Some("Common positions"), ui::option_list(&options)))
+                (step_actions(Some(&step_url(id, "details")), "Add positions"))
+            }
         }
         @if !positions.is_empty() {
             (next_link(id, "requirements", "Continue"))
@@ -575,39 +653,18 @@ pub(crate) async fn positions_submit(
     };
     let back = step_url(id, "positions");
     let scope = event_scope(&setup.election.scope);
+    let label = scope_label(&scope);
     let offered = preset_scope(&scope);
     for (index, preset) in COMMON_POSITIONS.iter().enumerate() {
         if !preset.offered_in(offered) || !form.contains_key(&format!("preset{index}")) {
             continue;
         }
-        let title = form
-            .get(&format!("title{index}"))
-            .map_or("", String::as_str);
+        let title = suggested_title(label, preset.title);
         if let Err(error) = state
             .store
-            .create_position_from_preset(id, preset, title, scope.clone())
+            .create_position_from_preset(id, preset, &title, scope.clone())
             .await
         {
-            return operator_error_response(error, &back);
-        }
-    }
-    let custom = form.get("custom").map_or("", |title| title.trim());
-    if !custom.is_empty() {
-        let (s1_seconds, s2_seconds) = match state.store.default_stage_durations().await {
-            Ok(durations) => durations,
-            Err(error) => return operator_error_response(error, &back),
-        };
-        let input = PositionInput {
-            title: custom.to_owned(),
-            scope,
-            min_license_rank: None,
-            min_age: None,
-            max_age: None,
-            sex_rule: "any".to_owned(),
-            s1_seconds,
-            s2_seconds,
-        };
-        if let Err(error) = state.store.create_position(id, input).await {
             return operator_error_response(error, &back);
         }
     }
@@ -649,6 +706,15 @@ fn requirements_card(p: &PositionRecord, levels: &[String], first: bool) -> Mark
             ..Field::default()
         })
     };
+    let has_custom = p.min_license_rank.is_some()
+        || p.min_age.is_some()
+        || p.max_age.is_some()
+        || p.sex_rule != "any";
+    let scope_summary = match p.scope_kind.as_str() {
+        "district" => p.scope_district.as_deref().unwrap_or("District"),
+        "section" => p.scope_section.as_deref().unwrap_or("Section"),
+        _ => "National",
+    };
     let content = html! {
         (ui::form_grid(html! {
             (ui::select_field(
@@ -688,10 +754,21 @@ fn requirements_card(p: &PositionRecord, levels: &[String], first: bool) -> Mark
             ))
         }))
         @if !first {
-            button class="secondary" type="submit" name="copy_previous" value=(pid) { "Same as above" }
+            button class="btn btn-ghost" type="submit" name="copy_previous" value=(pid) { "Same as previous" }
         }
     };
-    ui::card(Some(&p.title), content)
+    html! {
+        details.card.req-card open[first || has_custom] {
+            summary.req-summary {
+                span.req-title {
+                    strong { (p.title) }
+                    span.meta { " · " (scope_summary) }
+                }
+                (ui::status_badge("Advisory", Tone::Info))
+            }
+            div.req-body { (content) }
+        }
+    }
 }
 
 pub(crate) async fn requirements_page(
@@ -719,7 +796,7 @@ pub(crate) async fn requirements_page(
             @for (index, p) in positions.iter().enumerate() {
                 (requirements_card(p, &refs.license_levels, index == 0))
             }
-            (ui::button("Save and continue", ButtonKind::Primary))
+            (step_actions(Some(&step_url(id, "positions")), "Save and continue"))
         }
     };
     setup.render("requirements", body)
@@ -879,15 +956,40 @@ pub(crate) async fn voters_page(State(state): State<AppState>, Path(id): Path<i6
         .iter()
         .map(|v| (v.district.as_str(), v.section.as_str()))
         .collect();
+    let voters_count = voters.len().to_string();
+    let districts_count = districts.len().to_string();
+    let sections_count = sections.len().to_string();
     let body = html! {
-        (ui::definition_list(&[
-            ("Voters", html! { (voters.len()) }),
-            ("Districts", html! { (districts.len()) }),
-            ("Sections", html! { (sections.len()) }),
-        ]))
-        (crate::roll_route::workbook_card(id))
-        (reception_card(id, "voters"))
-        (next_link(id, "enrollment", if voters.is_empty() { "Skip for now" } else { "Continue" }))
+        div.kpi-row {
+            (ui::kpi("Voters", &voters_count, None))
+            (ui::kpi("Districts", &districts_count, None))
+            (ui::kpi("Sections", &sections_count, None))
+        }
+        @if voters.is_empty() {
+            (ui::callout(
+                Tone::Info,
+                "No voters yet",
+                "Start with the Excel template, or add voters one at a time.",
+                None,
+            ))
+        }
+        div.segmented role="tablist" aria-label="Add voters" {
+            button.segmented-btn type="button" role="tab" aria-selected="true" data-voter-tab="excel" { "Excel import" }
+            button.segmented-btn type="button" role="tab" aria-selected="false" data-voter-tab="single" { "Add one voter" }
+        }
+        div data-voter-panel="excel" {
+            (crate::roll_route::workbook_card(id))
+        }
+        div data-voter-panel="single" {
+            (reception_card(id, "voters"))
+        }
+        div.step-actions {
+            a.btn.btn-secondary href=(step_url(id, "requirements")) { "Back" }
+            a.btn.btn-primary href=(step_url(id, "enrollment")) {
+                @if voters.is_empty() { "Skip for now" } @else { "Continue" }
+            }
+        }
+        script src="/assets/voters-upload.js" defer {}
     };
     setup.render("voters", body)
 }
@@ -926,19 +1028,31 @@ fn qr_block(url: &str) -> Markup {
 }
 
 fn enrollment_counts(data: &LaunchData, approval: &str) -> Markup {
-    ui::definition_list(&[
-        (
-            "Enrolled",
-            html! { (data.enrolled_voters) " of " (data.roll_voters) },
-        ),
-        ("Waiting for approval", html! { (data.pending_approvals) }),
-        (
-            "Operator approval",
-            html! {
-                (approval) " (" a href="/operator/settings" { "change" } ")"
-            },
-        ),
-    ])
+    let total = data.roll_voters.max(1);
+    html! {
+        div.enrollment-progress {
+            div.enrollment-progress-head {
+                strong { (data.enrolled_voters) " of " (data.roll_voters) " enrolled" }
+                span.meta { (data.pending_approvals) " waiting for approval" }
+            }
+            progress.progress value=(data.enrolled_voters) max=(total) aria-label="Enrolled voters" {
+                (data.enrolled_voters) " of " (data.roll_voters)
+            }
+        }
+        (ui::definition_list(&[
+            (
+                "Enrolled",
+                html! { (data.enrolled_voters) " of " (data.roll_voters) },
+            ),
+            ("Waiting for approval", html! { (data.pending_approvals) }),
+            (
+                "Operator approval",
+                html! {
+                    (approval) " (" a href="/operator/settings" { "change" } ")"
+                },
+            ),
+        ]))
+    }
 }
 
 pub(crate) async fn enrollment_page(
@@ -1175,6 +1289,21 @@ pub(crate) async fn launch_page(State(state): State<AppState>, Path(id): Path<i6
         .collect();
     let seconds_text = seconds.to_string();
     let body = html! {
+        (ui::section("Readiness", html! {
+            (ui::checklist(&items))
+            p { "Nominees are confirmed on the console before each position starts." }
+        }))
+        @if missing.is_empty() {
+            form method="post" action={ "/operator/elections/" (id) "/open" } {
+                input type="hidden" name="setup" value="launch";
+                (ui::button("Open voting", ButtonKind::Primary))
+            }
+        } @else {
+            div.step-actions {
+                p #open-blocked-reason.meta { "Complete every readiness item above before opening voting." }
+                (ui::disabled_button("Open voting", "open-blocked-reason"))
+            }
+        }
         form method="post" action=(step_url(id, "launch")) {
             (ui::card(Some("Stage names and duration"), html! {
                 p {
@@ -1220,24 +1349,6 @@ pub(crate) async fn launch_page(State(state): State<AppState>, Path(id): Path<i6
             }
         }))
         (keys_card(id, data))
-        (ui::section("Readiness", html! {
-            (ui::checklist(&items))
-            p { "Nominees are confirmed on the console before each position starts." }
-        }))
-        @if missing.is_empty() {
-            form method="post" action={ "/operator/elections/" (id) "/open" } {
-                input type="hidden" name="setup" value="launch";
-                (ui::field(Field {
-                    label: "Reason to open",
-                    name: "reason",
-                    required: true,
-                    ..Field::default()
-                }))
-                (ui::button("Open voting", ButtonKind::Primary))
-            }
-        } @else {
-            button disabled { "Open voting" }
-        }
         script src="/assets/stage-preview.js" defer {}
     };
     setup.render("launch", body)

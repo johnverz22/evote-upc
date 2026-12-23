@@ -21,7 +21,6 @@ test.describe('Golden journey J-01 @p0', () => {
       voterCount: 60,
       nomineeCount: 3,
       s1Seconds: 120,
-      ballotDelayMaxSeconds: 0,
     });
 
     // Enrollment closes when voting opens and R counts enrolled voters, so the
@@ -87,13 +86,18 @@ test.describe('Golden journey J-01 @p0', () => {
 
     await operatorPage.locator('input[name="passphrase"]').fill(DEFAULT_KEY_PASSPHRASE);
     await operatorPage.getByRole('button', { name: 'Count the ballots' }).click();
-    await expect(operatorPage.locator('body')).toContainText('"1":17');
-    await expect(operatorPage.locator('body')).toContainText('"2":5');
-    await expect(operatorPage.locator('body')).toContainText('"3":3');
+    // Tally table is sorted most votes first: 17, 5, 3 for the three choices.
+    const tallyRows = operatorPage.locator('table tbody tr');
+    await expect(tallyRows.nth(0)).toContainText('17');
+    await expect(tallyRows.nth(1)).toContainText('5');
+    await expect(tallyRows.nth(2)).toContainText('3');
+    const winnerName =
+      (await tallyRows.nth(0).locator('td').first().textContent())?.trim() || '';
+    expect(winnerName.length).toBeGreaterThan(0);
 
     // OP-30: Before publish, /results shows nothing; after publish, /results & /display show winner
     await operatorPage.goto(`${server.baseUrl}/results`);
-    await expect(operatorPage.locator('body')).not.toContainText(seeded.nomineeNames[0]);
+    await expect(operatorPage.locator('body')).not.toContainText(winnerName);
 
     await operatorPage.goto(
       `${server.baseUrl}/operator/elections/${seeded.electionId}/sessions/${sessionId}/tally`
@@ -103,9 +107,9 @@ test.describe('Golden journey J-01 @p0', () => {
 
     // VO-34: Public results & display
     await operatorPage.goto(`${server.baseUrl}/results`);
-    await expect(operatorPage.locator('body')).toContainText(seeded.nomineeNames[0]);
+    await expect(operatorPage.locator('body')).toContainText(winnerName);
     await operatorPage.goto(`${server.baseUrl}/display`);
-    await expect(operatorPage.locator('body')).toContainText(seeded.nomineeNames[0]);
+    await expect(operatorPage.locator('body')).toContainText(winnerName);
 
     // VO-33: Receipt check
     await operatorPage.goto(`${server.baseUrl}/results/${sessionId}/check`);

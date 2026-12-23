@@ -9,6 +9,7 @@ use axum::{
 use maud::{Markup, html};
 use store::{ElectionSummary, PositionRecord, Store};
 
+use crate::console::{state_label, state_tone};
 use crate::operator_error_response;
 use crate::ui::{self, ButtonKind, Field, Tone};
 
@@ -111,7 +112,14 @@ fn position_fields(
 }
 
 /// A one-button form that posts the whole order with two neighbours swapped.
-fn move_form(election_id: i64, ids: &[i64], a: usize, b: usize, label: &str) -> Markup {
+fn move_form(
+    election_id: i64,
+    ids: &[i64],
+    a: usize,
+    b: usize,
+    label: &str,
+    symbol: ui::Icon,
+) -> Markup {
     let mut order = ids.to_vec();
     order.swap(a, b);
     let order = order
@@ -122,7 +130,7 @@ fn move_form(election_id: i64, ids: &[i64], a: usize, b: usize, label: &str) -> 
     html! {
         form method="post" action={ "/operator/elections/" (election_id) "/positions/reorder" } {
             input type="hidden" name="order" value=(order);
-            (ui::button(label, ButtonKind::Secondary))
+            (ui::icon_submit(label, symbol, ButtonKind::Secondary))
         }
     }
 }
@@ -147,34 +155,41 @@ pub(crate) async fn positions_page(
         Ok(defaults) => defaults,
         Err(error) => return operator_error_response(error, LIST),
     };
+    let names = match store.stage_names(election_id).await {
+        Ok(names) => names.unwrap_or_default(),
+        Err(error) => return operator_error_response(error, LIST),
+    };
     let ids: Vec<i64> = positions.iter().map(|p| p.id).collect();
     let base = format!("/operator/elections/{election_id}/positions");
-    let body = html! {
-        @if positions.is_empty() {
-            p { "No positions yet." }
-        }
-        @for (index, p) in positions.iter().enumerate() {
-            (ui::card(Some(&p.title), html! {
-                p {
-                    (p.scope_label) " | Stage 1: " (p.s1_seconds) " s, Stage 2: " (p.s2_seconds) " s "
-                    (ui::status_badge(&p.state, Tone::Info))
-                    @if p.is_unopposed {
-                        " " (ui::status_badge("Unopposed", Tone::Warn))
-                    }
-                }
-                p {
-                    a href={ (base) "/" (p.id) "/nominees" } { "Nominees (" (p.nominee_count) ")" }
-                }
-                @if index > 0 {
-                    (move_form(election_id, &ids, index, index - 1, "Move up"))
-                }
-                @if index + 1 < ids.len() {
-                    (move_form(election_id, &ids, index, index + 1, "Move down"))
-                }
-                @if p.has_session {
-                    p { "Session started; editing locked." }
-                } @else {
-                    details {
+    let rows: Vec<Vec<Markup>> = positions
+        .iter()
+        .enumerate()
+        .map(|(index, p)| {
+            let up = (index > 0).then(|| {
+                move_form(
+                    election_id,
+                    &ids,
+                    index,
+                    index - 1,
+                    "Move up",
+                    ui::Icon::ArrowUp,
+                )
+            });
+            let down = (index + 1 < ids.len()).then(|| {
+                move_form(
+                    election_id,
+                    &ids,
+                    index,
+                    index + 1,
+                    "Move down",
+                    ui::Icon::ArrowDown,
+                )
+            });
+            let edit = if p.has_session {
+                html! { span.meta { "Editing locked after the first session." } }
+            } else {
+                html! {
+                    details.pos-edit {
                         summary { "Edit" }
                         form method="post" action={ (base) "/" (p.id) } {
                             (position_fields(Some(p), &levels, defaults))
@@ -182,14 +197,54 @@ pub(crate) async fn positions_page(
                         }
                     }
                 }
+            };
+            vec![
+                html! {
+                    div.pos-order-cell {
+                        span.pos-order { (index + 1) }
+                        div.pos-move {
+                            @if let Some(up) = up { (up) }
+                            @if let Some(down) = down { (down) }
+                        }
+                    }
+                },
+                html! {
+                    strong { (p.title) }
+                    @if p.is_unopposed {
+                        " " (ui::status_badge("Unopposed", Tone::Warn))
+                    }
+                },
+                html! { (p.scope_label) },
+                html! { "Stage 1: " (p.s1_seconds) " s · Stage 2: " (p.s2_seconds) " s" },
+                html! { a href={ (base) "/" (p.id) "/nominees" } { (p.nominee_count) } },
+                ui::status_badge(&state_label(&p.state, &names), state_tone(&p.state)),
+                edit,
+            ]
+        })
+        .collect();
+    let body = html! {
+        @if positions.is_empty() {
+            (ui::empty_state(
+                ui::Icon::List,
+                "No positions yet",
+                "Add the offices to be voted on.",
+                Some(ui::link_button("Add a position", "#add-position")),
+            ))
+        } @else {
+            (ui::data_table(
+                &["Order", "Position", "Scope", "Stages", "Nominees", "State", "Actions"],
+                &rows,
+                "No positions yet.",
+            ))
+        }
+        div id="add-position" {
+            (ui::card(Some("Add position"), html! {
+                form method="post" action=(base) {
+                    (position_fields(None, &levels, defaults))
+                    (ui::button("Add position", ButtonKind::Primary))
+                }
             }))
         }
-        (ui::card(Some("Add position"), html! {
-            form method="post" action=(base) {
-                (position_fields(None, &levels, defaults))
-                (ui::button("Add position", ButtonKind::Primary))
-            }
-        }))
     };
     ui::operator_shell(shell("Positions", &election), body).into_response()
 }
@@ -217,6 +272,8 @@ pub(crate) async fn nominees_page(
         .map(|n| {
             let (status, tone) = if n.outside_person {
                 ("Outside person", Tone::Info)
+            } else if n.auto {
+                ("Auto-picked", Tone::Info)
             } else if n.qualified {
                 ("Qualified", Tone::Success)
             } else {
@@ -241,8 +298,11 @@ pub(crate) async fn nominees_page(
             ]
         })
         .collect();
+    let nominated: std::collections::HashSet<i64> =
+        nominees.iter().filter_map(|n| n.voter_id).collect();
     let options: Vec<(String, String)> = voters
         .iter()
+        .filter(|v| !nominated.contains(&v.id))
         .map(|v| {
             let tag = if v.qualified {
                 "qualified".to_owned()
@@ -268,6 +328,11 @@ pub(crate) async fn nominees_page(
     let body = html! {
         @if nominees.len() == 1 {
             (ui::alert(Tone::Info, "Unopposed (single nominee)"))
+        }
+        p.hint {
+            "Every roll voter who meets this position's rules is picked automatically when the \
+             voters list or the requirements are saved. Remove anyone who should not stand; \
+             they will not be picked again."
         }
         (ui::data_table(&["Name", "Status", "Notes", "Actions"], &rows, "No nominees yet."))
         form method="post" action={ (base) "/ready" } {

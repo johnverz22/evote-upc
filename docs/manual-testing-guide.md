@@ -12,7 +12,7 @@ This guide walks through building, bootstrapping, and manually testing `evote-up
 
 - macOS with **Docker Desktop** or **OrbStack** running.
 - Images already built (they are on this machine):
-  - `evote-e2e-runtime:latest` — minimal runtime image used by the e2e suite and every `docker run` below.
+  - `evote-e2e-runtime:latest` — minimal runtime image used by the e2e suite and `scripts/manual.sh`.
   - `evote-rust-tools:1.97.0` — toolchain image, also fine for running the binary.
 
 If `evote-e2e-runtime:latest` is missing (`docker images` does not list it), build it once from the repo root:
@@ -20,6 +20,7 @@ If `evote-e2e-runtime:latest` is missing (`docker images` does not list it), bui
 ```sh
 docker build --target e2e-runtime -t evote-e2e-runtime:latest .
 ```
+
 - Repo checked out at `~/Develop/evote-upc` (adjust paths if yours differs).
 - Google Chrome or Chromium for the operator and voter windows.
 
@@ -37,73 +38,43 @@ This produces `target/release/server`. The build takes a few minutes the first t
 
 ---
 
-## 3. One-Time Bootstrap
+## 3. Run the Server (one command)
 
-Pick a scratch directory for this test run (it holds the databases, keys, and backups — delete it to start over):
-
-```sh
-mkdir -p /tmp/evote-manual/data /tmp/evote-manual/keys /tmp/evote-manual/backup
-```
-
-All `docker run` commands below assume your shell is in the repo root.
-
-### 3.1 Create the operator account
-
-`operator-init` prompts for a username and password on a TTY, so the container needs `-it`:
+From the repo root, run:
 
 ```sh
-docker run --rm -it \
-  -v "$(pwd):/workspace:ro" \
-  -v /tmp/evote-manual:/tmp/evote-manual \
-  -e EVOTE_DATA_DIR=/tmp/evote-manual/data \
-  evote-e2e-runtime:latest \
-  /workspace/target/release/server operator-init
+./scripts/manual.sh
 ```
 
-Write down the username and password — there is no password reset.
+That is the whole setup — no directories to create, no passwords to invent, no prompts. Before serving, the script rebuilds `target/release/server` and the `evote-e2e-runtime` Docker image; both steps are cached, so repeat runs only pay for what changed. On the **first** run the script creates `data/`, `keys/` and `backup/` under `/tmp/evote-manual`, creates the operator account and key set with throwaway credentials, then serves on `http://127.0.0.1:8080`. Later runs skip setup (a `.bootstrapped` marker) and just serve, so **restarting is the same command**. `Ctrl-C` stops it. To force a fresh bootstrap (which resets the operator credentials to the dummy values), delete `/tmp/evote-manual/.bootstrapped`.
 
-### 3.2 Generate the election and signing keys
+**Dummy credentials** (safe to reuse; they are invented test values, never real ones):
 
-`keygen` prompts for a passphrase (minimum 12 characters). It writes `election.pub`, `election.fingerprint`, `signing.pub`, `signing.fingerprint`, and encrypted `.key.age` files into the key directory:
+- Operator login: `op_test` / `test-operator-password-123`
+- Key passphrase for `/tally`: `test-key-passphrase-1234` (never stored)
+
+Optional overrides:
 
 ```sh
-docker run --rm -it \
-  -v "$(pwd):/workspace:ro" \
-  -v /tmp/evote-manual:/tmp/evote-manual \
-  evote-e2e-runtime:latest \
-  /workspace/target/release/server keygen /tmp/evote-manual/keys
+EVOTE_MANUAL_PORT=18080 ./scripts/manual.sh      # different port (8080 may be taken)
+EVOTE_MANUAL_BIND=0.0.0.0 ./scripts/manual.sh    # phones on the same Wi-Fi can reach it
+EVOTE_MANUAL_DIR=/tmp/evote-other ./scripts/manual.sh   # separate data dir = separate test run
+EVOTE_OPERATOR_PASSWORD=... ./scripts/manual.sh  # different dummy credentials
+EVOTE_MANUAL_SKIP_BUILD=1 ./scripts/manual.sh    # skip release build + image check
 ```
 
-Write down the passphrase — it is required at `/tally` and is never stored.
+What the script does:
 
----
-
-## 4. Start the Server
-
-Run this in a dedicated terminal and leave it running:
-
-```sh
-docker run --rm -i \
-  -p 127.0.0.1:8080:8080 \
-  -v "$(pwd):/workspace:ro" \
-  -v /tmp/evote-manual:/tmp/evote-manual \
-  -e EVOTE_DATA_DIR=/tmp/evote-manual/data \
-  -e EVOTE_KEY_DIR=/tmp/evote-manual/keys \
-  -e EVOTE_BACKUP_DIR=/tmp/evote-manual/backup \
-  evote-e2e-runtime:latest sh -c \
-  'socat TCP-LISTEN:8080,bind=0.0.0.0,fork,reuseaddr TCP:127.0.0.1:18080 & EVOTE_ADDR=127.0.0.1:18080 exec /workspace/target/release/server'
-```
-
-What this does:
-
-- Publishes container port `8080` on **your Mac's loopback only** (`127.0.0.1:8080`), so only this machine can reach it.
-- `socat` forwards traffic to the server on `127.0.0.1:18080` inside the container. Because the server always sees a loopback peer, the `/tally` passphrase entry is accepted (the tally route refuses non-loopback peers by design).
+- Rebuilds the release binary (`build-release.sh` via the Rust container) and builds the `evote-e2e-runtime` image only if the tag is missing — both cached.
+- `mkdir -p` creates `data/`, `keys/` and `backup/` inside the container. Docker auto-creates the host dir for the `-v` mount — no host-side `mkdir` needed.
+- On first run (or after deleting `.bootstrapped`): `operator-init` creates the operator account — **re-running it overwrites the username/password** (audited as `operator_reset`) — and `keygen` writes `election.pub`, `election.fingerprint`, `signing.pub`, `signing.fingerprint`, and encrypted `.key.age` files into `keys/`, but refuses to overwrite existing key files. Both read `EVOTE_OPERATOR_*` / `EVOTE_KEY_PASSPHRASE` instead of prompting; without those variables they still prompt interactively.
+- `socat` forwards published port `8080` to the server on `127.0.0.1:18080` inside the container. Because the server always sees a loopback peer, the `/tally` passphrase entry is accepted (the tally route refuses non-loopback peers by design).
 
 Environment variables used:
 
 - `EVOTE_DATA_DIR` — SQLite databases (`main.db`, `ballots.db`).
 - `EVOTE_KEY_DIR` — public keys and encrypted private keys; required for `/tally`.
-- `EVOTE_BACKUP_DIR` — backup destination. If unset or empty, `/operator/startup` demands a typed override reason.
+- `EVOTE_BACKUP_DIR` — backup destination; must exist and be writable or `/operator/startup` demands a typed override reason.
 
 Verify it is up:
 
@@ -112,34 +83,35 @@ curl -fsS http://127.0.0.1:8080/health
 # -> ok
 ```
 
-**Phone on the same Wi-Fi?** Change `-p 127.0.0.1:8080:8080` to `-p 8080:8080` (binds all interfaces) and have voters open `http://<your-mac-ip>:8080`. Only do this on a trusted network — traffic is plain HTTP. `/tally` still sees a loopback peer thanks to the `socat` hop.
+**Phone on the same Wi-Fi?** Use `EVOTE_MANUAL_BIND=0.0.0.0` and have voters open `http://<your-mac-ip>:8080` (or whatever `EVOTE_MANUAL_PORT` you chose). Only do this on a trusted network — traffic is plain HTTP. `/tally` still sees a loopback peer thanks to the `socat` hop.
 
 ---
 
-## 5. Operator Walkthrough (Desktop Browser)
+## 4. Operator Walkthrough (Desktop Browser)
 
 Use a normal Chrome window (not Incognito) for the operator.
 
-1. **Sign in:** Open `http://127.0.0.1:8080/operator/login` and sign in with the credentials from Section 3.1.
+1. **Sign in:** Open `http://127.0.0.1:8080/operator/login` and sign in with `op_test` / `test-operator-password-123` (or your `EVOTE_OPERATOR_*` overrides).
 2. **Confirm UTC clock:** Go to `/operator/startup`, verify the displayed UTC time, and click **Time is correct** (required once per server process before any voting session can start).
-3. **Settings (optional):** Go to `/operator/settings` to adjust Stage 1/2 default durations (`10–3600` s), `ballot_delay_max_seconds` (`0–20` s), **Voter address** (for the enrollment QR code), or **Require operator approval for enrollments**.
+3. **Settings (optional):** Go to `/operator/settings` to adjust Stage 1/2 default durations (`10–3600` s), **Voter address** (for the enrollment QR code), or **Require operator approval for enrollments**.
 4. **License levels (optional):** `Local`, `General`, and `Ordained` are preloaded when the managed list is empty. Go to `/operator/roll/references` if you want to add or rename levels (e.g., `Student`, `Professional`).
 5. **Guided setup wizard (`/operator/elections/new`):**
-   - **Step 1 — Event:** On `/operator/elections`, click **New election**, enter **Name**, **Date**, and **Scope** (`National`, `District`, or `Section`), pick an existing district/section or choose **New district…** / **New section…** and type the name (created as managed reference data on save), then click **Save and continue**.
-   - **Step 2 — Positions:** Tick any common positions (prefilled with the scope name for district/section events) or type a custom title (include the department in the title, e.g. `Treasurer, Finance`) and click **Add**, then **Continue**.
-   - **Step 3 — Requirements:** Review or adjust advisory scope, minimum license level, age range, and sex rules for each position (or use **Same as above**), then click **Save and continue**.
-   - **Step 4 — Voters:** Upload an Excel workbook (`.xlsx`) or add voters one by one with the reception form (CSV import is also available on the **Roll** tab). Check **Confirm new districts and sections** if needed, preview, and commit. Click **Continue**.
+   Each step shows a one-line intro under the stepper; the Positions, Requirements, and Voters steps also offer a **Back** link to the previous step.
+   - **Step 1 — Event:** On `/operator/elections`, click **New election**, enter **Name** and **Date**, and pick **Scope** (`National`, `District`, or `Section` — the select explains each). Pick an existing district/section, or choose **New district…** / **New section…** — the name field appears only then — and type the name (created as managed reference data on save). Click **Save and continue**.
+   - **Step 2 — Positions:** Tick the preset offices under **Common positions** (titles are prefilled with the scope name for district/section events; presets already added disappear from the list) and click **Add positions**. The **Selected positions** table lists positions in order with **Up** / **Down** / **Remove** buttons, then click **Continue**.
+   - **Step 3 — Requirements:** Each position is a collapsible card headed by its title, scope, and an **Advisory** badge — expand it to review or adjust scope, minimum license level, age range, and sex rules (or use **Same as previous**). The first position and any customized card start expanded. Click **Back** or **Save and continue**.
+   - **Step 4 — Voters:** KPI counts show Voters / Districts / Sections loaded so far. Use the **Excel import** or **Add one voter** tab. For Excel: download the template, choose the `.xlsx` in the drop zone (both checkboxes now explain themselves — tick **Confirm new districts and sections** when the workbook has unknown districts/sections), click **Preview workbook**, then commit. CSV import is also available on the **Roll** tab. Click **Back**, **Skip for now**, or **Continue**.
      - Roll columns: `first_name,middle_name,last_name,license_number,birth_date,sex,district,section,license_level`. `birth_date` must be `YYYY-MM-DD`, `sex` must be `M` or `F`, and license numbers must be unique.
-   - **Step 5 — Enrollment:** Click **Start enrollment** to display the universal QR code and voter URL. Voters enroll on their phones now (see Section 6). Only enrolled voters with an active device count toward `R` (the registered-voter base for Stage 1's two-thirds rule). Click **Continue** when ready.
+   - **Step 5 — Enrollment:** Click **Start enrollment** to display the universal QR code and voter URL. Voters enroll on their phones now (see Section 5). Only enrolled voters with an active device count toward `R` (the registered-voter base for Stage 1's two-thirds rule). Click **Continue** when ready.
    - **Step 6 — Launch:**
      - Optionally edit **Stage 1 name** (default `Nomination`), **Stage 2 name** (default `Election`), and **Duration of each stage** (`10–3600` s), then click **Save**.
      - Keys import automatically: because `EVOTE_KEY_DIR` points at `/tmp/evote-manual/keys`, the server reads `election.pub`, `signing.pub` and `backup.recipient` itself — no pasting needed. The paste forms remain as a fallback if the directory is not mounted.
-     - Verify the **Readiness** checklist is clear (every item links to where it is fixed; nominees are confirmed on the console before each position starts).
-     - Enter a **Reason to open** and click **Open voting** (this closes enrollment, freezes `R` and the roll, and opens the **Console**).
+     - Verify the **Readiness** checklist is clear (every item links to where it is fixed; nominees are confirmed on the console before each position starts). While any item is missing, **Open voting** stays disabled and the page says "Complete every readiness item above before opening voting."
+     - Click **Open voting** once the checklist is clear (this closes enrollment, freezes `R` and the roll, and opens the **Console**).
 
 ---
 
-## 6. Voter Walkthrough (Separate Browser Profiles)
+## 5. Voter Walkthrough (Separate Browser Profiles)
 
 Each voter needs their **own cookie jar** — the voter session cookie is `HttpOnly; SameSite=Strict`. On one Mac, use a different Chrome profile or an Incognito window per voter (right-click the dock icon → **New Incognito Window**, or `Cmd+Shift+N`).
 
@@ -150,21 +122,22 @@ Each voter needs their **own cookie jar** — the voter session cookie is `HttpO
 5. **Vote (`/vote` → `/vote/ballot`):**
    - On `/vote`, check the live notice (position title, stage name such as `Stage 1: Nomination`, who may vote, and countdown) and click **Open the ballot**.
    - Select a nominee (the card highlights with a 3px border and `✓ Selected`) or **Abstain**, click **Review my choice**, then **Yes, submit my ballot** (or **No, go back and change**).
-   - Verify the receipt shows an **Inclusion code**, **Participation stamp**, and QR code. Keep it — you will check it later.
+   - Verify the receipt shows an **Inclusion code** and **Participation stamp**. Keep it — you will check it later.
    - Click **I am finished** (or wait for auto-lock) and confirm the receipt clears.
    - Unlock again and revisit `/vote/ballot` to verify double-voting is blocked.
 
 ---
 
-## 7. Live Console, Close, Reconcile, Tally & Publish
+## 6. Live Console, Close, Reconcile, Tally & Publish
 
-1. **Start session:** From `/operator/elections/{id}/console`, click **Start** on a position. On **Confirm nominees**, add nominees from the roll pool or add an outside nominee on the fly, confirm the duration, and click **Confirm nominees and start**.
-2. **Verify secrecy on console:** `/operator/elections/{id}/console` shows **turnout only** — never candidate counts while voting is open.
-3. **Close session:** Click **Close now** (or let the timer expire).
-4. **Reconciliation:** Open the session's **Reconciliation** page and click **Run again** — expect `r1=pass; r2=pass; r3=pass; r4=pass`.
-5. **Tally:** Open the session's **Tally** page, enter a wrong passphrase first to verify refusal, then enter the `keygen` passphrase and click **Count the ballots**.
-6. **Publish:** Enter a typed reason and click **Publish**.
-7. **Verify public views & audit:**
+1. **Console before opening:** While the election is still `draft`/`registration`, `/operator/elections/{id}/console` shows a **Continue setup** callout pointing at the first incomplete step. There are no Start buttons and no start-up warning yet — both appear only once voting opens.
+2. **Start session:** From the console, click **Start** on a position in the **Ready to start** group (blocked rows show a disabled Start plus one shared reason line, e.g. "Start is unavailable: start-up checks incomplete."). Positions are grouped as **Ready to start**, **Needs nominees**, **In progress / closed**, and **Published**; each row shows its state badge, `Registered voters: N · Nominees: M`, and a warning link to Nominees when the count is 0. On **Confirm nominees**, add nominees from the roll pool or add an outside nominee on the fly, confirm the duration, and click **Confirm nominees and start**.
+3. **Verify secrecy on console:** while a session runs, the console shows **turnout only** — never candidate counts while voting is open. The session panel shows the position title, stage, a live countdown, and "N of R registered voters have taken part" with a progress bar.
+4. **Close session:** Click **Close now** (or let the timer expire).
+5. **Reconciliation:** Open the session's **Reconciliation** page and click **Run again** — expect `r1=pass; r2=pass; r3=pass; r4=pass`.
+6. **Tally:** Open the session's **Tally** page, enter a wrong passphrase first to verify refusal, then enter the `keygen` passphrase and click **Count the ballots**.
+7. **Publish:** Enter a typed reason and click **Publish**.
+8. **Verify public views & audit:**
    - `/display` (venue projector screen): shows the published winner.
    - `/results`: shows published results.
    - `/results/{session_id}/check`: verify an inclusion code or participation stamp from a voter receipt.
@@ -174,12 +147,12 @@ Optional extras worth trying:
 
 - **Single nominee:** a position with only one nominee can be settled without a session via **elect-unopposed** on the position page.
 - **Printed tally sheet:** `/operator/elections/{id}/print` produces a paper tally sheet.
-- **Restart mid-session:** `Ctrl-C` the server container and start it again (Section 4) — voters see a paused state; the operator resumes or closes from the console.
+- **Restart mid-session:** `Ctrl-C` the script and run `./scripts/manual.sh` again — voters see a paused state; the operator resumes or closes from the console.
 - **Backup/restore:** `server backup-keygen <dir>` adds a backup key to an existing key set; backups land in `EVOTE_BACKUP_DIR`. Restore usage: `server restore --from <backup.tar.age> --key-dir <dir> --data-dir <dir>` (run offline, not while the server is up).
 
 ---
 
-## 8. Automated Watchable Demo (alternative to manual clicking)
+## 7. Automated Watchable Demo (alternative to manual clicking)
 
 To watch the whole flow automatically in your local Chrome:
 
@@ -196,13 +169,13 @@ Optional environment variables:
 
 ---
 
-## 9. Troubleshooting
+## 8. Troubleshooting
 
-- **`/health` does not answer / connection refused:** the `docker run` from Section 4 is not running or exited — check its terminal output.
+- **`/health` does not answer / connection refused:** `./scripts/manual.sh` is not running or exited — check its terminal output.
 - **`docker: command not found` / image missing:** install Docker Desktop or OrbStack. If `evote-e2e-runtime` is missing, run `docker build --target e2e-runtime -t evote-e2e-runtime:latest .`; `evote-rust-tools` is rebuilt automatically by `./scripts/in-rust-container.sh`.
-- **`/tally` rejects the passphrase:** it is the one typed during `keygen` in Section 3.2 (min 12 chars) and is never stored — if lost, re-run `keygen` into a fresh `EVOTE_KEY_DIR`.
-- **Startup demands a backup override:** `EVOTE_BACKUP_DIR` was not set or is empty; either set it or type the override reason on `/operator/startup`.
+- **First run skipped setup / no operator login works:** `/tmp/evote-manual/.bootstrapped` already exists from an earlier run — the script intentionally skips `operator-init` and `keygen`. For a clean slate, `Ctrl-C` the script, `rm -rf /tmp/evote-manual` (or your `EVOTE_MANUAL_DIR`), and run it again.
+- **`/tally` rejects the passphrase:** it is the `EVOTE_KEY_PASSPHRASE` value (default `test-key-passphrase-1234`) used by `keygen` on the first run and is never stored — if lost or changed, start over with a clean slate.
+- **Startup demands a backup override:** `EVOTE_BACKUP_DIR` was not set or the directory is missing/empty; the script creates it via `mkdir -p` — only an older manual run could hit this.
 - **"Too many attempts" on `/enroll`:** license/birthdate matching is rate-limited; wait and retry.
 - **Voter appears logged out / wrong voter:** each voter needs a separate profile or Incognito window; cookies do not cross profiles.
 - **Ballot submit returns 503:** the server is busy; the browser retries automatically after `Retry-After`. Normal under load, not data loss.
-- **Want a clean slate:** stop the container (`Ctrl-C`) and `rm -rf /tmp/evote-manual`, then repeat Sections 3–4.

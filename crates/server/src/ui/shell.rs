@@ -64,6 +64,8 @@ pub(crate) struct Shell<'a> {
     pub breadcrumbs: &'a [(&'a str, &'a str)],
     /// Page-level actions shown beside the title.
     pub actions: Option<Markup>,
+    /// One-shot success message shown as a toast.
+    pub flash: Option<&'a str>,
 }
 
 impl<'a> Shell<'a> {
@@ -74,7 +76,13 @@ impl<'a> Shell<'a> {
             election: None,
             breadcrumbs: &[],
             actions: None,
+            flash: None,
         }
+    }
+
+    pub(crate) fn with_flash(mut self, flash: Option<&'a str>) -> Self {
+        self.flash = flash;
+        self
     }
 }
 
@@ -120,6 +128,10 @@ pub(crate) fn operator_shell(shell: Shell<'_>, content: Markup) -> Html<String> 
                 div.page-actions { (actions) }
             }
         }
+        @if let Some(msg) = shell.flash {
+            (super::toast(msg))
+            script src="/assets/toast.js" defer {}
+        }
         (content)
     };
     web::page_with_nav(shell.title, &nav.into_string(), &body.into_string())
@@ -141,7 +153,7 @@ fn top_bar(current: Section) -> Markup {
     };
     html! {
         nav.topbar aria-label="Sections" {
-            a.topbar-brand href="/operator/elections" { span.topbar-name { "evote" } span.topbar-sub { "operator" } }
+            a.topbar-brand href="/operator/elections" { span.topbar-name { "evote" } }
             div.topbar-wide { (links) }
             details.topbar-narrow {
                 summary { "Menu" }

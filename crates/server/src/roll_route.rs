@@ -25,14 +25,31 @@ pub(crate) fn workbook_card(id: i64) -> Markup {
     ui::card(
         Some("Import an Excel workbook"),
         html! {
-            form method="post" enctype="multipart/form-data"
-                action={ "/operator/elections/" (id) "/roll/import-xlsx/preview" } {
-                label { "Workbook" input type="file" name="file" accept=".xlsx" required; }
-                (ui::checkbox("Update license matches", "update_matches", false))
-                (ui::checkbox("Confirm new districts and sections", "confirm_new_references", false))
-                (ui::button("Preview workbook", ButtonKind::Primary))
+            div.upload-step {
+                strong { "1. Download the template" }
+                p.meta { "Use the template columns so names, licenses, districts, and sections match." }
+                a.btn.btn-secondary href="/operator/roll/template.xlsx" { "Download Excel template" }
             }
-            p { a href="/operator/roll/template.xlsx" { "Download the Excel template" } }
+            div.upload-step {
+                strong { "2. Upload your workbook" }
+                form method="post" enctype="multipart/form-data"
+                    action={ "/operator/elections/" (id) "/roll/import-xlsx/preview" } {
+                    label.dropzone {
+                        span.dropzone-title { "Choose an Excel file (.xlsx)" }
+                        span.meta data-file-info { "No file chosen (.xlsx)" }
+                        input type="file" name="file" accept=".xlsx" required data-workbook-input;
+                    }
+                    div.checkbox-help {
+                        (ui::checkbox("Update license matches", "update_matches", false))
+                        p.hint { "Replace the stored details of voters whose license number is already on the roll." }
+                    }
+                    div.checkbox-help {
+                        (ui::checkbox("Confirm new districts and sections", "confirm_new_references", false))
+                        p.hint { "Required when the workbook contains districts or sections the system does not know yet." }
+                    }
+                    button.btn.btn-primary type="submit" data-preview-btn { "Preview workbook" }
+                }
+            }
         },
     )
 }

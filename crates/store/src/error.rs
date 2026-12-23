@@ -60,6 +60,8 @@ pub enum StoreError {
     AnotherElectionLive,
     #[error("an operator account already exists")]
     OperatorExists,
+    #[error("no operator account exists")]
+    OperatorMissing,
     #[error("this voter already has an active or pending device")]
     DeviceAlreadyLive,
     #[error("device not found")]

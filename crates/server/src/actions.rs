@@ -116,7 +116,6 @@ pub(crate) async fn start_page(
     } else {
         position.s2_seconds
     };
-    let delay = state.store.ballot_delay_max_seconds().await.unwrap_or(20);
     let stage_label = match state.store.stage_names(election_id).await {
         Ok(Some(names)) => names.label_for(stage),
         Ok(None) => return not_found(),
@@ -294,16 +293,6 @@ pub(crate) async fn start_page(
             (nominees_block)
         }
         (ui::card(Some("Start session"), html! {
-            @if seconds < delay + 30 {
-                (ui::alert(
-                    Tone::Warn,
-                    &format!(
-                        "This is short: the ballot delay can be up to {delay} seconds, \
-                         which leaves voters little time. Consider at least {} seconds.",
-                        delay + 30
-                    ),
-                ))
-            }
             form method="post" action=(here) {
                 (ui::field(Field {
                     label: &duration_label,

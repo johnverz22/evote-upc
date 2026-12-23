@@ -44,7 +44,7 @@ Enrollment is open before voting begins.
 
 After you submit:
 
-- The screen shows **Your vote was recorded**, an **Inclusion code**, a **Participation stamp**, and a QR code.
+- The screen shows **Your vote was recorded**, an **Inclusion code**, and a **Participation stamp**.
 - This receipt proves your ballot was counted without showing who you chose. Take a screenshot or write down the inclusion code if you want to check it later.
 - Tap **I am finished** (or let the screen auto-lock after one minute) so nobody else can use your phone.
 

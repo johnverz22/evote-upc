@@ -393,6 +393,194 @@ async fn editing_the_time_is_detected() {
 }
 
 #[tokio::test]
+async fn saving_the_roll_auto_picks_the_qualified_voters_of_each_position() {
+    let (_dir, store) = open_temp().await;
+    store.create_district("North").await.unwrap();
+    store.create_district("South").await.unwrap();
+    store.create_section("North", "Alpha").await.unwrap();
+    store.create_section("South", "Beta").await.unwrap();
+    store.create_license_level("Elder").await.unwrap();
+    let eid = store
+        .create_election("Synod", "2026-10-01", ElectionScope::National)
+        .await
+        .unwrap();
+
+    // A women-only, elder-only position scoped to North/Alpha.
+    let pid = store
+        .create_position(
+            eid,
+            crate::PositionInput {
+                title: "Alpha Elder Women".into(),
+                scope: ElectionScope::Section {
+                    district: "North".into(),
+                    section: "Alpha".into(),
+                },
+                min_license_rank: Some(1),
+                min_age: Some(60),
+                max_age: None,
+                sex_rule: "F".into(),
+                s1_seconds: 60,
+                s2_seconds: 60,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        store.nominees(pid).await.unwrap().is_empty(),
+        "no roll yet, so no auto nominees"
+    );
+
+    let voter = |first: &str,
+                 last: &str,
+                 license: &str,
+                 birth: &str,
+                 sex: &str,
+                 district: &str,
+                 section: &str,
+                 level: Option<&str>| roll::Voter {
+        first_name: first.into(),
+        middle_name: None,
+        last_name: last.into(),
+        license_number: license.into(),
+        birth_date: birth.into(),
+        sex: sex.into(),
+        district: district.into(),
+        section: section.into(),
+        license_level: level.map(str::to_owned),
+    };
+    store
+        .commit_roll(
+            eid,
+            vec![
+                // Qualifies: elder woman in scope with a license.
+                voter(
+                    "Ada",
+                    "Alpha",
+                    "A-1",
+                    "1950-01-01",
+                    "F",
+                    "North",
+                    "Alpha",
+                    Some("Elder"),
+                ),
+                // Too young.
+                voter(
+                    "Young",
+                    "Alpha",
+                    "A-2",
+                    "1990-01-01",
+                    "F",
+                    "North",
+                    "Alpha",
+                    Some("Elder"),
+                ),
+                // Wrong sex.
+                voter(
+                    "Man",
+                    "Alpha",
+                    "A-3",
+                    "1950-01-01",
+                    "M",
+                    "North",
+                    "Alpha",
+                    Some("Elder"),
+                ),
+                // Out of scope.
+                voter(
+                    "Bee",
+                    "Beta",
+                    "B-1",
+                    "1950-01-01",
+                    "F",
+                    "South",
+                    "Beta",
+                    Some("Elder"),
+                ),
+            ],
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let nominees = store.nominees(pid).await.unwrap();
+    assert_eq!(nominees.len(), 1);
+    assert_eq!(nominees[0].display_name, "Ada Alpha");
+    assert!(nominees[0].qualified);
+    assert_eq!(audit_count(&store, "auto_nominees_synced").await, 1);
+    store.mark_position_ready(pid).await.unwrap();
+
+    // The operator removes the auto nominee; later saves do not add her back.
+    store.remove_nominee(nominees[0].id).await.unwrap();
+    store
+        .add_roll_voter(
+            eid,
+            voter(
+                "Cyd",
+                "Alpha",
+                "A-4",
+                "1950-01-01",
+                "F",
+                "North",
+                "Alpha",
+                Some("Elder"),
+            ),
+        )
+        .await
+        .unwrap();
+    let names: Vec<String> = store
+        .nominees(pid)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.display_name)
+        .collect();
+    assert_eq!(names, ["Cyd Alpha"]);
+
+    // A manual exception nominee is never touched by the sync.
+    let beth = store
+        .find_voter_by_license(eid, "A-2")
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .add_roll_nominee(pid, beth.id, Some("Board waiver"))
+        .await
+        .unwrap();
+    store
+        .update_position(
+            pid,
+            crate::PositionInput {
+                title: "Alpha Elder Women".into(),
+                scope: ElectionScope::Section {
+                    district: "North".into(),
+                    section: "Alpha".into(),
+                },
+                min_license_rank: Some(1),
+                min_age: Some(30),
+                max_age: None,
+                sex_rule: "any".into(),
+                s1_seconds: 60,
+                s2_seconds: 60,
+            },
+        )
+        .await
+        .unwrap();
+    let names: Vec<String> = store
+        .nominees(pid)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.display_name)
+        .collect();
+    // Young Alpha now qualifies and is auto-picked; the manual exception row
+    // stays exactly once; the removed Ada stays out.
+    assert!(names.contains(&"Young Alpha".to_owned()));
+    assert_eq!(names.iter().filter(|n| *n == "Young Alpha").count(), 1);
+    assert!(!names.contains(&"Ada Alpha".to_owned()));
+}
+
+#[tokio::test]
 async fn main_db_has_every_planned_table() {
     let (dir, _store) = open_temp().await;
     let mut conn = raw(dir.path(), MAIN_DB).await;
@@ -408,6 +596,7 @@ async fn main_db_has_every_planned_table() {
         [
             "approvals",
             "audit_log",
+            "auto_nominee_opt_outs",
             "devices",
             "districts",
             "elections",
@@ -518,7 +707,6 @@ async fn settings_have_defaults() {
         settings,
         [
             ("approve_enrollments".to_owned(), "false".to_owned()),
-            ("ballot_delay_max_seconds".to_owned(), "20".to_owned()),
             ("s1_default_seconds".to_owned(), "60".to_owned()),
             ("s2_default_seconds".to_owned(), "60".to_owned()),
         ]
@@ -543,6 +731,40 @@ async fn first_operator_is_created_once_with_an_audit_entry() {
     assert_eq!(created.len(), 1);
     assert!(!created[0].detail.contains("argon2"));
     assert_eq!(store.verify_audit_chain().await.unwrap(), entries.len());
+}
+
+#[tokio::test]
+async fn reset_operator_replaces_the_credentials_and_audits_it() {
+    let (_dir, store) = open_temp().await;
+    store
+        .create_operator("admin", "$argon2id$old")
+        .await
+        .unwrap();
+
+    store
+        .reset_operator("operator", "$argon2id$new")
+        .await
+        .unwrap();
+    let operator = store.operator().await.unwrap().unwrap();
+    assert_eq!(operator.username, "operator");
+    assert_eq!(operator.password_hash, "$argon2id$new");
+
+    let entries = store.audit_entries().await.unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.action == "operator_reset")
+            .count(),
+        1
+    );
+    assert_eq!(store.verify_audit_chain().await.unwrap(), entries.len());
+
+    // A fresh store has no account to reset.
+    let (_dir2, empty) = open_temp().await;
+    assert!(matches!(
+        empty.reset_operator("admin", "$argon2id$x").await,
+        Err(crate::StoreError::OperatorMissing)
+    ));
 }
 
 #[tokio::test]
@@ -1288,7 +1510,6 @@ async fn admin_settings_validate_range_and_audit() {
     assert_eq!(defaults.s1_default_seconds, 60);
     assert_eq!(defaults.s2_default_seconds, 60);
     assert!(!defaults.approve_enrollments);
-    assert_eq!(defaults.ballot_delay_max_seconds, 20);
 
     // Out-of-range durations refused.
     assert!(matches!(
@@ -1297,7 +1518,6 @@ async fn admin_settings_validate_range_and_audit() {
                 s1_default_seconds: 9,
                 s2_default_seconds: 60,
                 approve_enrollments: false,
-                ballot_delay_max_seconds: 20,
             })
             .await,
         Err(crate::StoreError::InvalidPositionRule(_))
@@ -1308,38 +1528,20 @@ async fn admin_settings_validate_range_and_audit() {
                 s1_default_seconds: 60,
                 s2_default_seconds: 3601,
                 approve_enrollments: false,
-                ballot_delay_max_seconds: 20,
             })
             .await,
         Err(crate::StoreError::InvalidPositionRule(_))
     ));
-    // The ballot delay is whole seconds from 0 to 20.
-    for bad in [-1, 21] {
-        assert!(matches!(
-            store
-                .update_admin_settings(crate::AdminSettings {
-                    s1_default_seconds: 60,
-                    s2_default_seconds: 60,
-                    approve_enrollments: false,
-                    ballot_delay_max_seconds: bad,
-                })
-                .await,
-            Err(crate::StoreError::InvalidPositionRule(_))
-        ));
-    }
 
     store
         .update_admin_settings(crate::AdminSettings {
             s1_default_seconds: 120,
             s2_default_seconds: 90,
             approve_enrollments: true,
-            ballot_delay_max_seconds: 0,
         })
         .await
         .unwrap();
     let updated = store.admin_settings().await.unwrap();
-    assert_eq!(updated.ballot_delay_max_seconds, 0);
-    assert_eq!(store.ballot_delay_max_seconds().await.unwrap(), 0);
     assert_eq!(updated.s1_default_seconds, 120);
     assert_eq!(updated.s2_default_seconds, 90);
     assert!(updated.approve_enrollments);
@@ -1348,7 +1550,7 @@ async fn admin_settings_validate_range_and_audit() {
         .iter()
         .find(|e| e.action == "settings_updated")
         .unwrap();
-    assert!(audited.detail.contains("ballot_delay_max_seconds=0"));
+    assert!(audited.detail.contains("s1_default_seconds=120"));
 }
 
 #[tokio::test]
@@ -2446,7 +2648,7 @@ async fn voter_address_setting_is_validated_stored_cleared_and_audited() {
 }
 
 #[tokio::test]
-async fn enrolling_a_new_device_voids_the_previous_one() {
+async fn a_live_device_blocks_reenrollment_until_the_operator_revokes_it() {
     let (_dir, store) = open_temp().await;
     store.create_district("North").await.unwrap();
     store.create_section("North", "One").await.unwrap();
@@ -2469,6 +2671,20 @@ async fn enrolling_a_new_device_voids_the_previous_one() {
         .enroll_device(eid, vid, "tok-1", "pin-1", "Phone A", vec![])
         .await
         .unwrap();
+    let err = store
+        .enroll_device(eid, vid, "tok-2", "pin-2", "Phone B", vec![])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::DeviceAlreadyLive));
+
+    let list = store.list_enrollments(eid).await.unwrap();
+    assert_eq!(list.rows.len(), 1);
+    assert_eq!(list.rows[0].status, "active");
+
+    store
+        .revoke_device(list.rows[0].device_id, "Lost phone")
+        .await
+        .unwrap();
     store
         .enroll_device(eid, vid, "tok-2", "pin-2", "Phone B", vec![])
         .await
@@ -2479,12 +2695,59 @@ async fn enrolling_a_new_device_voids_the_previous_one() {
     let first = list.rows.iter().find(|d| d.label == "Phone A").unwrap();
     let second = list.rows.iter().find(|d| d.label == "Phone B").unwrap();
     assert_eq!(first.status, "revoked");
-    assert_eq!(
-        first.revoked_reason.as_deref(),
-        Some("Replaced by new device enrollment")
-    );
+    assert_eq!(first.revoked_reason.as_deref(), Some("Lost phone"));
     assert_eq!(second.status, "active");
     assert_eq!(audit_count(&store, "device_revoked").await, 1);
     assert_eq!(audit_count(&store, "device_enrolled").await, 2);
     assert!(store.verify_audit_chain().await.unwrap() >= 3);
+}
+
+#[tokio::test]
+async fn setup_progress_counts_each_wizard_step() {
+    let (_dir, store) = open_temp().await;
+    store.create_district("North").await.unwrap();
+    store.create_section("North", "One").await.unwrap();
+    let eid = store
+        .create_election("Synod", "2026-10-01", ElectionScope::National)
+        .await
+        .unwrap();
+
+    let progress = store.setup_progress().await.unwrap();
+    assert_eq!(
+        progress,
+        vec![SetupProgress {
+            election_id: eid,
+            positions: 0,
+            voters: 0,
+            enrolled: 0,
+        }]
+    );
+
+    store
+        .create_position(
+            eid,
+            crate::PositionInput {
+                title: "President".into(),
+                scope: ElectionScope::National,
+                min_license_rank: None,
+                min_age: None,
+                max_age: None,
+                sex_rule: "any".into(),
+                s1_seconds: 60,
+                s2_seconds: 60,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .commit_roll(eid, vec![test_voter(1), test_voter(2)], false, false)
+        .await
+        .unwrap();
+    store.start_registration(eid).await.unwrap();
+    enroll_voters(&store, eid, &["L-0001"]).await;
+
+    let progress = store.setup_progress().await.unwrap();
+    assert_eq!(progress[0].positions, 1);
+    assert_eq!(progress[0].voters, 2);
+    assert_eq!(progress[0].enrolled, 1);
 }

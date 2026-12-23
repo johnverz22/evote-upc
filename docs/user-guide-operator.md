@@ -9,7 +9,7 @@ This guide covers setting up an election, enrolling voters, running live voting 
    - Verify the displayed UTC time and click **Time is correct** (required once after every server start).
    - Confirm backup media is ready (or enter a typed override reason if running without `EVOTE_BACKUP_DIR`).
 3. Optional global configuration:
-   - **Settings** (`/operator/settings`): set default Stage 1 and Stage 2 durations (`10–3600` seconds), random ballot delay (`0–20` seconds), **Voter address** (the URL encoded in the enrollment QR code), and **Require operator approval for enrollments**.
+   - **Settings** (`/operator/settings`): set default Stage 1 and Stage 2 durations (`10–3600` seconds), **Voter address** (the URL encoded in the enrollment QR code), and **Require operator approval for enrollments**.
    - **Audit log** (`/operator/audit`): inspect the hash-chained audit trail and download `chain.json`.
    - **Districts, sections and license levels** (`/operator/roll/references`, linked from **Roll**): `Local`, `General`, and `Ordained` license levels are preloaded automatically when the list is empty; add, rename, or reorder levels as needed.
 
@@ -21,12 +21,11 @@ Click **Elections** in the top bar, then **New election** (`/operator/elections/
 Enter the election **Name**, **Date**, and **Scope** (`National`, `District`, or `Section`, plus District/Section names as needed), then click **Save and continue**.
 
 ### Step 2: Positions
-- Tick any **Common positions** offered for the event's scope. For district and section events, titles are prefilled with the scope name (editable).
-- To add another position, type its **Position title** (include any department in the title, e.g., `Treasurer, Finance`) and click **Add**.
-- Use **Up**, **Down**, and **Remove** to adjust the running order, then click **Continue**.
+- Tick the preset **Common positions** offered for the event's scope (district/section titles are prefilled with the scope name). Presets already added are removed from the list.
+- Click **Add positions**, use **Up**, **Down**, and **Remove** to adjust the running order, then click **Continue**.
 
 ### Step 3: Requirements
-Review or edit the optional, advisory nominee requirements for each position: **Scope**, **Minimum license level**, **Minimum age**, **Maximum age**, and **Sex**. Use **Same as above** to copy the previous card's rules, then click **Save and continue**.
+Review or edit the optional, advisory nominee requirements for each position: **Scope**, **Minimum license level**, **Minimum age**, **Maximum age**, and **Sex**. Use **Same as previous** to copy the previous card's rules, then click **Save and continue**.
 
 ### Step 4: Voters
 - Upload an Excel workbook (`.xlsx`) via **Preview workbook** → **Commit valid rows atomically** (a template is linked on the card), or add individual voters with **Add one voter**.
@@ -45,11 +44,11 @@ Review or edit the optional, advisory nominee requirements for each position: **
 2. **Session plan:** Review the running order and **Registered so far** (`R`) per position. `R` counts only voters in the position's scope who have an active enrolled device when voting opens.
 3. **Keys:** Import `election.pub` (with optional `election.fingerprint`), `signing.pub`, and `backup.recipient`.
 4. **Readiness:** Confirm the checklist is empty (each remaining item links directly to where it is fixed). Note that nominees are confirmed on the console before each position starts.
-5. Enter a **Reason to open** and click **Open voting**. This closes enrollment, freezes `R` and the roll, and takes you to the **Console**.
+5. Click **Open voting** once the checklist is clear. This closes enrollment, freezes `R` and the roll, and takes you to the **Console**.
 
 ## 3. Running Voting on the Console
 
-Inside an open election, the election tab bar gives access to **Console**, **Positions**, **Roll**, **Registration**, **Corrections**, **Results**, and **Print**.
+Inside an open election, the election tab bar gives access to **Console**, **Positions**, **Roll**, **Enrollment**, **Corrections**, **Results**, and **Print**.
 
 1. **Start a position:** On **Console**, click **Start** next to a position.
 2. **Confirm nominees:** Add nominees from the eligible roll pool or add an outside person with a typed reason, confirm the session duration, and click **Confirm nominees and start**.

@@ -26,8 +26,10 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::keys::KeyLoadError;
+use crate::results::PublicResult;
 use crate::tally::{TallyError, TallyOutcome, run_tally};
 use crate::{AppState, operator_error_response, operator_message_response, ui};
+use store::{PublishedResult, StoredTally};
 
 /// Passes only a request whose peer address is a loopback address.
 ///
@@ -65,6 +67,39 @@ where
                 .into_response())
         }
     }
+}
+
+/// The stored counts of an unpublished tally as a [`PublicResult`], so the
+/// operator page shows the same named, sorted table the public page will.
+/// `None` when the session facts or counts cannot be read.
+async fn tally_results(
+    state: &AppState,
+    election_name: &str,
+    election_id: i64,
+    session_id: i64,
+    tally: &StoredTally,
+) -> Option<PublicResult> {
+    let facts = state.store.session_facts(session_id).await.ok()?;
+    let positions = state.store.positions(election_id).await.ok()?;
+    let position = positions.iter().find(|p| p.id == facts.position_id)?;
+    let nominees = state.store.nominees(facts.position_id).await.ok()?;
+    let published = PublishedResult {
+        session_id,
+        position_id: facts.position_id,
+        election_id,
+        election_name: election_name.to_owned(),
+        position_title: position.title.clone(),
+        stage: facts.stage,
+        counts_json: tally.counts_json.clone(),
+        merkle_root: tally.merkle_root.clone(),
+        published_at: String::new(),
+        nominees: nominees
+            .into_iter()
+            .map(|n| (n.id, n.display_name))
+            .collect(),
+        winner: None,
+    };
+    PublicResult::from_published(&published)
 }
 
 fn tally_href(election_id: i64, session_id: i64) -> String {
@@ -116,11 +151,39 @@ pub(crate) async fn tally_page(
         let publish_action =
             format!("/operator/elections/{election_id}/sessions/{session_id}/publish");
         let invalid_str = tally.invalid.to_string();
+        // Names for the stored counts, so the operator sees the same table the
+        // public page will show. Falls back to the raw JSON when the session
+        // facts cannot be read.
+        let results = tally_results(&state, &election.name, election_id, session_id, &tally).await;
+        let counts_markup = match results {
+            Some(view) => {
+                let mut rows: Vec<Vec<maud::Markup>> = view
+                    .rows
+                    .iter()
+                    .map(|(name, votes)| {
+                        vec![
+                            maud::html! { (name.clone()) },
+                            maud::html! { (votes.to_string()) },
+                        ]
+                    })
+                    .collect();
+                rows.push(vec![
+                    maud::html! { "Abstain" },
+                    maud::html! { (view.abstain.to_string()) },
+                ]);
+                rows.push(vec![
+                    maud::html! { "Invalid" },
+                    maud::html! { (view.invalid.to_string()) },
+                ]);
+                maud::html! { (ui::data_table(&["Candidate", "Votes"], &rows, "No counts.")) }
+            }
+            None => maud::html! { pre { (tally.counts_json) } },
+        };
         html! {
             (ui::card(None, html! {
                 p { (badge) " This session has been tallied (" (status) ")." }
-                p { "Counts by nominee id, with abstentions and invalid ballots:" }
-                pre { (tally.counts_json) }
+                p { "Counts by candidate, most votes first:" }
+                (counts_markup)
                 (ui::definition_list(&[
                     ("Invalid ballots", html! { (invalid_str) }),
                     ("Merkle root", html! { code { (tally.merkle_root) } }),

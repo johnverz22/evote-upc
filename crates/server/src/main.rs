@@ -172,40 +172,66 @@ fn binary_hash() -> std::io::Result<String> {
 
 /// One-time offline command that creates the only operator account
 /// (docs/software-plan.md section 2.1). Run it on the host before the first start.
+/// `EVOTE_OPERATOR_USERNAME` and `EVOTE_OPERATOR_PASSWORD` skip the prompts for
+/// unattended runs; they are for invented test credentials, never real ones.
 async fn operator_init(store: &Store) -> anyhow::Result<()> {
     use std::io::Write;
 
-    print!("Operator username: ");
-    std::io::stdout().flush()?;
-    let mut username = String::new();
-    std::io::stdin().read_line(&mut username)?;
-    let password = rpassword::prompt_password(format!(
-        "Password (at least {} characters): ",
-        server::operator::MIN_PASSWORD_CHARS
-    ))?;
-    let repeat = rpassword::prompt_password("Repeat the password: ")?;
-    anyhow::ensure!(password == repeat, "the passwords do not match");
+    let username = match std::env::var("EVOTE_OPERATOR_USERNAME") {
+        Ok(username) if !username.trim().is_empty() => username,
+        _ => {
+            print!("Operator username: ");
+            std::io::stdout().flush()?;
+            let mut username = String::new();
+            std::io::stdin().read_line(&mut username)?;
+            username
+        }
+    };
+    let password = match std::env::var("EVOTE_OPERATOR_PASSWORD") {
+        Ok(password) if !password.is_empty() => password,
+        _ => {
+            let password = rpassword::prompt_password(format!(
+                "Password (at least {} characters): ",
+                server::operator::MIN_PASSWORD_CHARS
+            ))?;
+            let repeat = rpassword::prompt_password("Repeat the password: ")?;
+            anyhow::ensure!(password == repeat, "the passwords do not match");
+            password
+        }
+    };
 
     let operator = server::operator::NewOperator::generate(&username, &password)?;
     match store
         .create_operator(&operator.username, &operator.password_hash)
         .await
     {
-        Ok(_) => {}
+        Ok(_) => println!("Operator \"{}\" created.", operator.username),
         Err(store::StoreError::OperatorExists) => {
-            anyhow::bail!("an operator account already exists; nothing was changed")
+            // Re-running init overwrites the credentials; useful for the
+            // throwaway manual-test instance, audited as operator_reset.
+            store
+                .reset_operator(&operator.username, &operator.password_hash)
+                .await
+                .context("cannot reset the operator account")?;
+            println!("Operator \"{}\" credentials reset.", operator.username);
         }
         Err(error) => return Err(error).context("cannot create the operator account"),
     }
-
-    println!("Operator \"{}\" created.", operator.username);
     Ok(())
 }
 
-/// Offline command that generates the X25519 election key pair and Ed25519
-/// signing key pair, encrypting private keys with a terminal-prompted
-/// passphrase (docs/software-plan.md section 9.1).
-fn keygen(output_dir: &std::path::Path) -> anyhow::Result<()> {
+/// The key passphrase, from `EVOTE_KEY_PASSPHRASE` when set (unattended runs)
+/// or two matching terminal prompts otherwise.
+fn key_passphrase() -> anyhow::Result<String> {
+    if let Ok(passphrase) = std::env::var("EVOTE_KEY_PASSPHRASE")
+        && !passphrase.is_empty()
+    {
+        anyhow::ensure!(
+            passphrase.chars().count() >= 12,
+            "passphrase must be at least 12 characters"
+        );
+        return Ok(passphrase);
+    }
     let passphrase = rpassword::prompt_password("Key passphrase (at least 12 characters): ")?;
     anyhow::ensure!(
         passphrase.chars().count() >= 12,
@@ -213,6 +239,14 @@ fn keygen(output_dir: &std::path::Path) -> anyhow::Result<()> {
     );
     let confirm = rpassword::prompt_password("Repeat the passphrase: ")?;
     anyhow::ensure!(passphrase == confirm, "the two passphrases do not match");
+    Ok(passphrase)
+}
+
+/// Offline command that generates the X25519 election key pair and Ed25519
+/// signing key pair, encrypting private keys with a passphrase
+/// (docs/software-plan.md section 9.1).
+fn keygen(output_dir: &std::path::Path) -> anyhow::Result<()> {
+    let passphrase = key_passphrase()?;
 
     let summary = server::keys::generate_and_write_keys(output_dir, &passphrase)?;
     println!("Keys written to {}", output_dir.display());
@@ -235,13 +269,7 @@ fn keygen(output_dir: &std::path::Path) -> anyhow::Result<()> {
 /// generated before backups existed (M7 decision 6). Use the same passphrase
 /// as the other keys on the stick.
 fn backup_keygen(output_dir: &std::path::Path) -> anyhow::Result<()> {
-    let passphrase = rpassword::prompt_password("Key passphrase (at least 12 characters): ")?;
-    anyhow::ensure!(
-        passphrase.chars().count() >= 12,
-        "passphrase must be at least 12 characters"
-    );
-    let confirm = rpassword::prompt_password("Repeat the passphrase: ")?;
-    anyhow::ensure!(passphrase == confirm, "the two passphrases do not match");
+    let passphrase = key_passphrase()?;
 
     let fingerprint = server::keys::write_backup_key(output_dir, &passphrase)?;
     println!("Backup key written to {}", output_dir.display());

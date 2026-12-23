@@ -43,6 +43,16 @@ impl StartBlock {
             Self::AnotherUnfinished => "another position is unfinished",
         }
     }
+
+    fn reason_id(self) -> &'static str {
+        match self {
+            Self::ElectionNotOpen => "block-reason-election-not-open",
+            Self::ChecksIncomplete => "block-reason-checks-incomplete",
+            Self::PositionNotReady => "block-reason-position-not-ready",
+            Self::Unopposed => "block-reason-unopposed",
+            Self::AnotherUnfinished => "block-reason-another-unfinished",
+        }
+    }
 }
 
 /// The reason Start is disabled for `position`, or `None` if it could start.
@@ -107,7 +117,7 @@ fn mm_ss(milliseconds: u64) -> String {
 /// A position's state in words. A state that belongs to a stage names it with its
 /// label ("Stage 1: Nomination (open)"); the label is plain text and is escaped by
 /// the caller.
-fn state_label(state: &str, names: &StageNames) -> String {
+pub(crate) fn state_label(state: &str, names: &StageNames) -> String {
     let one = names.label_for(Stage::One);
     let two = names.label_for(Stage::Two);
     match state {
@@ -120,16 +130,17 @@ fn state_label(state: &str, names: &StageNames) -> String {
         "s2_open" => format!("{two} (open)"),
         "s2_closed" => format!("{two} (closed)"),
         "elected" => "elected".to_owned(),
+        "voided" => "voided".to_owned(),
         "vacated" => "vacated".to_owned(),
         _ => "unknown".to_owned(),
     }
 }
 
-fn state_tone(state: &str) -> Tone {
+pub(crate) fn state_tone(state: &str) -> Tone {
     match state {
         "ready" | "s2_ready" | "elected" => Tone::Success,
         "s1_open" | "s2_open" => Tone::Info,
-        "s1_closed" | "s2_closed" | "top3_review" | "vacated" => Tone::Warn,
+        "s1_closed" | "s2_closed" | "top3_review" | "vacated" | "voided" => Tone::Warn,
         _ => Tone::Info,
     }
 }
@@ -142,15 +153,16 @@ fn session_panel(
     names: &StageNames,
 ) -> Markup {
     let Some(session) = session else {
-        return ui::card(
-            Some("Active session"),
-            html! { p { "No session is running." } },
-        );
+        return html! {
+            div.card.session-idle {
+                strong { "Active session" }
+                p.meta { "No session running. Start a position below." }
+            }
+        };
     };
-    let title = titles
-        .iter()
-        .find(|p| p.id == session.position_id)
-        .map_or("", |p| p.title.as_str());
+    let pos = titles.iter().find(|p| p.id == session.position_id);
+    let title = pos.map_or("", |p| p.title.as_str());
+    let registered = pos.and_then(|p| p.registered_count).unwrap_or(0);
     let stage = if session.stage == Stage::Two.number() {
         Stage::Two
     } else {
@@ -162,7 +174,7 @@ fn session_panel(
         "paused (suspended by a restart)".to_owned()
     } else {
         match public.phase {
-            PublicPhase::Open => format!("open, time left {}", mm_ss(public.remaining_ms)),
+            PublicPhase::Open => "open".to_owned(),
             PublicPhase::Closing => "closing".to_owned(),
             PublicPhase::Paused => "paused".to_owned(),
             PublicPhase::Waiting => "starting".to_owned(),
@@ -174,12 +186,24 @@ fn session_panel(
     let resume_href = format!("{base}/sessions/{}/resume", session.id);
     let close_action = format!("{base}/sessions/{}/close", session.id);
     let extend_href = format!("{base}/sessions/{}/extend", session.id);
-    ui::card(
-        Some("Active session"),
-        html! {
-            p { strong { (title) } ", " (stage_label) }
-            p { "Status: " (status) }
-            p { "Voters who have taken part: " strong { (turnout) } }
+    let total = registered.max(turnout).max(1);
+    html! {
+        div.card.session-live {
+            div.session-live-head {
+                div {
+                    h2 { (title) }
+                    p.meta { "Stage " (stage.number()) ": " (stage_label) " · " (status) }
+                }
+                @if public.phase == PublicPhase::Open && session.suspended_at.is_none() {
+                    div.timer aria-live="polite" { (mm_ss(public.remaining_ms)) }
+                }
+            }
+            div.session-progress {
+                p { strong { (turnout) } " of " (registered.max(turnout)) " registered voters have taken part" }
+                progress.progress value=(turnout) max=(total) aria-label="Session participation" {
+                    (turnout) " of " (registered.max(turnout))
+                }
+            }
             div.actions {
                 @if session.suspended_at.is_some() {
                     (ui::link_button("Resume", &resume_href))
@@ -197,8 +221,8 @@ fn session_panel(
                     (ui::link_button("Void", &void_href))
                 }
             }
-        },
-    )
+        }
+    }
 }
 
 async fn live_data(
@@ -234,8 +258,13 @@ async fn live_data(
     let gate = controller.startup_status().await?.blocker();
     let audit = store.recent_audit(AUDIT_ROWS).await?;
 
-    let mut rows: Vec<Vec<Markup>> = Vec::with_capacity(positions.len());
-    for position in &positions {
+    let mut distinct_blocks: Vec<StartBlock> = Vec::new();
+    let mut ready_rows: Vec<Markup> = Vec::new();
+    let mut needs_nominees_rows: Vec<Markup> = Vec::new();
+    let mut active_rows: Vec<Markup> = Vec::new();
+    let mut published_rows: Vec<Markup> = Vec::new();
+
+    for (index, position) in positions.iter().enumerate() {
         let r = position
             .registered_count
             .map_or_else(|| "Fixed when voting opens".to_owned(), |r| r.to_string());
@@ -244,32 +273,37 @@ async fn live_data(
             position.id
         );
         let parsed = PositionState::parse(&position.state);
-        let mut cells = vec![
-            html! { (position.title) },
-            html! { (position.scope_label) },
-            ui::status_badge(
-                &state_label(&position.state, &names),
-                state_tone(&position.state),
-            ),
-            html! { (r) },
-            html! { (position.nominee_count) },
-        ];
-        if in_setup {
-            rows.push(cells);
-            continue;
-        }
-        let start_action = match start_block(election_open, gate, position, &positions) {
-            None => ui::link_button("Start", &format!("{base}/start")),
-            Some(StartBlock::Unopposed) if election_open => html! {
-                form method="post" action={ (base) "/elect-unopposed" } {
-                    (ui::button("Elect unopposed", ButtonKind::Primary))
+        let start_action = if in_setup {
+            html! {}
+        } else {
+            match start_block(election_open, gate, position, &positions) {
+                None => ui::link_button("Start", &format!("{base}/start")),
+                Some(StartBlock::Unopposed) if election_open => html! {
+                    form method="post" action={ (base) "/elect-unopposed" } {
+                        (ui::button("Elect unopposed", ButtonKind::Primary))
+                    }
+                },
+                Some(block) => {
+                    if !distinct_blocks.contains(&block) {
+                        distinct_blocks.push(block);
+                    }
+                    let blocking_other = if block == StartBlock::AnotherUnfinished {
+                        positions.iter().find(|other| {
+                            other.id != position.id
+                                && PositionState::parse(&other.state)
+                                    .is_some_and(election_core::session::is_unfinished)
+                        })
+                    } else {
+                        None
+                    };
+                    html! {
+                        (ui::disabled_button("Start", block.reason_id()))
+                        @if let Some(other) = blocking_other {
+                            a.meta href={ "#pos-" (other.id) } { "Blocked by " (other.title) }
+                        }
+                    }
                 }
-            },
-            Some(block) => html! {
-                button type="button" disabled { "Start" }
-                " "
-                small { (block.text()) }
-            },
+            }
         };
         let unfinished = parsed.is_some_and(election_core::session::is_unfinished);
         let can_vacate = position.state == "elected" && election_open;
@@ -308,8 +342,41 @@ async fn live_data(
                 ))
             }
         };
-        cells.push(actions);
-        rows.push(cells);
+        let row = html! {
+            div.pos-row id={ "pos-" (position.id) } {
+                div.pos-row-main {
+                    div.pos-row-head {
+                        span.pos-order { (index + 1) }
+                        strong { (position.title) }
+                        (ui::status_badge(&position.scope_label, Tone::Info))
+                        (ui::status_badge(
+                            &state_label(&position.state, &names),
+                            state_tone(&position.state),
+                        ))
+                    }
+                    p.meta {
+                        "Registered voters: " (r) " · Nominees: " (position.nominee_count)
+                        @if !in_setup && position.nominee_count == 0 {
+                            " · "
+                            span.warn-text { "Add at least one nominee: " }
+                            a href={ (base) "/nominees" } { "Nominees" }
+                        }
+                    }
+                }
+                @if !in_setup {
+                    div.pos-row-actions { (actions) }
+                }
+            }
+        };
+        if matches!(position.state.as_str(), "elected" | "voided") {
+            published_rows.push(row);
+        } else if unfinished {
+            active_rows.push(row);
+        } else if position.nominee_count == 0 {
+            needs_nominees_rows.push(row);
+        } else {
+            ready_rows.push(row);
+        }
     }
 
     let not_open_msg = format!(
@@ -326,18 +393,6 @@ async fn live_data(
             Some(("Continue setup", &href)),
         )
     });
-    let columns: &[&str] = if in_setup {
-        &["Position", "Scope", "State", "Registered voters", "Nominees"]
-    } else {
-        &[
-            "Position",
-            "Scope",
-            "State",
-            "Registered voters",
-            "Nominees",
-            "Actions",
-        ]
-    };
     let positions_href = format!("/operator/elections/{election_id}/setup/positions");
     let markup = html! {
         @if controller.clock_jump_seen() {
@@ -373,7 +428,7 @@ async fn live_data(
                     }
                 }
             }
-            @if rows.is_empty() {
+            @if positions.is_empty() {
                 (ui::empty_state(
                     ui::Icon::List,
                     "No positions yet",
@@ -381,7 +436,30 @@ async fn live_data(
                     Some(ui::link_button("Add positions", &positions_href)),
                 ))
             } @else {
-                (ui::data_table(columns, &rows, "No positions yet."))
+                @if !distinct_blocks.is_empty() {
+                    div.block-reasons {
+                        @for block in &distinct_blocks {
+                            p.meta id=(block.reason_id()) { "Start is unavailable: " (block.text()) "." }
+                        }
+                    }
+                }
+                @for (heading, group) in [
+                    ("Ready to start", &ready_rows),
+                    ("Needs nominees", &needs_nominees_rows),
+                    ("In progress / closed", &active_rows),
+                    ("Published", &published_rows),
+                ] {
+                    @if !group.is_empty() {
+                        div.pos-group {
+                            h3.pos-group-title { (heading) }
+                            div.pos-list {
+                                @for row in group {
+                                    (row)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }))
         (ui::card(Some("Recent audit events"), html! {
@@ -678,7 +756,7 @@ pub(crate) mod tests {
         assert!(!body.contains(">Start</"));
         assert!(!body.contains(">Actions</th>"));
         assert!(body.contains("Registered voters") && body.contains("Fixed when voting opens"));
-        assert!(body.contains("No session is running."));
+        assert!(body.contains("No session running. Start a position below."));
         let (status, _) = fetch(&fixture, "/operator/elections/999/console").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
@@ -690,13 +768,13 @@ pub(crate) mod tests {
         assert!(!body.contains("/setup/details"));
         assert!(body.contains("/console\" aria-current=\"page\">Console</a>"));
         // R is fixed at opening: the one voter on the roll.
-        assert!(body.contains("ready</span></td><td>1</td><td>2</td>"));
+        assert!(body.contains("Registered voters: 1 · Nominees: 2"));
         assert!(body.contains("Start-up checks incomplete"));
-        assert_eq!(body.matches("start-up checks incomplete").count(), 2);
+        assert_eq!(body.matches("start-up checks incomplete").count(), 1);
         assert!(body.contains("Elect unopposed"));
         assert!(body.contains("hx-trigger=\"every 2s\""));
         assert!(body.contains("blocks every other start"));
-        assert!(body.contains(">Registered voters</th>") && !body.contains(">R</th>"));
+        assert!(body.contains("Registered voters:") && !body.contains(">R</th>"));
 
         fixture.controller.confirm_clock("admin").await.unwrap();
         fixture
@@ -711,13 +789,13 @@ pub(crate) mod tests {
             .unwrap();
         let (_, live) = fetch(&fixture, &format!("{}/live", console(&fixture))).await;
         assert!(!live.contains("<html"));
-        assert!(live.contains("Position 0</strong>, Stage 1: Nomination"));
-        assert!(live.contains("open, time left 1:30"));
-        assert!(live.contains("Stage 1: Nomination (open)</span></td>"));
+        assert!(live.contains("Position 0</h2>") && live.contains("Nomination"));
+        assert!(live.contains("1:30") && live.contains("open"));
+        assert!(live.contains("Stage 1: Nomination (open)</span>"));
         assert!(live.contains("Close now") && live.contains(">Extend</a>"));
         assert!(live.contains("/void\">Void</a>"));
         assert!(live.contains("another position is unfinished"));
-        assert!(live.contains("Voters who have taken part: <strong>0</strong>"));
+        assert!(live.contains("<strong>0</strong> of 1 registered voters have taken part"));
 
         // The turnout count follows participation rows.
         let session = fixture.store.unfinished_session().await.unwrap().unwrap();
@@ -731,7 +809,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let (_, live) = fetch(&fixture, &format!("{}/live", console(&fixture))).await;
-        assert!(live.contains("Voters who have taken part: <strong>1</strong>"));
+        assert!(live.contains("<strong>1</strong> of 1 registered voters have taken part"));
 
         // No voter or ballot field, and no audit detail, reaches the page.
         for forbidden in [

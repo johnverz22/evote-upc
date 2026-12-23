@@ -110,7 +110,7 @@ A fast path `seedElection()` walks the guided setup wizard routes (`/operator/el
 
 ### 4.4 Time
 
-Sessions run on the server's monotonic clock, minimum 10 s. Do not fake time in the browser for server deadlines. Set durations to 10 s where the deadline matters; otherwise end sessions with **Close now**. Set `ballot_delay_max_seconds` to 0 in settings for speed, with one dedicated spec at the default to prove the delay never exceeds its max and never moves the deadline.
+Sessions run on the server's monotonic clock, minimum 10 s. Do not fake time in the browser for server deadlines. Set durations to 10 s where the deadline matters; otherwise end sessions with **Close now**.
 
 ## 5. Shared guards (applied to every spec through a fixture)
 
@@ -139,7 +139,7 @@ Priority: **P0** blocks release, **P1** important, **P2** nice to have.
 | OP-05 | P0 | CSRF | a POST without the token is rejected; with the token succeeds |
 | OP-06 | P1 | Start-up gate: confirm displayed UTC time | Start is blocked until confirmed; confirmed once per process |
 | OP-07 | P1 | Backup media missing | Start blocked; override needs a typed reason; audit entry appears; override ends on restart |
-| OP-08 | P1 | Admin settings | durations accept 10-3600 and reject outside; `ballot_delay_max_seconds` 0-20; "approve enrollments" toggle persists; each change appears in audit |
+| OP-08 | P1 | Admin settings | durations accept 10-3600 and reject outside; "approve enrollments" toggle persists; each change appears in audit |
 | OP-09 | n/a | Retired | Departments no longer exist; the department is typed into the position title |
 | OP-10 | P0 | Create election (national, district, section) | scope validation; draft to registration |
 | OP-11 | P0 | Roll import by CSV: preview then commit | counts of new/changed/unchanged/rejected correct; rejected rows show reasons; commit is atomic |
@@ -191,8 +191,8 @@ Priority: **P0** blocks release, **P1** important, **P2** nice to have.
 | VO-16 | P1 | Operator clears lockout | the voter can unlock again (cross-role) |
 | VO-17 | P1 | Operator revokes device | the voter's next request clears the cookie and goes to `/enroll`; can enroll again |
 | VO-18 | P0 | No session open | "No position is open" message; the page changes by itself when the operator starts one (SSE) |
-| VO-19 | P0 | Ballot appears after the random delay | link hidden, then shown within 0-`max` seconds; countdown never reset by the delay |
-| VO-20 | P0 | Ballot: pick, review, submit | nominee cards and Abstain listed; review shows the choice and the "cannot change" notice; submit returns a receipt with an inclusion code, participation stamp and QR |
+| VO-19 | P0 | Ballot link appears when voting opens | link shown as soon as the session is open |
+| VO-20 | P0 | Ballot: pick, review, submit | nominee cards and Abstain listed; review shows the choice and the "cannot change" notice; submit returns a receipt with an inclusion code and participation stamp |
 | VO-21 | P0 | Ballot: go back and change | returns to the choices with the previous selection kept; focus returns to it |
 | VO-22 | P0 | Ballot: nothing selected | review blocked with a clear message |
 | VO-23 | P0 | Double submit and refresh | double-tap sends one request (button disables); a retry with the same inclusion code returns the same receipt; the operator's turnout rises by exactly 1 |

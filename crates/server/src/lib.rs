@@ -704,6 +704,18 @@ async fn election_page(State(store): State<Store>) -> Response {
                 .into_response();
         }
     };
+    let progress = match store.setup_progress().await {
+        Ok(progress) => progress,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                escape_html(&error.to_string()),
+            )
+                .into_response();
+        }
+    };
+    let progress_by_id: std::collections::HashMap<i64, store::SetupProgress> =
+        progress.into_iter().map(|p| (p.election_id, p)).collect();
     let rows: Vec<Vec<maud::Markup>> = elections
         .iter()
         .map(|e| {
@@ -713,14 +725,31 @@ async fn election_page(State(store): State<Store>) -> Response {
             } else {
                 ui::Tone::Info
             };
+            let in_setup = matches!(e.status.as_str(), "draft" | "registration");
+            let (next_cell, continue_href) = if in_setup {
+                let (done, slug, label) = progress_by_id
+                    .get(&e.id)
+                    .map(setup_route::setup_progress)
+                    .unwrap_or((1, "positions", "Positions"));
+                (
+                    maud::html! {
+                        (format!("Setup {done} of 6"))
+                        div.meta { "Next: " (label) }
+                    },
+                    format!("{base}/setup/{slug}"),
+                )
+            } else {
+                (maud::html! { "—" }, format!("{base}/setup/details"))
+            };
             vec![
                 maud::html! { (e.name) },
                 maud::html! { (e.date) },
                 maud::html! { (e.scope) },
                 maud::html! { (ui::status_badge(&e.status, tone)) },
+                next_cell,
                 maud::html! {
-                    @if matches!(e.status.as_str(), "draft" | "registration") {
-                        a href={ (base) "/setup/details" } { "Continue setup" }
+                    @if in_setup {
+                        a href=(continue_href) { "Continue setup" }
                     } @else {
                         a href={ (base) "/console" } { "Console" }
                     }
@@ -740,11 +769,23 @@ async fn election_page(State(store): State<Store>) -> Response {
         .collect();
     let mut shell = ui::Shell::new("Elections", ui::Section::Elections);
     shell.actions = Some(ui::link_button("New election", "/operator/elections/new"));
-    let body = ui::data_table(
-        &["Name", "Date", "Scope", "Status", "Actions"],
-        &rows,
-        "No elections yet.",
-    );
+    let body = if elections.is_empty() {
+        ui::empty_state(
+            ui::Icon::List,
+            "No elections yet",
+            "Create an election, then work through the six setup steps.",
+            Some(ui::link_button(
+                "Create your first election",
+                "/operator/elections/new",
+            )),
+        )
+    } else {
+        ui::data_table(
+            &["Name", "Date", "Scope", "Status", "Next step", "Actions"],
+            &rows,
+            "No elections yet.",
+        )
+    };
     ui::operator_shell(shell, body).into_response()
 }
 
@@ -773,7 +814,6 @@ struct SettingsForm {
     s1_default_seconds: i64,
     s2_default_seconds: i64,
     approve_enrollments: Option<String>,
-    ballot_delay_max_seconds: i64,
     #[serde(default)]
     voter_address: String,
 }
@@ -789,7 +829,6 @@ async fn settings_page(State(store): State<Store>) -> Response {
     };
     let s1 = s.s1_default_seconds.to_string();
     let s2 = s.s2_default_seconds.to_string();
-    let delay = s.ballot_delay_max_seconds.to_string();
     let duration = |label, name, value| {
         ui::field(ui::Field {
             label,
@@ -816,17 +855,6 @@ async fn settings_page(State(store): State<Store>) -> Response {
                     s.approve_enrollments,
                 ))
                 (ui::field(ui::Field {
-                    label: "Longest random wait before a voter\u{2019}s browser asks for the ballot (s)",
-                    name: "ballot_delay_max_seconds",
-                    kind: "number",
-                    value: Some(&delay),
-                    min: Some(0),
-                    max: Some(20),
-                    required: true,
-                    hint: Some("0 to 20 seconds. Spreads the start-up burst and does not move the deadline."),
-                    ..ui::Field::default()
-                }))
-                (ui::field(ui::Field {
                     label: "Voter address for enrollment QR (optional)",
                     name: "voter_address",
                     value: voter_address.as_deref(),
@@ -840,16 +868,11 @@ async fn settings_page(State(store): State<Store>) -> Response {
     ui::operator_shell(ui::Shell::new("Settings", ui::Section::Settings), body).into_response()
 }
 
-async fn update_settings(
-    State(store): State<Store>,
-    State(controller): State<SessionController>,
-    Form(form): Form<SettingsForm>,
-) -> Response {
+async fn update_settings(State(store): State<Store>, Form(form): Form<SettingsForm>) -> Response {
     let settings = store::AdminSettings {
         s1_default_seconds: form.s1_default_seconds,
         s2_default_seconds: form.s2_default_seconds,
         approve_enrollments: form.approve_enrollments.as_deref() == Some("true"),
-        ballot_delay_max_seconds: form.ballot_delay_max_seconds,
     };
     if let Err(error) = store.update_admin_settings(settings).await {
         return operator_error_response(error, "/operator/settings");
@@ -857,15 +880,12 @@ async fn update_settings(
     if let Err(error) = store.set_voter_address(&form.voter_address).await {
         return operator_error_response(error, "/operator/settings");
     }
-    // Publish the new delay to every open page.
-    if let Err(error) = controller.refresh_ballot_delay().await {
-        return operator_error_response(error, "/operator/settings");
-    }
     Redirect::to("/operator/settings").into_response()
 }
 
 #[derive(Deserialize)]
 struct ReasonForm {
+    #[serde(default)]
     reason: String,
     /// Set by the launch step, which continues to the console.
     setup: Option<String>,
@@ -906,9 +926,13 @@ async fn open_election(
     Path(id): Path<i64>,
     Form(form): Form<ReasonForm>,
 ) -> Response {
-    let reason = match require_reason(&form.reason) {
-        Ok(r) => r,
-        Err(resp) => return resp,
+    // Opening from the launch step needs no typed reason; the audit entry
+    // records a fixed reason. A posted reason is still honoured.
+    let trimmed = form.reason.trim();
+    let reason = if trimmed.is_empty() {
+        "Opened voting"
+    } else {
+        trimmed
     };
     keys::auto_import_public_keys(&state.store, id, state.tally.key_dir.as_deref()).await;
     match state.store.open_election(id, reason).await {

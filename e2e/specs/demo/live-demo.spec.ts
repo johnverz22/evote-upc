@@ -22,7 +22,6 @@ test.describe('Live Watchable Demo', () => {
       voterCount: 20,
       nomineeCount: 3,
       s1Seconds: 120,
-      ballotDelayMaxSeconds: 0,
     });
 
     // Voters enroll on their phones first: enrollment closes when voting opens

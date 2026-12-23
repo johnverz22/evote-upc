@@ -251,12 +251,12 @@ async fn migration_0004_applies_to_a_0003_database() {
 
     Store::open(dir.path()).await.unwrap();
     let mut conn = raw(dir.path()).await;
-    let (delay,): (String,) =
+    let delay: Option<(String,)> =
         sqlx::query_as("SELECT value FROM settings WHERE key = 'ballot_delay_max_seconds'")
-            .fetch_one(&mut conn)
+            .fetch_optional(&mut conn)
             .await
             .unwrap();
-    assert_eq!(delay, "20");
+    assert!(delay.is_none());
     conn.execute("SELECT suspended_at FROM position_sessions")
         .await
         .unwrap();
@@ -335,12 +335,12 @@ async fn migration_0005_applies_to_a_0004_database_and_keeps_the_operator() {
             .await
             .unwrap();
     assert_eq!(steps, 0);
-    let (delay,): (String,) =
-        sqlx::query_as("SELECT value FROM settings WHERE key = 'ballot_delay_max_seconds'")
+    let (s1,): (String,) =
+        sqlx::query_as("SELECT value FROM settings WHERE key = 's1_default_seconds'")
             .fetch_one(&mut conn)
             .await
             .unwrap();
-    assert_eq!(delay, "20");
+    assert_eq!(s1, "60");
 
     // The username is still unique and still cannot be blank.
     assert!(
@@ -1936,7 +1936,7 @@ async fn imported_key_settings_are_write_once() {
     );
     // Other settings still change.
     assert!(
-        sqlx::query("UPDATE settings SET value = '30' WHERE key = 'ballot_delay_max_seconds'")
+        sqlx::query("UPDATE settings SET value = '120' WHERE key = 's1_default_seconds'")
             .execute(&mut conn)
             .await
             .is_ok()

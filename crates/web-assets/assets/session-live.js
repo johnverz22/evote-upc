@@ -2,7 +2,7 @@
 //
 // Server-sent events with backoff, a jittered polling fallback, a countdown
 // from performance.now() (display only: the server's monotonic deadline rules),
-// and the random ballot delay. No inline script, no eval, no markup is built
+// and showing the ballot link while voting is open. No inline script, no eval, no markup is built
 // here: text goes in with textContent and blocks are shown or hidden.
 (function () {
   "use strict";
@@ -18,7 +18,6 @@
   // building markup here.
   var resultBlock = document.getElementById("result-block");
 
-  var MAX_DELAY_SECONDS = 20;
   var current = null;
   var receivedAt = 0;
   var stream = null;
@@ -26,8 +25,6 @@
   var reconnectTimer = null;
   var pollTimer = null;
   var polling = false;
-  var revealTimer = null;
-  var armed = false;
 
   function setText(field, value) {
     var nodes = root.querySelectorAll('[data-field="' + field + '"]');
@@ -50,43 +47,12 @@
     }
   }
 
-  // A whole number of milliseconds between 0 and the setting, from the
-  // browser's secure random source.
-  function randomDelayMs(maxSeconds) {
-    var seconds = Math.max(0, Math.min(MAX_DELAY_SECONDS, Math.floor(maxSeconds) || 0));
-    if (seconds === 0) {
-      return 0;
-    }
-    var buffer = new Uint32Array(1);
-    window.crypto.getRandomValues(buffer);
-    return Math.floor((buffer[0] / 4294967296) * (seconds * 1000 + 1));
-  }
-
-  function hideBallot() {
-    window.clearTimeout(revealTimer);
-    revealTimer = null;
-    armed = false;
-    if (ballotLink) {
-      ballotLink.hidden = true;
-    }
-  }
-
-  // The wait applies once for each time voting opens. It never moves the deadline.
+  // The ballot link appears as soon as voting opens.
   function updateBallot(state) {
     if (!wantsBallot || !ballotLink) {
       return;
     }
-    if (state.phase !== "open") {
-      hideBallot();
-      return;
-    }
-    if (armed) {
-      return;
-    }
-    armed = true;
-    revealTimer = window.setTimeout(function () {
-      ballotLink.hidden = false;
-    }, randomDelayMs(state.ballot_delay_max_seconds));
+    ballotLink.hidden = state.phase !== "open";
   }
 
   function apply(state) {

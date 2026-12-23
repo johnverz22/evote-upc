@@ -65,8 +65,6 @@ pub struct PublicState {
     pub stage: Option<Stage>,
     /// Time left when the snapshot was taken; zero unless open.
     pub remaining_ms: u64,
-    /// The largest random ballot delay in seconds (decision 14).
-    pub ballot_delay_max_seconds: u32,
 }
 
 /// What the venue display and the voters' pages may say about the running
@@ -164,7 +162,6 @@ struct StateKey {
     position_id: Option<i64>,
     stage: Option<Stage>,
     deadline: u64,
-    delay: u32,
     /// The session of the latest published result, so a publish bumps the version.
     result: Option<i64>,
 }
@@ -174,7 +171,6 @@ struct State {
     last_closed: Option<(i64, Stage, Arc<PublicInfo>)>,
     version: u64,
     key: StateKey,
-    delay: u32,
     /// The latest published result, if any (M7.5).
     result: Option<Arc<PublicResult>>,
     /// Carries the version to every subscriber (SSE streams) on each change.
@@ -192,10 +188,8 @@ impl State {
                 position_id: None,
                 stage: None,
                 deadline: 0,
-                delay: DEFAULT_BALLOT_DELAY_SECONDS,
                 result: None,
             },
-            delay: DEFAULT_BALLOT_DELAY_SECONDS,
             result: None,
             changed: watch::channel(0).0,
         }
@@ -212,7 +206,6 @@ impl State {
                         position_id: Some(*position_id),
                         stage: Some(*stage),
                         deadline: 0,
-                        delay: self.delay,
                         result,
                     },
                     0,
@@ -224,7 +217,6 @@ impl State {
                     position_id: None,
                     stage: None,
                     deadline: 0,
-                    delay: self.delay,
                     result,
                 },
                 0,
@@ -249,7 +241,6 @@ impl State {
                         position_id: Some(active.position_id),
                         stage: Some(active.stage),
                         deadline,
-                        delay: self.delay,
                         result,
                     },
                     remaining,
@@ -267,15 +258,9 @@ impl State {
             position_id: key.position_id,
             stage: key.stage,
             remaining_ms,
-            ballot_delay_max_seconds: key.delay,
         }
     }
 }
-
-/// Used until the setting has been read.
-const DEFAULT_BALLOT_DELAY_SECONDS: u32 = 20;
-/// The setting's upper bound (decision 14).
-const MAX_BALLOT_DELAY_SECONDS: u32 = 20;
 
 /// The display facts of a position. A failure here must not undo a session
 /// that is already committed, so it falls back to empty text.
@@ -547,24 +532,6 @@ impl SessionController {
         Ok(())
     }
 
-    /// Reads `ballot_delay_max_seconds` and publishes it (decision 14). Call it
-    /// after the setting changes.
-    ///
-    /// # Errors
-    ///
-    /// Fails on a database error.
-    pub async fn refresh_ballot_delay(&self) -> Result<(), StoreError> {
-        let stored = self.inner.store.ballot_delay_max_seconds().await?;
-        let delay = u32::try_from(stored)
-            .unwrap_or(0)
-            .min(MAX_BALLOT_DELAY_SECONDS);
-        let now = self.now_ms();
-        let mut state = lock(&self.inner.state);
-        state.delay = delay;
-        state.refresh(now);
-        Ok(())
-    }
-
     /// The start-up checks as they stand now.
     ///
     /// # Errors
@@ -636,7 +603,6 @@ impl SessionController {
         let this = self.clone();
         detached(async move {
             let _guard = this.inner.transitions.lock().await;
-            this.refresh_ballot_delay().await?;
             this.refresh_result().await?;
             let newly_suspended = this.inner.store.suspend_all_sessions().await?;
             let record = this.inner.store.unfinished_session().await?;

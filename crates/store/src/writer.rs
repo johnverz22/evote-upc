@@ -51,6 +51,11 @@ enum Command {
         password_hash: String,
         reply: oneshot::Sender<Result<i64, StoreError>>,
     },
+    ResetOperator {
+        username: String,
+        password_hash: String,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
     AppendAudit {
         actor: String,
         action: String,
@@ -373,6 +378,22 @@ impl WriterHandle {
         let (reply, response) = oneshot::channel();
         self.tx
             .try_send(Command::CreateOperator {
+                username: username.to_owned(),
+                password_hash: password_hash.to_owned(),
+                reply,
+            })
+            .map_err(map_send_error)?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
+    }
+
+    pub(crate) async fn reset_operator(
+        &self,
+        username: &str,
+        password_hash: &str,
+    ) -> Result<(), StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::ResetOperator {
                 username: username.to_owned(),
                 password_hash: password_hash.to_owned(),
                 reply,
@@ -877,6 +898,14 @@ async fn run(mut conn: SqliteConnection, mut side: BallotSide, mut rx: mpsc::Rec
                 reply,
             } => {
                 let result = create_operator(&mut conn, &username, &password_hash).await;
+                let _ = reply.send(result);
+            }
+            Command::ResetOperator {
+                username,
+                password_hash,
+                reply,
+            } => {
+                let result = reset_operator(&mut conn, &username, &password_hash).await;
                 let _ = reply.send(result);
             }
             Command::AppendAudit {
@@ -1574,6 +1603,28 @@ async fn create_operator(
     Ok(id)
 }
 
+/// Replaces the credentials of the one operator account. Only reachable from
+/// the offline `operator-init` command; there is no in-app password reset.
+async fn reset_operator(
+    conn: &mut SqliteConnection,
+    username: &str,
+    password_hash: &str,
+) -> Result<(), StoreError> {
+    let mut tx = conn.begin().await?;
+    let updated = sqlx::query("UPDATE operator SET username = ?, password_hash = ?")
+        .bind(username.trim())
+        .bind(password_hash)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if updated == 0 {
+        return Err(StoreError::OperatorMissing);
+    }
+    append_audit_in_tx(&mut tx, "system", "operator_reset", "").await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn remove_license_level(conn: &mut SqliteConnection, name: &str) -> Result<(), StoreError> {
     let mut tx = conn.begin().await?;
     let level: Option<(i64, i64)> =
@@ -1752,6 +1803,7 @@ async fn commit_roll(
             inserted += 1;
         }
     }
+    sync_auto_nominees_tx(&mut tx, election_id).await?;
     tx.commit().await?;
     Ok((inserted, updated))
 }
@@ -2065,6 +2117,7 @@ async fn update_position(
         &format!("election_id={election_id}; position_id={position_id}; title={title}"),
     )
     .await?;
+    sync_auto_nominees_tx(&mut tx, election_id).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -2294,6 +2347,173 @@ async fn add_roll_nominee(
     Ok(id)
 }
 
+/// Recomputes the auto-picked candidates of every editable position of a
+/// draft election: each roll voter inside the position's scope who meets its
+/// nominee rules becomes a candidate (`auto = 1`), auto rows whose voter no
+/// longer qualifies are removed, and voters the operator removed stay out
+/// (`auto_nominee_opt_outs`). Manual nominees are never touched. Runs inside
+/// the caller's transaction on the setup saves that can change the answer
+/// (the roll import and the position requirements), so a draft election's
+/// candidate lists always match its roll and rules.
+async fn sync_auto_nominees_tx(
+    tx: &mut SqliteConnection,
+    election_id: i64,
+) -> Result<(), StoreError> {
+    #[derive(sqlx::FromRow)]
+    struct PosRow {
+        id: i64,
+        election_date: String,
+        scope_kind: String,
+        scope_district_id: Option<i64>,
+        scope_section_id: Option<i64>,
+        min_license_rank: Option<i64>,
+        min_age: Option<i64>,
+        max_age: Option<i64>,
+        sex_rule: String,
+    }
+    let positions: Vec<PosRow> = sqlx::query_as(
+        "SELECT p.id, e.date AS election_date,
+                p.scope_kind, p.scope_district_id, p.scope_section_id,
+                p.min_license_rank, p.min_age, p.max_age, p.sex_rule
+         FROM positions p
+         JOIN elections e ON e.id = p.election_id
+         WHERE p.election_id = ?
+           AND e.status = 'draft'
+           AND p.state IN ('draft', 'ready')
+           AND NOT EXISTS (SELECT 1 FROM position_sessions ps WHERE ps.position_id = p.id)
+         ORDER BY p.sort_order, p.id",
+    )
+    .bind(election_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if positions.is_empty() {
+        return Ok(());
+    }
+
+    let geography = load_geography(tx).await?;
+    #[derive(sqlx::FromRow)]
+    struct VoterRow {
+        id: i64,
+        first_name: String,
+        middle_name: Option<String>,
+        last_name: String,
+        birth_date: String,
+        sex: String,
+        district_id: i64,
+        section_id: i64,
+        license_rank: Option<i64>,
+    }
+    let voters: Vec<VoterRow> = sqlx::query_as(
+        "SELECT v.id, v.first_name, v.middle_name, v.last_name, v.birth_date, v.sex,
+                v.district_id, v.section_id, ll.rank AS license_rank
+         FROM voters v
+         LEFT JOIN license_levels ll ON ll.id = v.license_level_id
+         WHERE v.election_id = ?
+         ORDER BY v.id",
+    )
+    .bind(election_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    for pos in positions {
+        let pos_scope =
+            to_core_scope(&pos.scope_kind, pos.scope_district_id, pos.scope_section_id)?;
+        let election_date = crate::parse_civil_date(&pos.election_date)?;
+        let rules = crate::build_nominee_rules(
+            pos.min_license_rank,
+            pos.min_age,
+            pos.max_age,
+            &pos.sex_rule,
+        )?;
+        let mut qualified: Vec<(i64, String)> = Vec::new();
+        for voter in &voters {
+            let Ok(attrs) = crate::build_voter_attrs(
+                voter.id,
+                &voter.birth_date,
+                &voter.sex,
+                voter.district_id,
+                voter.section_id,
+                voter.license_rank,
+            ) else {
+                continue;
+            };
+            if !pos_scope.contains_voter(&attrs, &geography) {
+                continue;
+            }
+            if election_core::domain::qualify_voter(&attrs, rules, election_date).qualified {
+                qualified.push((
+                    voter.id,
+                    crate::format_voter_name(
+                        &voter.first_name,
+                        voter.middle_name.as_deref(),
+                        &voter.last_name,
+                    ),
+                ));
+            }
+        }
+        let qualified_ids: HashSet<i64> = qualified.iter().map(|(id, _)| *id).collect();
+
+        let existing: Vec<(i64, Option<i64>, i64)> =
+            sqlx::query_as("SELECT id, voter_id, auto FROM nominees WHERE position_id = ?")
+                .bind(pos.id)
+                .fetch_all(&mut *tx)
+                .await?;
+        let opted_out: HashSet<i64> = sqlx::query_as::<_, (i64,)>(
+            "SELECT voter_id FROM auto_nominee_opt_outs WHERE position_id = ?",
+        )
+        .bind(pos.id)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .map(|(id,)| id)
+        .collect();
+        let existing_voter_ids: HashSet<i64> =
+            existing.iter().filter_map(|(_, voter, _)| *voter).collect();
+
+        let mut added = 0_u32;
+        let mut removed = 0_u32;
+        for (nominee_id, voter_id, auto) in &existing {
+            if *auto == 1 && voter_id.is_some_and(|id| !qualified_ids.contains(&id)) {
+                sqlx::query("DELETE FROM nominees WHERE id = ?")
+                    .bind(nominee_id)
+                    .execute(&mut *tx)
+                    .await?;
+                removed += 1;
+            }
+        }
+        for (voter_id, name) in &qualified {
+            if existing_voter_ids.contains(voter_id) || opted_out.contains(voter_id) {
+                continue;
+            }
+            sqlx::query(
+                "INSERT INTO nominees (
+                    position_id, voter_id, display_name, outside_person,
+                    qualified, qualification_reason, auto
+                 ) VALUES (?, ?, ?, 0, 1, NULL, 1)",
+            )
+            .bind(pos.id)
+            .bind(voter_id)
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+            added += 1;
+        }
+        if added > 0 || removed > 0 {
+            append_audit_in_tx(
+                tx,
+                "operator",
+                "auto_nominees_synced",
+                &format!(
+                    "election_id={election_id}; position_id={}; added={added}; removed={removed}",
+                    pos.id
+                ),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn add_outside_nominee(
     conn: &mut SqliteConnection,
     position_id: i64,
@@ -2347,11 +2567,12 @@ async fn add_outside_nominee(
 
 async fn remove_nominee(conn: &mut SqliteConnection, nominee_id: i64) -> Result<(), StoreError> {
     let mut tx = conn.begin().await?;
-    let row: Option<(i64,)> = sqlx::query_as("SELECT position_id FROM nominees WHERE id = ?")
-        .bind(nominee_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    let Some((position_id,)) = row else {
+    let row: Option<(i64, Option<i64>)> =
+        sqlx::query_as("SELECT position_id, voter_id FROM nominees WHERE id = ?")
+            .bind(nominee_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((position_id, voter_id)) = row else {
         return Err(StoreError::InvalidReference("nominee not found".into()));
     };
     ensure_position_editable_for_nominees(&mut tx, position_id).await?;
@@ -2359,6 +2580,15 @@ async fn remove_nominee(conn: &mut SqliteConnection, nominee_id: i64) -> Result<
         .bind(nominee_id)
         .execute(&mut *tx)
         .await?;
+    if let Some(voter_id) = voter_id {
+        sqlx::query(
+            "INSERT OR IGNORE INTO auto_nominee_opt_outs (position_id, voter_id) VALUES (?, ?)",
+        )
+        .bind(position_id)
+        .bind(voter_id)
+        .execute(&mut *tx)
+        .await?;
+    }
     let (remaining,): (i64,) =
         sqlx::query_as("SELECT count(*) FROM nominees WHERE position_id = ?")
             .bind(position_id)
@@ -3391,17 +3621,8 @@ async fn update_admin_settings(
             "default stage durations must be between 10 and 3600 seconds".into(),
         ));
     }
-    if !(0..=20).contains(&settings.ballot_delay_max_seconds) {
-        return Err(StoreError::InvalidPositionRule(
-            "the ballot delay must be between 0 and 20 seconds".into(),
-        ));
-    }
     let mut tx = conn.begin().await?;
     let pairs = [
-        (
-            "ballot_delay_max_seconds",
-            settings.ballot_delay_max_seconds.to_string(),
-        ),
         (
             "s1_default_seconds",
             settings.s1_default_seconds.to_string(),
@@ -3431,11 +3652,8 @@ async fn update_admin_settings(
         "operator",
         "settings_updated",
         &format!(
-            "s1_default_seconds={}; s2_default_seconds={}; approve_enrollments={}; ballot_delay_max_seconds={}",
-            settings.s1_default_seconds,
-            settings.s2_default_seconds,
-            settings.approve_enrollments,
-            settings.ballot_delay_max_seconds
+            "s1_default_seconds={}; s2_default_seconds={}; approve_enrollments={}",
+            settings.s1_default_seconds, settings.s2_default_seconds, settings.approve_enrollments
         ),
     )
     .await?;
@@ -3728,6 +3946,10 @@ async fn remove_position(conn: &mut SqliteConnection, position_id: i64) -> Resul
         .bind(position_id)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM auto_nominee_opt_outs WHERE position_id = ?")
+        .bind(position_id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM positions WHERE id = ?")
         .bind(position_id)
         .execute(&mut *tx)
@@ -3959,6 +4181,16 @@ async fn decide_correction(
         ),
     )
     .await?;
+    if approve {
+        let voter_election: Option<(i64,)> =
+            sqlx::query_as("SELECT election_id FROM voters WHERE id = ?")
+                .bind(row.voter_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some((voter_election_id,)) = voter_election {
+            sync_auto_nominees_tx(&mut tx, voter_election_id).await?;
+        }
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -4136,27 +4368,14 @@ async fn enroll_device(
         return Err(StoreError::ElectionState);
     }
 
-    let previous_devices: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT id, label FROM devices WHERE voter_id = ? AND status IN ('active', 'pending_approval')",
+    let live_device: Option<(i64,)> = sqlx::query_as(
+        "SELECT id FROM devices WHERE voter_id = ? AND status IN ('active', 'pending_approval')",
     )
     .bind(voter_id)
-    .fetch_all(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    for (prev_id, prev_label) in previous_devices {
-        sqlx::query("UPDATE devices SET status = 'revoked', revoked_reason = ? WHERE id = ?")
-            .bind("Replaced by new device enrollment")
-            .bind(prev_id)
-            .execute(&mut *tx)
-            .await?;
-        append_audit_in_tx(
-            &mut tx,
-            "voter",
-            "device_revoked",
-            &format!(
-                "election_id={election_id}; voter_id={voter_id}; device_id={prev_id}; label={prev_label}; reason=Replaced by new device enrollment"
-            ),
-        )
-        .await?;
+    if live_device.is_some() {
+        return Err(StoreError::DeviceAlreadyLive);
     }
 
     let approve_setting: Option<(String,)> =

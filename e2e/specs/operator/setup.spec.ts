@@ -1,5 +1,3 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { test, expect } from '../../fixtures/test.js';
 import { DEFAULT_OPERATOR, EvoteServer } from '../../fixtures/server.js';
 import { badRollCsv, generateRoll, rollToCsv } from '../../fixtures/roll.js';
@@ -21,12 +19,10 @@ test.describe('Operator setup flows', () => {
     await operatorPage.goto(`${server.baseUrl}/operator/settings`);
     await operatorPage.locator('input[name="s1_default_seconds"]').fill('15');
     await operatorPage.locator('input[name="s2_default_seconds"]').fill('20');
-    await operatorPage.locator('input[name="ballot_delay_max_seconds"]').fill('2');
     await operatorPage.locator('input[name="approve_enrollments"]').check();
     await operatorPage.getByRole('button', { name: 'Save settings' }).click();
 
     await expect(operatorPage.locator('input[name="s1_default_seconds"]')).toHaveValue('15');
-    await expect(operatorPage.locator('input[name="ballot_delay_max_seconds"]')).toHaveValue('2');
     await expect(operatorPage.locator('input[name="approve_enrollments"]')).toBeChecked();
 
     // Audit log reflects settings changes
@@ -81,7 +77,7 @@ test.describe('Operator setup flows', () => {
 
     // OP-10: Create election
     await operatorPage.goto(`${server.baseUrl}/operator/elections/new`);
-    await operatorPage.getByLabel('Name').fill('2026 Assembly');
+    await operatorPage.locator('input[name="name"]').fill('2026 Assembly');
     await operatorPage.getByLabel('Date').fill('2026-12-07');
     await operatorPage.getByLabel('Scope').selectOption('national');
     await operatorPage.getByRole('button', { name: 'Save and continue' }).click();
@@ -150,31 +146,17 @@ test.describe('Operator setup flows', () => {
     await operatorPage.getByRole('button', { name: 'Start enrollment' }).click();
     await operatorPage.goto(`${server.baseUrl}/operator/elections/${electionId}/setup/launch`);
 
-    const pubKey = fs.readFileSync(path.join(server.keyDir, 'election.pub'), 'utf8').trim();
-    const fp = fs.readFileSync(path.join(server.keyDir, 'election.fingerprint'), 'utf8').trim();
-    const sigKey = fs.readFileSync(path.join(server.keyDir, 'signing.pub'), 'utf8').trim();
-
-    await operatorPage.locator('input[name="public_key_hex"]').fill(pubKey);
-    await operatorPage.locator('input[name="expected_fingerprint"]').fill(fp);
-    await operatorPage.getByRole('button', { name: 'Import public key' }).click();
+    // OP-16: Keys and backup recipient auto-import from the server key dir
+    // when the launch page loads, so the forms are replaced by badges.
     await expect(operatorPage.locator('body')).toContainText('Tally public key imported');
-
-    await operatorPage.locator(`form[action$="/signing-key"] input[name="value"]`).fill(sigKey);
-    await operatorPage.getByRole('button', { name: 'Import signing key' }).click();
-    await expect(operatorPage.locator('body')).toContainText('Signing public key imported');
-    await operatorPage.getByRole('link', { name: 'Back' }).click();
-
-    const recipient = fs.readFileSync(path.join(server.keyDir, 'backup.recipient'), 'utf8').trim();
-    await operatorPage.locator(`form[action$="/backup-recipient"] input[name="value"]`).fill(recipient);
-    await operatorPage.getByRole('button', { name: 'Import backup recipient' }).click();
-    await operatorPage.getByRole('link', { name: 'Back' }).click();
+    await expect(operatorPage.locator('body')).toContainText('Signing key imported');
+    await expect(operatorPage.locator('body')).toContainText('Backup recipient set');
 
     // Opening needs one enrolled phone (R counts enrolled voters), so one voter enrolls first.
     const phone = await createPhone();
     await new VoterPage(phone.page, server.baseUrl).enroll(voters[0], '7391');
     await operatorPage.goto(`${server.baseUrl}/operator/elections/${electionId}/setup/launch`);
 
-    await operatorPage.locator(`form[action$="/open"] input[name="reason"]`).fill('Ready to open');
     await operatorPage.getByRole('button', { name: 'Open voting' }).click();
     await expect(operatorPage.locator('body')).toContainText('open');
 

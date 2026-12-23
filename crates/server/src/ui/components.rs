@@ -351,6 +351,18 @@ pub(crate) fn callout(tone: Tone, title: &str, body: &str, action: Option<(&str,
     }
 }
 
+/// A dismissable success toast announced with `role="status"`.
+/// Works without JavaScript; `toast.js` adds click-to-dismiss and auto-hide.
+pub(crate) fn toast(message: &str) -> Markup {
+    html! {
+        div.toast.tone-ok role="status" aria-live="polite" {
+            span.toast-icon aria-hidden="true" { (icon(Icon::Check)) }
+            span.toast-text { (message) }
+            button.toast-close type="button" aria-label="Dismiss" { "×" }
+        }
+    }
+}
+
 /// One headline number with its label.
 pub(crate) fn kpi(label: &str, value: &str, hint: Option<&str>) -> Markup {
     html! {
@@ -368,14 +380,22 @@ pub(crate) fn stat_row(items: &[Markup]) -> Markup {
     html! { div.stat-row { @for item in items { (item) } } }
 }
 
+fn icon_button_class(kind: ButtonKind) -> String {
+    match kind.class() {
+        Some(kind) => format!("icon-button {kind}"),
+        None => "icon-button".to_owned(),
+    }
+}
+
 /// A button that shows only an icon: the label is for assistive technology and
 /// the tooltip.
 pub(crate) fn icon_button(label: &str, symbol: Icon, kind: ButtonKind) -> Markup {
-    let class = match kind.class() {
-        Some(kind) => format!("icon-button {kind}"),
-        None => "icon-button".to_owned(),
-    };
-    html! { button class=(class) aria-label=(label) title=(label) { (icon(symbol)) } }
+    html! { button type="button" class=(icon_button_class(kind)) aria-label=(label) title=(label) { (icon(symbol)) } }
+}
+
+/// The submit version of [`icon_button`], for icon-only form actions.
+pub(crate) fn icon_submit(label: &str, symbol: Icon, kind: ButtonKind) -> Markup {
+    html! { button type="submit" class=(icon_button_class(kind)) aria-label=(label) title=(label) { (icon(symbol)) } }
 }
 
 /// A button that cannot be used right now. `reason_id` is the id of the text
@@ -450,23 +470,17 @@ fn step_body(index: usize, step: &Step) -> Markup {
     }
 }
 
-/// A tick box with an editable text beside it.
+/// A tick box choice in a list.
 pub(crate) struct PickOption {
     pub name: String,
     pub label: String,
-    pub text_name: String,
-    pub text: String,
 }
 
 pub(crate) fn option_list(options: &[PickOption]) -> Markup {
     html! {
         div.option-list {
             @for option in options {
-                div.option {
-                    (checkbox(&option.label, &option.name, false))
-                    input name=(option.text_name) value=(option.text)
-                        aria-label={ "Title for " (option.label) };
-                }
+                div.option { (checkbox(&option.label, &option.name, false)) }
             }
         }
     }
@@ -558,11 +572,21 @@ mod tests {
     }
 
     #[test]
+    fn toast_announces_status_and_escapes_message() {
+        let t = toast("Saved <ok>").into_string();
+        assert!(t.contains("role=\"status\""));
+        assert!(t.contains("Saved &lt;ok&gt;"));
+        assert!(t.contains("toast-close"));
+    }
+
+    #[test]
     fn a_disabled_button_points_at_its_reason_and_icon_buttons_have_a_name() {
         let b = disabled_button("Start", "why").into_string();
         assert!(b.contains("disabled") && b.contains("aria-describedby=\"why\""));
         let i = icon_button("Move up", Icon::ArrowUp, ButtonKind::Secondary).into_string();
         assert!(i.contains("aria-label=\"Move up\"") && i.contains("icon-button secondary"));
+        let s = icon_submit("Move down", Icon::ArrowDown, ButtonKind::Secondary).into_string();
+        assert!(s.contains("type=\"submit\"") && s.contains("aria-label=\"Move down\""));
     }
 
     #[test]

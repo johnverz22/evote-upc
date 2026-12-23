@@ -114,7 +114,7 @@ A voter confirms their roll record on their own phone, sets a PIN, and then unlo
 **At each voting session**
 
 1. The venue display announces the position and who may vote on it, and the voting page shows a live notice.
-2. The voter unlocks with the PIN. The ballot then loads after a random 0 to 20 second delay, which spreads the start (section 15).
+2. The voter unlocks with the PIN. The ballot link appears as soon as the session is open.
 3. A voter inside the position's scope chooses a nominee or abstains, reviews the choice, and submits. Any other voter sees "not eligible for this position."
 4. The voter gets a receipt (section 8), the app locks itself, and the phone waits for the next session.
 5. After the stage is published, the voter can check that the receipt appears in the published ballot list.
@@ -164,7 +164,7 @@ The system never stores a link between a voter and their ballot, and nothing sto
 - **Decoupled writes.** The writer first appends the sealed ballot to a durable (fsync) spool, then commits the participation row and receipt stamp. A batch writer then moves spooled ballots into `ballots.db` in shuffled order, once at least 20 are waiting and always at close. The spool is deleted after commit, and the write-ahead logs are checkpointed at close.
 - **Mixing at close.** The ballot list is sorted by ballot hash, which removes insertion order before decryption, hashing and publication.
 - **No content in logs.** Application, web and database logs never include payloads or per-voter submit timing.
-- **Receipt.** After submit the voter gets an inclusion code (the random 128-bit value the browser generated; its hash is stored with the ballot) and a signed participation stamp (voter and session, no time). Together they prove the ballot was included and the voter took part. They do not reveal or prove the choice, which prevents vote selling and coercion. The receipt is shown as text and a QR and can be saved or screenshotted.
+- **Receipt.** After submit the voter gets an inclusion code (the random 128-bit value the browser generated; its hash is stored with the ballot) and a signed participation stamp (voter and session, no time). Together they prove the ballot was included and the voter took part. They do not reveal or prove the choice, which prevents vote selling and coercion. The receipt is shown as text and can be saved or screenshotted.
 - **Residual risk.** A person with root on the server during the event could serve altered pages or study write order on disk. This is reduced by the second factor and audit trail on operator actions, the absence of timestamps, shuffled batches and the offline tally key. It is not eliminated.
 
 ## 9. Record integrity and evidence
@@ -419,7 +419,7 @@ Acceptance rests on rule tests, fault and secrecy tests, and a rehearsal with re
 - **Secrecy.** Inspect both database files, the write-ahead logs, the spool, the logs and the backups for any voter-to-ballot link.
 - **Tampering.** A changed ballot, a removed ballot and an edited audit log must each fail check R3.
 - **Connectivity.** Mixed devices (iOS, Android, older browsers) stay on the Wi-Fi with no captive portal, and the camera QR opens the voting URL in the normal browser, over HTTP and over HTTPS.
-- **Enrollment.** Roll match failures and rate limits, a stale record whose correction waits for approval, PIN lockout, re-enrollment revoking the old device, a credential from another election being refused, and cookie lifetime on iOS (a real device or a clock-shifted test).
+- **Enrollment.** Roll match failures and rate limits, a stale record whose correction waits for approval, PIN lockout, re-enrollment refused while a live device exists until the operator revokes it, a credential from another election being refused, and cookie lifetime on iOS (a real device or a clock-shifted test).
 - **Load.** A burst of 1,000 simulated clients with jitter, SSE reconnects, 503 and Retry-After handling, and voters dropping out mid-ballot.
 - **Radio.** A venue RF survey, wireless backhaul stability over a full voting day, and a rehearsal with 30 to 50 real phones alongside the server load test. Repeat at a smaller real event first.
 - **Restart.** Power-cycle the server between sessions and confirm the start checks pass.

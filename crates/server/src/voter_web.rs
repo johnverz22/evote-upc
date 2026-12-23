@@ -590,7 +590,7 @@ pub(crate) async fn enroll_pin_submit(
             resp_headers,
             web::page(
                 "Already Enrolled",
-                "<h1>Already Enrolled</h1><p>This voter is already enrolled, please see the operator.</p>",
+                "<h1>Already Enrolled</h1><p>This voter already has an enrolled device. Ask the operator to revoke it before enrolling again.</p>",
             ),
         )
             .into_response(),
@@ -1044,11 +1044,10 @@ pub(crate) async fn vote_ballot_page(
          <button id=\"submit-ballot\" type=\"button\">Yes, submit my ballot</button> <button id=\"edit-choice\" type=\"button\" class=\"secondary\">No, go back and change</button></section></div>\
          <section id=\"receipt\" hidden><h2 id=\"receipt-heading\" tabindex=\"-1\">Your vote was recorded</h2><p>This receipt proves your ballot was counted. It does not show who you chose.</p>\
          <p>Inclusion code: <strong id=\"receipt-code\"></strong></p><p>Participation stamp: <strong id=\"receipt-stamp\"></strong></p>\
-         <canvas id=\"receipt-qr\" role=\"img\" aria-label=\"Receipt QR code\"></canvas>\
          <p>Take a screenshot or write down the inclusion code if you want to keep it.</p><button id=\"receipt-done\" type=\"button\">I am finished</button><p class=\"hint\">This phone locks itself after one minute.</p></section>\
          <p id=\"ballot-error\" role=\"alert\"></p></div>\
          <script src=\"/assets/nacl-fast.min.js\" defer></script><script src=\"/assets/blake2b.js\" defer></script>\
-         <script src=\"/assets/seal.js\" defer></script><script src=\"/assets/qrcodegen.js\" defer></script>\
+         <script src=\"/assets/seal.js\" defer></script>\
          <script src=\"/assets/ballot.js\" defer></script>",
         current.id,
         escape_html(&stage_label),
@@ -1853,7 +1852,6 @@ pub(crate) mod tests {
                 s1_default_seconds: 60,
                 s2_default_seconds: 60,
                 approve_enrollments: true,
-                ballot_delay_max_seconds: 20,
             })
             .await
             .unwrap();
@@ -2024,10 +2022,8 @@ pub(crate) mod tests {
         assert!(ballot_body.contains("Second"));
         assert!(ballot_body.contains("Abstain"));
         assert!(ballot_body.contains("/assets/ballot.js"));
-        assert!(ballot_body.contains("/assets/qrcodegen.js"));
         assert!(ballot_body.contains("id=\"receipt-code\""));
         assert!(ballot_body.contains("id=\"receipt-stamp\""));
-        assert!(ballot_body.contains("id=\"receipt-qr\""));
         assert!(ballot_body.contains("proves your ballot was counted"));
         assert!(ballot_body.contains("Take a screenshot or write down the inclusion code"));
         assert!(ballot_body.contains("data-session=\""));

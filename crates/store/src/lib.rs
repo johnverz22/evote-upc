@@ -55,6 +55,16 @@ pub struct ElectionSummary {
     pub has_public_key: bool,
 }
 
+/// Counts behind the setup wizard's step completion for one election, read
+/// in a single query for the elections list's next-step column.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SetupProgress {
+    pub election_id: i64,
+    pub positions: u64,
+    pub voters: u64,
+    pub enrolled: u64,
+}
+
 /// Stored operator credentials.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OperatorRecord {
@@ -165,9 +175,6 @@ pub struct AdminSettings {
     pub s1_default_seconds: i64,
     pub s2_default_seconds: i64,
     pub approve_enrollments: bool,
-    /// The longest random wait before a browser asks for its ballot, in whole
-    /// seconds, 0 to 20 (M5 decision 14).
-    pub ballot_delay_max_seconds: i64,
 }
 
 /// A roll voter record with its database ID and election ID.
@@ -361,6 +368,9 @@ pub struct NomineeRecord {
     pub qualified: bool,
     pub qualification_reason: Option<String>,
     pub exception_reason: Option<String>,
+    /// Picked automatically from the roll at a setup save; the operator can
+    /// still remove it, which records an opt-out.
+    pub auto: bool,
 }
 
 /// Public ballot metadata needed to seal a vote in the browser.
@@ -687,6 +697,31 @@ impl Store {
             .collect())
     }
 
+    /// Position, roll and enrolled-device counts for every election in one
+    /// query. The server turns these into the wizard's step progress; the
+    /// store only counts.
+    pub async fn setup_progress(&self) -> Result<Vec<SetupProgress>, StoreError> {
+        let rows: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
+            "SELECT e.id,
+                    (SELECT count(*) FROM positions p WHERE p.election_id = e.id),
+                    (SELECT count(*) FROM voters v WHERE v.election_id = e.id),
+                    (SELECT count(DISTINCT d.voter_id) FROM devices d
+                      WHERE d.election_id = e.id AND d.status = 'active')
+             FROM elections e",
+        )
+        .fetch_all(&self.main_read)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(election_id, positions, voters, enrolled)| SetupProgress {
+                election_id,
+                positions: u64::try_from(positions).unwrap_or(0),
+                voters: u64::try_from(voters).unwrap_or(0),
+                enrolled: u64::try_from(enrolled).unwrap_or(0),
+            })
+            .collect())
+    }
+
     /// Returns the one live election (`registration` or `open`) served to voters, if any.
     pub async fn voter_election(&self) -> Result<Option<ElectionSummary>, StoreError> {
         let elections = self.elections().await?;
@@ -708,6 +743,21 @@ impl Store {
         password_hash: &str,
     ) -> Result<i64, StoreError> {
         self.writer.create_operator(username, password_hash).await
+    }
+
+    /// Replaces the username and password hash of the one operator account.
+    /// Only the offline `operator-init` command calls this; there is no
+    /// in-app password reset.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::OperatorMissing`] when no operator account is stored.
+    pub async fn reset_operator(
+        &self,
+        username: &str,
+        password_hash: &str,
+    ) -> Result<(), StoreError> {
+        self.writer.reset_operator(username, password_hash).await
     }
 
     /// Reads the single operator account, if one has been initialized.
@@ -959,15 +1009,13 @@ impl Store {
     pub async fn admin_settings(&self) -> Result<AdminSettings, StoreError> {
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT key, value FROM settings
-             WHERE key IN ('s1_default_seconds', 's2_default_seconds', 'approve_enrollments',
-                           'ballot_delay_max_seconds')",
+             WHERE key IN ('s1_default_seconds', 's2_default_seconds', 'approve_enrollments')",
         )
         .fetch_all(&self.main_read)
         .await?;
         let mut s1 = 60;
         let mut s2 = 60;
         let mut approve = false;
-        let mut delay = 20;
         for (k, v) in rows {
             match k.as_str() {
                 "s1_default_seconds" => {
@@ -983,11 +1031,6 @@ impl Store {
                 "approve_enrollments" => {
                     approve = v == "true";
                 }
-                "ballot_delay_max_seconds" => {
-                    if let Ok(n) = v.parse::<i64>() {
-                        delay = n;
-                    }
-                }
                 _ => {}
             }
         }
@@ -995,7 +1038,6 @@ impl Store {
             s1_default_seconds: s1,
             s2_default_seconds: s2,
             approve_enrollments: approve,
-            ballot_delay_max_seconds: delay,
         })
     }
 
@@ -1361,10 +1403,11 @@ impl Store {
             qualified: i64,
             qualification_reason: Option<String>,
             exception_reason: Option<String>,
+            auto: i64,
         }
         let rows: Vec<NomineeRow> = sqlx::query_as(
             "SELECT id, position_id, voter_id, display_name, outside_person, qualified,
-                    qualification_reason, exception_reason
+                    qualification_reason, exception_reason, auto
              FROM nominees
              WHERE position_id = ?
              ORDER BY id",
@@ -1383,6 +1426,7 @@ impl Store {
                 qualified: r.qualified != 0,
                 qualification_reason: r.qualification_reason,
                 exception_reason: r.exception_reason,
+                auto: r.auto != 0,
             })
             .collect())
     }

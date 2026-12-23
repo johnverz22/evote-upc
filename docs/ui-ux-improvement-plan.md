@@ -9,15 +9,15 @@ This plan builds on `docs/ui-revision-plan.md` (palette, maud components, guided
 | Item | State |
 | --- | --- |
 | A1 tokens, A2 top bar, A3 election header, A4 icon / empty state / callout / kpi / disabled-button components, busy state | Done |
-| A5 flash toasts | Not started |
+| A5 flash toasts | Done (`toast` component, `Shell::with_flash`, `toast.js`, `.toast` CSS) |
 | B1 real stepper (numbered circles, connector, check / padlock shapes, hidden state text, "Step 2 of 6" below medium width) | Done, needs visual review |
-| B4 duplicate prefix ("Section Section 3") fixed in `suggested_title` with tests | Done |
-| C1 console on a draft or enrollment election: "still in setup" callout with the next step, no start-up warning, no Start column | Done, needs visual review |
-| C3 (partly): "R" renamed "Registered voters", "not fixed" now "Fixed when voting opens", rules text folded into "How starting works", real empty state for no positions | Done |
-| C3 (rest): one reason line per distinct block, grouped rows, nominee warning on the row | Not started |
-| B2, B3, B5 to B8, C2, C4, C5, D, E, F | Not started |
-
-Not yet compiled or run: the changes above were written without a Rust toolchain in the authoring environment, so run `./scripts/in-rust-container.sh ./scripts/check.sh` first.
+| B2 to B8 setup steps: intros, sticky actions, scope disclosure, preset-only positions, collapsible requirements, voter tabs/dropzone, enrollment progress, launch checklist | Done |
+| C1 to C5 console: setup callout, compact session panel, grouped position rows, shared block reasons, nominee warning, live partial | Done, needs visual review |
+| D1 elections list | Done ("Next step" column with setup progress and next wizard step; real empty state) |
+| D2/D3 positions management | Partly (compact table, icon reorder, collapsible edit; no htmx reorder, drag, or bulk durations yet) |
+| D4 management pages, D5 tables | Partly (operator table hover; Roll/Enrollment/Corrections/Results not reworked yet) |
+| E forms and feedback | Partly (busy/disabled states and linked reasons; field ids, choice groups, confirm dialogs, unsaved-changes warning not done) |
+| F voter-facing polish | Not started |
 
 ---
 

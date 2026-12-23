@@ -17,7 +17,6 @@ test.describe('Voter ballot & live console', () => {
         voterCount: 10,
         nomineeCount: 3,
         s1Seconds: 60,
-        ballotDelayMaxSeconds: 1, // VO-19: test small random delay
       });
 
       const phone = await createPhone();
@@ -40,7 +39,7 @@ test.describe('Voter ballot & live console', () => {
       await voter.unlock('7391');
       await expect(phone.page).toHaveURL(/\/vote$/);
 
-      // VO-19: Ballot link appears within delay (<= 2s)
+      // VO-19: Ballot link appears as soon as voting opens
       const ballotLink = phone.page.locator('a[href="/vote/ballot"]');
       await expect(ballotLink).toBeVisible({ timeout: 5_000 });
       await ballotLink.click();

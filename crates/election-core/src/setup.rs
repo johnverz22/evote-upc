@@ -234,9 +234,8 @@ pub enum ScopeLabel<'a> {
     Section(&'a str),
 }
 
-/// The title prefilled for a ticked common position. A district or section event
-/// puts the scope in front ("Section Alpha Presbyter"). The operator can edit the
-/// text before saving, so this is a suggestion and never a rule.
+/// The title a ticked common position is created with. A district or section
+/// event puts the scope in front ("Section Alpha Presbyter").
 #[must_use]
 pub fn suggested_title(scope: ScopeLabel<'_>, common_title: &str) -> String {
     let (prefix, name) = match scope {
@@ -258,7 +257,10 @@ pub fn suggested_title(scope: ScopeLabel<'_>, common_title: &str) -> String {
 /// Prefixing it again would read "Section Section 3".
 fn names_its_own_kind(name: &str, kind: &str) -> bool {
     let mut words = name.split_whitespace();
-    words.next().is_some_and(|first| first.eq_ignore_ascii_case(kind)) && words.next().is_some()
+    words
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case(kind))
+        && words.next().is_some()
 }
 
 /// Longest stage name, in characters. The error text in [`StageNameError`] repeats

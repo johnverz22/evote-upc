@@ -172,12 +172,11 @@ pub fn state_json(snapshot: &LiveSnapshot) -> String {
     let result = visible_result(snapshot).map_or_else(|| "null".to_owned(), result_json);
     format!(
         "{{\"version\":{},\"phase\":\"{}\",\"election\":{election},\"position_title\":{title},\
-         \"scope\":{scope},\"stage\":{stage},\"stage_label\":{stage_label},\"remaining_ms\":{},\"ballot_delay_max_seconds\":{},\
+         \"scope\":{scope},\"stage\":{stage},\"stage_label\":{stage_label},\"remaining_ms\":{},\
          \"result\":{result}}}",
         state.version,
         phase_name(state.phase),
         state.remaining_ms,
-        state.ballot_delay_max_seconds,
     )
 }
 
@@ -254,7 +253,7 @@ pub(crate) async fn events(State(state): State<AppState>) -> Response {
 /// Every phase is rendered and only the current one is shown, so the script
 /// only toggles blocks and sets text; it never builds markup. With
 /// `ballot_link` the block also holds the link to the ballot, hidden until the
-/// script's random delay has passed (decision 14).
+/// session is open.
 #[must_use]
 pub fn live_block(snapshot: &LiveSnapshot, ballot_link: bool) -> String {
     let phase = phase_name(snapshot.state.phase);
@@ -394,7 +393,7 @@ mod tests {
         let mut stream = response.into_body().into_data_stream();
         let first = next_event(&mut stream).await;
         let waiting = "{\"version\":0,\"phase\":\"waiting\",\"election\":null,\"position_title\":null,\
-                       \"scope\":null,\"stage\":null,\"stage_label\":null,\"remaining_ms\":0,\"ballot_delay_max_seconds\":20,\"result\":null}";
+                       \"scope\":null,\"stage\":null,\"stage_label\":null,\"remaining_ms\":0,\"result\":null}";
         assert_eq!(first, waiting);
 
         let (status, polled) = fetch(&f, "/session/state").await;
@@ -415,7 +414,7 @@ mod tests {
         assert_eq!(pushed, polled);
         let open = "{\"version\":1,\"phase\":\"open\",\"election\":\"Test\",\"position_title\":\"Position 0\",\
                     \"scope\":\"All registered voters\",\"stage\":1,\"stage_label\":\"Stage 1: Nomination\",\"remaining_ms\":59000,\
-                    \"ballot_delay_max_seconds\":20,\"result\":null}";
+                    \"result\":null}";
         // The payload is an exact allow-list: nothing else (no R, turnout,
         // nominees or voter data) can be in it.
         assert_eq!(pushed, open);
@@ -557,53 +556,6 @@ mod tests {
             assert!(receiver.has_changed().unwrap());
             assert_eq!(*receiver.borrow_and_update(), 1);
         }
-    }
-
-    #[tokio::test]
-    async fn the_ballot_delay_setting_is_validated_audited_and_pushed() {
-        let f = fixture(true).await;
-        let (status, page) = fetch(&f, "/operator/settings").await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(page.contains("name=\"ballot_delay_max_seconds\""));
-        assert!(page.contains("min=\"0\" max=\"20\" value=\"20\""));
-
-        let mut stream = connect(&f).await.into_body().into_data_stream();
-        assert!(next_event(&mut stream).await.contains("\"version\":0"));
-
-        let form = |delay: &str| {
-            format!("s1_default_seconds=60&s2_default_seconds=60&ballot_delay_max_seconds={delay}")
-        };
-        for bad in ["21", "-1"] {
-            let (status, ..) = f.post("/operator/settings", &form(bad)).await;
-            assert_ne!(status, StatusCode::SEE_OTHER, "{bad}");
-        }
-        assert_eq!(f.store.ballot_delay_max_seconds().await.unwrap(), 20);
-
-        let (status, ..) = f.post("/operator/settings", &form("5")).await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(f.store.ballot_delay_max_seconds().await.unwrap(), 5);
-        let event = next_event(&mut stream).await;
-        assert!(event.contains("\"version\":1"), "{event}");
-        assert!(event.contains("\"ballot_delay_max_seconds\":5"), "{event}");
-        let audited = f
-            .store
-            .recent_audit(5)
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|e| e.action == "settings_updated")
-            .unwrap();
-        assert!(audited.detail.contains("ballot_delay_max_seconds=5"));
-
-        // Zero is allowed: no wait at all.
-        let (status, ..) = f.post("/operator/settings", &form("0")).await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
-        assert!(
-            fetch(&f, "/session/state")
-                .await
-                .1
-                .contains("\"ballot_delay_max_seconds\":0")
-        );
     }
 
     #[tokio::test]

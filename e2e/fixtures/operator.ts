@@ -9,7 +9,6 @@ export interface SeedOptions {
   nomineeCount?: number;
   s1Seconds?: number;
   s2Seconds?: number;
-  ballotDelayMaxSeconds?: number;
   approveEnrollments?: boolean;
   /** Opens voting at the end of seeding. Off by default: enroll phones first, then call openElectionNow. */
   openElection?: boolean;
@@ -84,7 +83,6 @@ export async function seedElection(
     nomineeCount = 3,
     s1Seconds = 10,
     s2Seconds = 10,
-    ballotDelayMaxSeconds = 0,
     approveEnrollments = false,
     openElection = false,
     confirmStartup = true,
@@ -103,7 +101,6 @@ export async function seedElection(
   const settingsForm: Record<string, string> = {
     s1_default_seconds: String(s1Seconds),
     s2_default_seconds: String(s2Seconds),
-    ballot_delay_max_seconds: String(ballotDelayMaxSeconds),
   };
   if (approveEnrollments) {
     settingsForm.approve_enrollments = 'true';
@@ -131,7 +128,7 @@ export async function seedElection(
     baseUrl,
     `/operator/elections/${electionId}/setup/positions`,
     csrf,
-    { custom: 'President' }
+    { preset0: 'true' }
   );
   expect([200, 302, 303]).toContain(pRes.status());
 
