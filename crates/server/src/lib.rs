@@ -363,14 +363,6 @@ fn router(state: AppState) -> Router {
             get(setup_route::sections_partial),
         )
         .route(
-            "/operator/elections/{id}/roll/import-preview",
-            post(import_preview),
-        )
-        .route(
-            "/operator/elections/{id}/roll/import-commit",
-            post(import_commit),
-        )
-        .route(
             "/operator/elections/{id}/roll/import-xlsx/preview",
             post(import_excel_preview),
         )
@@ -504,13 +496,6 @@ struct ReceptionInput {
     license_level: String,
     /// The wizard step to return to.
     setup: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ImportInput {
-    csv: String,
-    update_matches: Option<String>,
-    confirm_new_references: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -756,12 +741,13 @@ async fn election_page(State(store): State<Store>) -> Response {
                     " | " a href={ (base) "/positions" } { "Positions" }
                     " | " a href={ (base) "/corrections" } { "Corrections" }
                     @if e.status == "open" {
-                        (ui::reason_form(
-                            &format!("{base}/close"),
-                            "Reason to close",
-                            "Close election",
-                            ui::ButtonKind::Danger,
-                        ))
+                        details.inline-confirm {
+                            summary { "Close election" }
+                            p { "Voting will end, and no more sessions can start." }
+                            form method="post" action={ (base) "/close" } {
+                                (ui::button("Confirm close", ui::ButtonKind::Danger))
+                            }
+                        }
                     }
                 },
             ]
@@ -843,6 +829,15 @@ async fn settings_page(State(store): State<Store>) -> Response {
         })
     };
     let body = maud::html! {
+        (ui::card(Some("Operations"), maud::html! {
+            div.actions {
+                (ui::link_button("Start-up checks", "/operator/startup"))
+                " "
+                (ui::link_button("Reference data", "/operator/roll/references"))
+                " "
+                (ui::link_button("Audit log", "/operator/audit"))
+            }
+        }))
         form method="post" action="/operator/settings" {
             (ui::card(Some("Default durations"), ui::form_grid(maud::html! {
                 (duration("Stage 1 default duration (s)", "s1_default_seconds", &s1))
@@ -944,16 +939,8 @@ async fn open_election(
     }
 }
 
-async fn close_election(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-    Form(form): Form<ReasonForm>,
-) -> Response {
-    let reason = match require_reason(&form.reason) {
-        Ok(r) => r,
-        Err(resp) => return resp,
-    };
-    match state.store.close_election(id, reason).await {
+async fn close_election(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.store.close_election(id, "closed by operator").await {
         Ok(()) => Redirect::to("/operator/elections").into_response(),
         Err(error) => operator_error_response(error, "/operator/elections"),
     }
@@ -962,16 +949,11 @@ async fn close_election(
 async fn approve_correction(
     State(state): State<AppState>,
     Path((election_id, correction_id)): Path<(i64, i64)>,
-    Form(form): Form<ReasonForm>,
 ) -> Response {
     let next = format!("/operator/elections/{election_id}/corrections");
-    let reason = match require_reason(&form.reason) {
-        Ok(r) => r,
-        Err(resp) => return resp,
-    };
     match state
         .store
-        .decide_correction(correction_id, true, reason)
+        .decide_correction(correction_id, true, "approved by operator")
         .await
     {
         Ok(()) => Redirect::to(&next).into_response(),
@@ -982,16 +964,11 @@ async fn approve_correction(
 async fn reject_correction(
     State(state): State<AppState>,
     Path((election_id, correction_id)): Path<(i64, i64)>,
-    Form(form): Form<ReasonForm>,
 ) -> Response {
     let next = format!("/operator/elections/{election_id}/corrections");
-    let reason = match require_reason(&form.reason) {
-        Ok(r) => r,
-        Err(resp) => return resp,
-    };
     match state
         .store
-        .decide_correction(correction_id, false, reason)
+        .decide_correction(correction_id, false, "rejected by operator")
         .await
     {
         Ok(()) => Redirect::to(&next).into_response(),
@@ -1310,7 +1287,6 @@ struct RollNomineeForm {
 struct OutsideNomineeForm {
     name: String,
     note: Option<String>,
-    exception_reason: String,
     next: Option<String>,
 }
 
@@ -1348,13 +1324,14 @@ async fn add_outside_nominee(
     Form(form): Form<OutsideNomineeForm>,
 ) -> Response {
     let back = nominee_back(election_id, position_id, form.next.as_deref());
+    let reason = form
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|note| !note.is_empty())
+        .unwrap_or("outside nominee added");
     match store
-        .add_outside_nominee(
-            position_id,
-            &form.name,
-            form.note.as_deref(),
-            &form.exception_reason,
-        )
+        .add_outside_nominee(position_id, &form.name, form.note.as_deref(), reason)
         .await
     {
         Ok(_) => Redirect::to(&back).into_response(),
@@ -1382,15 +1359,6 @@ async fn mark_position_ready(
     match store.mark_position_ready(position_id).await {
         Ok(()) => Redirect::to(&back).into_response(),
         Err(error) => operator_error_response(error, &back),
-    }
-}
-
-impl ImportInput {
-    fn update_matches(&self) -> bool {
-        self.update_matches.as_deref() == Some("true")
-    }
-    fn confirm_new_references(&self) -> bool {
-        self.confirm_new_references.as_deref() == Some("true")
     }
 }
 
@@ -1557,31 +1525,6 @@ fn roll_back(id: i64) -> String {
     format!("/operator/elections/{id}/roll")
 }
 
-/// Parses the CSV and classifies its rows against the current roll.
-async fn csv_preview(
-    store: &Store,
-    id: i64,
-    input: &ImportInput,
-) -> Result<Vec<roll::PreviewRow>, Response> {
-    let back = roll_back(id);
-    let rows = roll::read_csv(&input.csv).map_err(|error| {
-        operator_message_response(
-            StatusCode::BAD_REQUEST,
-            &format!("CSV could not be read: {error:?}"),
-            &back,
-        )
-    })?;
-    classify_rows(
-        store,
-        id,
-        rows,
-        input.update_matches(),
-        input.confirm_new_references(),
-    )
-    .await
-    .map_err(|error| operator_message_response(StatusCode::BAD_REQUEST, &error, &back))
-}
-
 /// Parses the workbook upload and classifies its rows.
 async fn workbook_preview(
     store: &Store,
@@ -1603,50 +1546,6 @@ async fn workbook_preview(
         .await
         .map_err(|error| operator_message_response(StatusCode::BAD_REQUEST, &error, &back))?;
     Ok((preview, update_matches, confirm_new_references))
-}
-
-async fn import_preview(
-    State(store): State<Store>,
-    Path(id): Path<i64>,
-    Form(input): Form<ImportInput>,
-) -> Response {
-    let election = match positions_route::election(&store, id).await {
-        Ok(election) => election,
-        Err(response) => return response,
-    };
-    let preview = match csv_preview(&store, id, &input).await {
-        Ok(preview) => preview,
-        Err(response) => return response,
-    };
-    let commit = maud::html! {
-        form method="post" action={ "/operator/elections/" (id) "/roll/import-commit" } {
-            textarea name="csv" hidden { (input.csv) }
-            input type="hidden" name="update_matches" value=(input.update_matches());
-            input type="hidden" name="confirm_new_references"
-                value=(input.confirm_new_references());
-            (ui::button("Commit valid rows atomically", ui::ButtonKind::Primary))
-        }
-    };
-    roll_route::preview_page(&election, &preview, commit)
-}
-
-async fn import_commit(
-    State(store): State<Store>,
-    Path(id): Path<i64>,
-    Form(input): Form<ImportInput>,
-) -> Response {
-    let preview = match csv_preview(&store, id, &input).await {
-        Ok(preview) => preview,
-        Err(response) => return response,
-    };
-    commit_preview(
-        &store,
-        id,
-        preview,
-        input.update_matches(),
-        input.confirm_new_references(),
-    )
-    .await
 }
 
 async fn import_excel_preview(

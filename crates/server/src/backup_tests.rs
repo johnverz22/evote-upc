@@ -94,22 +94,6 @@ async fn tally(voted: &VotedSession) {
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
 }
 
-/// The publish POST as the operator, with a typed reason.
-async fn publish_post(voted: &VotedSession) {
-    let (cookies, token) = voted.operator_login().await;
-    let response = voted
-        .post_form(
-            &format!(
-                "/operator/elections/{}/sessions/{}/publish",
-                voted.election, voted.session_id
-            ),
-            &cookies,
-            format!("csrf={token}&reason=counts%20match"),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::SEE_OTHER);
-}
-
 /// The vacate POST as the operator, with a typed reason.
 async fn vacate_post(voted: &VotedSession) {
     let (cookies, token) = voted.operator_login().await;
@@ -205,7 +189,6 @@ async fn a_publish_and_a_vacancy_each_write_one_more_backup() {
     check_latest_backup(&voted, backup_dir.path(), 1).await;
 
     tally(&voted).await;
-    publish_post(&voted).await;
     check_latest_backup(&voted, backup_dir.path(), 2).await;
 
     vacate_post(&voted).await;

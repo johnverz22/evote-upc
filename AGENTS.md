@@ -40,7 +40,7 @@ Read the relevant sections before changing behavior. If the documents are unclea
 - Issue a receipt only after the spool entry and participation row are durable.
 - Stage 1 win: `3 * N >= 2 * R` in integer arithmetic, with `R` fixed at election opening. `R` counts only roll voters in the position's scope who enrolled an active device; enrollment closes at open, and opening is refused with no enrolled voter or any enrollment pending approval.
 - Only one position session is open at a time. Deadlines use the server's monotonic clock.
-- Sensitive operator actions need a typed reason and an audit entry. Fresh TOTP is deferred (plan section 2): operators sign in with username and password only, and `require_reason` is the one place a step-up check would be added back.
+- Discarding votes, vacating a result, deciding a tie, disqualifying a top-three nominee, overriding nominee eligibility, acknowledging R4 flags, and continuing without backup media need a typed reason and an audit entry. Routine actions are still audited with fixed action wording. Fresh TOTP is deferred (plan section 2).
 - The tally private key and signing key never live on the server or in this repository.
 - Use established crates for all cryptography. Write none by hand.
 - The system must work fully offline.

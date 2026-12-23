@@ -304,7 +304,34 @@ pub(crate) async fn acknowledge(
         .acknowledge_r4(session_id, ACTOR, reason, spool)
         .await
     {
-        Ok(_) => Redirect::to(&href(election_id, session_id)).into_response(),
+        Ok(_) => {
+            if state
+                .store
+                .stored_tally(session_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|t| !t.published)
+            {
+                match crate::publish::release(
+                    &state,
+                    session_id,
+                    "released after R4 acknowledgement",
+                )
+                .await
+                {
+                    Ok(()) => return Redirect::to(&console_href(election_id)).into_response(),
+                    Err(error) => {
+                        return operator_message_response(
+                            StatusCode::CONFLICT,
+                            &error.to_string(),
+                            &href(election_id, session_id),
+                        );
+                    }
+                }
+            }
+            Redirect::to(&href(election_id, session_id)).into_response()
+        }
         Err(error) => operator_error_response(error, &href(election_id, session_id)),
     }
 }

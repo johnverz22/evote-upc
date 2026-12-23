@@ -34,6 +34,8 @@ pub struct PublicResult {
     pub rows: Vec<(String, u64)>,
     pub abstain: u64,
     pub invalid: u64,
+    /// Private operator context; never serialized into public state or markup.
+    pub registered: Option<u64>,
     /// The winner this session decided, if any.
     pub winner: Option<String>,
     /// The election's stage names, for the label shown with the stage number.
@@ -67,6 +69,7 @@ impl PublicResult {
             rows,
             abstain: counts.abstain,
             invalid: counts.invalid,
+            registered: None,
             winner: published.winner.as_ref().map(|(_, name, _)| name.clone()),
             stage_names: election_core::setup::StageNames::defaults(),
         })
@@ -166,28 +169,53 @@ pub fn result_json(result: &PublicResult) -> String {
 /// One published result as HTML. Every value is escaped; there is no script.
 #[must_use]
 pub fn result_html(result: &PublicResult) -> String {
+    let total = result.rows.iter().map(|(_, n)| n).sum::<u64>() + result.abstain + result.invalid;
+    let max = total.max(1);
     let mut out = format!(
-        "<article class=\"result\"><h2>{}</h2><p>{}</p><table class=\"result-table\">\
-         <thead><tr><th>Candidate</th><th>Votes</th></tr></thead><tbody>",
-        escape_html(&result.title),
+        "<article class=\"result\"><p class=\"eyebrow\">{}</p><h2>{}</h2>",
         escape_html(&result.stage_label()),
+        escape_html(&result.title),
     );
-    for (name, votes) in &result.rows {
+    if let Some(winner) = &result.winner {
         out.push_str(&format!(
-            "<tr><td>{}</td><td>{votes}</td></tr>",
-            escape_html(name)
+            "<p class=\"result-winner\"><span>Elected</span><strong>{}</strong></p>",
+            escape_html(winner)
+        ));
+    } else {
+        out.push_str(&format!(
+            "<p class=\"result-outcome\">{}</p>",
+            escape_html(&result.outcome_text())
+        ));
+    }
+    out.push_str("<ul class=\"result-counts\">");
+    let zero_count = result.rows.iter().filter(|(_, votes)| *votes == 0).count();
+    for (name, votes) in result.rows.iter().filter(|(_, votes)| *votes > 0) {
+        out.push_str(&format!("<li><div><strong>{}</strong><span>{votes}</span></div><meter min=\"0\" max=\"{max}\" value=\"{votes}\">{votes} of {max}</meter></li>", escape_html(name)));
+    }
+    if zero_count > 0 {
+        out.push_str(&format!(
+            "<li><details><summary>{zero_count} other nominees · 0 votes</summary><ul>"
+        ));
+        for (name, _) in result.rows.iter().filter(|(_, votes)| *votes == 0) {
+            out.push_str(&format!("<li>{}</li>", escape_html(name)));
+        }
+        out.push_str("</ul></details></li>");
+    }
+    out.push_str(&format!(
+        "</ul><p class=\"result-meta\">Abstained {} · Invalid {} · Ballots {total}</p>",
+        result.abstain, result.invalid,
+    ));
+    if let Some(registered) = result.registered.filter(|_| result.stage == Stage::One) {
+        let needed = registered.saturating_mul(2).div_ceil(3);
+        out.push_str(&format!(
+            "<p class=\"result-meta\">Needed: {needed} of {registered} registered voters</p>"
         ));
     }
     out.push_str(&format!(
-        "<tr><td>Abstained</td><td>{}</td></tr><tr><td>Invalid ballots</td><td>{}</td></tr>\
-         </tbody></table><p class=\"result-outcome\">{}</p>\
-         <p><a href=\"/results/{}/ballots\">Published ballot hashes</a> | \
+        "\
+         <p><a href=\"/results/{}/ballots\">Published ballot list</a> · \
          <a href=\"/results/{}/check\">Check a receipt</a></p></article>",
-        result.abstain,
-        result.invalid,
-        escape_html(&result.outcome_text()),
-        result.session_id,
-        result.session_id,
+        result.session_id, result.session_id,
     ));
     out
 }
@@ -257,6 +285,8 @@ pub(crate) async fn published_ballots_page(
                     &format!(
                         "<h1>Published ballot list</h1>\
                          <p>Session {session_id}: {} ballots.</p>\
+                         <p>These are SHA-256 hashes of each ballot's inclusion code (raw codes are never stored). \
+                         To check your own receipt by eye, use the <a href=\"/results\">receipt checker on the Results page</a>.</p>\
                          <p>Merkle root: <code>{root}</code></p>\
                          <table><thead><tr><th>Inclusion hash</th></tr></thead>\
                          <tbody>{rows}</tbody></table>\
@@ -428,6 +458,23 @@ pub(crate) async fn results_overview(
         Ok(names) => names.unwrap_or_default(),
         Err(error) => return operator_error_response(error, &back),
     };
+    let published_cards = match load_all(&state.store).await {
+        Ok(results) => results
+            .into_iter()
+            .filter_map(|mut result| {
+                let position = positions.iter().find(|p| p.id == result.position_id)?;
+                result.registered = position
+                    .registered_count
+                    .and_then(|r| u64::try_from(r).ok());
+                Some(result)
+            })
+            .map(|result| result_html(&result))
+            .collect::<String>(),
+        Err(error) => {
+            tracing::warn!(%error, "cannot load operator result cards");
+            String::new()
+        }
+    };
     let state_of = |position_id: i64| {
         positions
             .iter()
@@ -444,16 +491,26 @@ pub(crate) async fn results_overview(
             next_link(election_id, row, state_of(row.position_id), tie_pending),
         ]);
     }
-    let body = ui::card(
+    let body = html! {
+        @if !published_cards.is_empty() {
+            div.result-list { (maud::PreEscaped(published_cards)) }
+        }
+        (ui::card(
         None,
         ui::data_table(
             &["Position", "Stage", "Status", "Next"],
             &table_rows,
             "No sessions yet.",
         ),
-    );
+        ))
+    };
     let mut shell = ui::Shell::for_election("Results", &election, ui::Tab::Results);
-    shell.actions = Some(ui::link_button("Back to the console", &back));
+    let print = format!("/operator/elections/{election_id}/print");
+    shell.actions = Some(html! {
+        (ui::link_button("Print results", &print))
+        " "
+        (ui::link_button("Back to the console", &back))
+    });
     ui::operator_shell(shell, body).into_response()
 }
 
@@ -538,17 +595,20 @@ mod tests {
         let html = result_html(&r);
         assert!(!html.contains("<b>"));
         assert!(html.contains("A&quot;&lt;b&gt;"));
-        assert!(html.contains("Elected:"));
+        assert!(html.contains("<span>Elected</span>"));
     }
 
     #[test]
     fn a_stage_one_result_without_a_winner_says_the_top_three_go_on() {
         let r = PublicResult::from_published(&published(
-            r#"{"1":1,"2":1,"abstain":0,"invalid":0}"#,
+            r#"{"1":1,"2":1,"3":0,"abstain":0,"invalid":0}"#,
             Stage::One,
         ))
         .unwrap();
-        assert!(result_html(&r).contains("go to Stage 2: Election"));
+        let html = result_html(&r);
+        assert!(html.contains("go to Stage 2: Election"));
+        assert!(html.contains("<details>"));
+        assert!(html.contains("other nominees · 0 votes"));
         assert_eq!(result_json(&r).matches("\"winner\":null").count(), 1);
     }
 
@@ -662,8 +722,8 @@ mod tests {
 
         let (_, results, _) = public_get(&f, "/results").await;
         assert!(results.contains(&nominees[0].1));
-        assert!(results.contains(&format!("Elected: {}", nominees[0].1)));
-        assert!(results.contains("<td>3</td>"));
+        assert!(results.contains("<span>Elected</span>"));
+        assert!(results.contains("<span>3</span>"));
 
         // The position just closed is the one whose result is shown.
         let (_, state, _) = public_get(&f, "/session/state").await;
@@ -977,9 +1037,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        crate::publish::publish(&voted.store, session, "counts match")
-            .await
-            .unwrap();
 
         let response = voted.get_public(&uri).await;
         assert_eq!(response.status(), StatusCode::OK);

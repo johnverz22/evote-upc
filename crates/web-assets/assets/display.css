@@ -29,3 +29,6 @@ body { max-width: none; padding: 0; }
 html { border-top: 0; }
 button, .choice { box-shadow: none; }
 .eyebrow { color: #f1e2a8; }
+.venue-display section[data-phase="closed"] { display: none; }
+.venue-display .result-counts > li { border-bottom-color: #5a5242; }
+.venue-display .result-winner span { color: #f1e2a8; }

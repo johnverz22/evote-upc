@@ -143,7 +143,8 @@ pub(crate) async fn start_page(
         let filtered_voters: Vec<_> = voters
             .iter()
             .filter(|v| {
-                search_lower.is_empty() || v.display_name.to_lowercase().contains(&search_lower)
+                (search_lower.is_empty() || v.display_name.to_lowercase().contains(&search_lower))
+                    && !nominees.iter().any(|n| n.voter_id == Some(v.id))
             })
             .collect();
 
@@ -221,7 +222,7 @@ pub(crate) async fn start_page(
             .collect();
 
         Some(html! {
-            (ui::card(Some("Confirm nominees"), html! {
+            (ui::card(Some("Nominees"), html! {
                 @if nominees.is_empty() {
                     (ui::alert(Tone::Warn, "No nominees yet. Add at least one nominee before starting."))
                 } @else if nominees.len() == 1 {
@@ -232,8 +233,7 @@ pub(crate) async fn start_page(
                     &nominee_rows,
                     "No nominees yet.",
                 ))
-            }))
-            (ui::card(Some("Roll voters in scope"), html! {
+                h3 { "Add from roll" }
                 form method="get" action=(here) {
                     (ui::field(Field {
                         label: "Search by name",
@@ -254,19 +254,14 @@ pub(crate) async fn start_page(
                     &pool_rows,
                     "No matching roll voters in scope.",
                 ))
-            }))
-            (ui::card(Some("Add outside person"), html! {
-                form method="post" action={ (pos_base) "/nominees/outside" } {
-                    input type="hidden" name="next" value="start";
-                    (ui::field(Field { label: "Name", name: "name", required: true, ..Field::default() }))
-                    (ui::field(Field { label: "Note (optional)", name: "note", ..Field::default() }))
-                    (ui::field(Field {
-                        label: "Reason",
-                        name: "exception_reason",
-                        required: true,
-                        ..Field::default()
-                    }))
-                    (ui::button("Add outside nominee", ButtonKind::Secondary))
+                details.inline-confirm {
+                    summary { "Add outside person" }
+                    form method="post" action={ (pos_base) "/nominees/outside" } {
+                        input type="hidden" name="next" value="start";
+                        (ui::field(Field { label: "Name", name: "name", required: true, ..Field::default() }))
+                        (ui::field(Field { label: "Note (optional)", name: "note", ..Field::default() }))
+                        (ui::button("Add outside nominee", ButtonKind::Secondary))
+                    }
                 }
             }))
         })
@@ -289,9 +284,6 @@ pub(crate) async fn start_page(
     let crumbs = [("Console", back.as_str())];
     let body = html! {
         p { (stage_label) ". Voting opens at once for every unlocked voter." }
-        @if let Some(nominees_block) = confirm_nominees {
-            (nominees_block)
-        }
         (ui::card(Some("Start session"), html! {
             form method="post" action=(here) {
                 (ui::field(Field {
@@ -311,6 +303,9 @@ pub(crate) async fn start_page(
                 }
             }
         }))
+        @if let Some(nominees_block) = confirm_nominees {
+            (nominees_block)
+        }
     };
     ui::operator_shell(action_shell(&heading, &election, &crumbs), body).into_response()
 }
@@ -367,7 +362,6 @@ pub(crate) async fn close_now(
 #[derive(Deserialize)]
 pub(crate) struct ExtendForm {
     seconds: i64,
-    reason: String,
 }
 
 pub(crate) async fn extend_page(
@@ -391,7 +385,7 @@ pub(crate) async fn extend_page(
     let body = ui::card(
         None,
         html! {
-            p { "Adds time to the deadline. This needs a reason and is recorded." }
+            p { "Adds time to the deadline and is recorded." }
             form method="post" action=(here) {
                 (ui::field(Field {
                     label: &label,
@@ -403,7 +397,6 @@ pub(crate) async fn extend_page(
                     required: true,
                     ..Field::default()
                 }))
-                (ui::field(Field { label: "Reason", name: "reason", required: true, ..Field::default() }))
                 div.actions {
                     (ui::link_button("Cancel", &back))
                     " "
@@ -420,13 +413,9 @@ pub(crate) async fn extend_submit(
     Path((election_id, session_id)): Path<(i64, i64)>,
     Form(form): Form<ExtendForm>,
 ) -> Response {
-    let reason = match require_reason(&form.reason) {
-        Ok(reason) => reason,
-        Err(response) => return response,
-    };
     match state
         .controller
-        .extend(session_id, form.seconds, reason)
+        .extend(session_id, form.seconds, "operator extended session")
         .await
     {
         Ok(()) => Redirect::to(&console_href(election_id)).into_response(),
@@ -437,7 +426,6 @@ pub(crate) async fn extend_submit(
 #[derive(Deserialize)]
 pub(crate) struct ResumeForm {
     seconds: i64,
-    reason: String,
 }
 
 /// The suspended session of this election with this id, if there is one.
@@ -487,8 +475,7 @@ pub(crate) async fn resume_page(
         html! {
             p {
                 "The server restarted, so this session is paused. Resuming reopens voting for \
-                 the time below, counted from now. Voters unlock again first. This needs a reason \
-                 and is recorded."
+                the time below, counted from now. Voters unlock again first. This is recorded."
             }
             form method="post" action=(here) {
                 (ui::field(Field {
@@ -501,7 +488,6 @@ pub(crate) async fn resume_page(
                     required: true,
                     ..Field::default()
                 }))
-                (ui::field(Field { label: "Reason", name: "reason", required: true, ..Field::default() }))
                 div.actions {
                     (ui::link_button("Cancel", &back))
                     " "
@@ -518,10 +504,6 @@ pub(crate) async fn resume_submit(
     Path((election_id, session_id)): Path<(i64, i64)>,
     Form(form): Form<ResumeForm>,
 ) -> Response {
-    let reason = match require_reason(&form.reason) {
-        Ok(reason) => reason,
-        Err(response) => return response,
-    };
     match suspended_session(&state, election_id, session_id).await {
         Ok(Some(_)) => {}
         Ok(None) => return not_found(),
@@ -529,7 +511,7 @@ pub(crate) async fn resume_submit(
     }
     match state
         .controller
-        .resume(session_id, form.seconds, reason)
+        .resume(session_id, form.seconds, "operator resumed session")
         .await
     {
         Ok(()) => Redirect::to(&console_href(election_id)).into_response(),
@@ -854,35 +836,28 @@ mod tests {
         );
         assert_eq!(f.controller.public_state().remaining_ms, 60_000);
 
-        // The page asks for a reason and says nothing of TOTP.
+        // The page uses the routine action without a typed reason.
         let (status, page) = fetch(&f, &uri).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(page.contains("name=\"reason\""));
-        assert!(!page.contains("TOTP") && !page.contains("step-up"));
+        assert!(!page.contains("name=\"reason\""));
 
-        // An empty reason is refused and changes nothing.
-        let (status, ..) = f.post(&uri, "seconds=30&reason=+").await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "no reason");
-        assert_eq!(f.controller.public_state().remaining_ms, 60_000);
-        assert!(audit_details(&f, "session_extended").await.is_empty());
-
-        // A reason alone is enough, and the audit entry carries it.
-        let (status, ..) = f.post(&uri, "seconds=30&reason=slow+wifi").await;
+        let (status, ..) = f.post(&uri, "seconds=30").await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(f.controller.public_state().remaining_ms, 90_000);
         let entries = audit_details(&f, "session_extended").await;
         assert_eq!(entries.len(), 1, "one audit entry");
-        assert!(entries[0].contains("reason=slow wifi"), "{}", entries[0]);
+        assert!(
+            entries[0].contains("operator extended session"),
+            "{}",
+            entries[0]
+        );
         let extended = f.store.unfinished_session().await.unwrap().unwrap();
         assert_eq!(extended.extended_seconds, 30);
 
         // Out-of-range lengths are refused, and so is an extension at zero.
-        assert_ne!(
-            f.post(&uri, "seconds=5&reason=x").await.0,
-            StatusCode::SEE_OTHER
-        );
+        assert_ne!(f.post(&uri, "seconds=5").await.0, StatusCode::SEE_OTHER);
         f.clock.advance_ms(90_000);
-        let (status, ..) = f.post(&uri, "seconds=30&reason=late").await;
+        let (status, ..) = f.post(&uri, "seconds=30").await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(f.controller.public_state().remaining_ms, 0);
         assert_eq!(audit_details(&f, "session_extended").await.len(), 1);
@@ -1017,20 +992,16 @@ mod tests {
             f.election, started.session_id
         );
 
-        let (status, ..) = f.post(&uri, "seconds=45&reason=+++").await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(audit_details(&f, "session_resumed").await.is_empty());
-
-        let (status, location, _) = f.post(&uri, "seconds=45&reason=power+cut").await;
+        let (status, location, _) = f.post(&uri, "seconds=45").await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(location, crate::console::tests::console(&f));
         let resumed = audit_details(&f, "session_resumed").await;
         assert_eq!(resumed.len(), 1);
-        assert!(resumed[0].contains("45") && resumed[0].contains("power cut"));
+        assert!(resumed[0].contains("45") && resumed[0].contains("operator resumed session"));
         assert_eq!(state_of(&f, first).await, "s1_open");
 
         // It is running now, so there is nothing left to resume.
-        let (status, ..) = f.post(&uri, "seconds=45&reason=again").await;
+        let (status, ..) = f.post(&uri, "seconds=45").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(fetch(&f, &uri).await.0, StatusCode::NOT_FOUND);
     }

@@ -23,7 +23,7 @@ The spec covers the voting process, stage rules, data model, and the controls fo
 | Sessions | One position session open at a time; positions run in sequence |
 | Load control | Client jitter, push updates and submit back-pressure. No admission queue (section 15) |
 | Audit | Receipts and a per-session evidence package. A standalone verifier is an optional add-on |
-| Operator | One person does setup, the roll, session control, approvals and publishing, with a second factor and an audit entry on sensitive actions |
+| Operator | One person does setup, the roll, session control, approvals and result release, with an audit entry on sensitive actions |
 | Scope | An event is national, district or section. Each position is also national, district or section, and only voters inside its scope vote on it |
 | Stage 1 rule | Elected when the top nominee has 2/3 of all registered voters in the position's scope. Abstentions and non-voters stay in the base |
 | Vacancy | A vacated position becomes a new position that is voted on again |
@@ -32,11 +32,11 @@ The spec covers the voting process, stage rules, data model, and the controls fo
 
 ## 2. Roles
 
-One person, the Operator, holds every duty: setup, the roll, session control, approvals and publishing. This is a recorded exception to the usual separation of duties, so the app asks for a fresh TOTP code, a typed reason and an audit entry for every sensitive action, and the keys stay on the Operator's USB stick.
+One person, the Operator, holds every duty: setup, the roll, session control, approvals and result release. This is a recorded exception to the usual separation of duties. Keys stay on the Operator's USB stick, sensitive decisions need reasons and audit entries, and routine actions are audited with fixed wording.
 
 | Role | Count | Can | Cannot |
 | --- | --- | --- | --- |
-| Operator | 1 | Set up the election, positions and nominees; keep the license levels; load and edit the roll before opening, from an Excel or CSV file or the reception form; approve voter corrections; open the election; start, close, extend and void sessions; approve the top 3; break ties; vacate a position; publish and print results; run the server, network and backups | See choices before the tally (ballots are sealed); edit records after close; change the roll after opening except through approved corrections |
+| Operator | 1 | Set up the election, positions and nominees; keep the license levels; load and edit the roll before opening from an Excel workbook or the reception form; approve voter corrections; open the election; start, close, extend and void sessions; approve the top 3; break ties; vacate a position; review and print released results; run the server, network and backups | See choices before the tally (ballots are sealed); edit records after close; change the roll after opening except through approved corrections |
 | Voter | Many | Match the roll, confirm or correct their record, set a PIN, vote in open sessions for positions in their scope, get a receipt, check inclusion | See other votes or results before publication; revoke or re-enroll their own phone |
 | Observer | 0 or more, usually none | Read-only audit view | Change anything |
 
@@ -95,7 +95,7 @@ A position is created in Draft and becomes Ready when the Operator finalizes its
 
 **Vacancy.** During an open election the Operator can vacate an elected position, with a reason and a fresh TOTP code. The original result is kept and marked vacated. A new position linked to it is created in Ready with the same scope and rules, and is voted on like any other. The previous holder is excluded from its nominees unless the Operator allows them. A position can be vacated more than once.
 
-**Results.** Choices stay hidden during voting, and the Operator sees turnout only. When a session closes and passes reconciliation (section 10), the Operator reviews and publishes the tally. It then shows live on the Operator screen and the venue display page, and is printed after the event.
+**Results.** Choices stay hidden during voting, and the Operator sees turnout only. When a session closes and passes R1-R3 reconciliation, the tally is counted and released automatically. R4 flags require a reasoned acknowledgement, and a stage-two tie requires a signed reasoned decision. The result then shows on the Operator screen and the venue display page, and is printed after the event.
 
 ## 5. Voter journey
 
@@ -117,7 +117,7 @@ A voter confirms their roll record on their own phone, sets a PIN, and then unlo
 2. The voter unlocks with the PIN. The ballot link appears as soon as the session is open.
 3. A voter inside the position's scope chooses a nominee or abstains, reviews the choice, and submits. Any other voter sees "not eligible for this position."
 4. The voter gets a receipt (section 8), the app locks itself, and the phone waits for the next session.
-5. After the stage is published, the voter can check that the receipt appears in the published ballot list.
+5. After the result is released, the voter can check that the receipt appears in the published ballot list.
 
 **Problems**
 
@@ -142,7 +142,7 @@ A voter's login is the enrolled phone's device credential plus a PIN. Only the s
 - **Approve enrollments (optional).** When this setting is on, a new credential stays inactive until the Operator approves it. It is off by default.
 - **Weak spot.** Anyone who knows another voter's license number and birthdate could enroll first. The Operator sees an enrollment list (time, device label, status) and can revoke any entry.
 - **Cookie loss.** Private browsing, cleared site data or a browser switch loses the credential. The remedy is for the Operator to revoke the old device and let the voter enroll again. Voters are told to use one normal browser.
-- **Operator account.** One account with a strong password plus TOTP, usable only from designated devices or the admin network segment. A fresh TOTP code is required to void or vacate, extend, approve the top 3, break a tie, publish, and approve corrections.
+- **Operator account.** One account with a strong password, usable only from designated devices or the admin network segment. Fresh TOTP is deferred. Typed reasons are required only when votes are discarded, results are vacated, tie or eligibility decisions are overridden, R4 flags are acknowledged, or backup media is bypassed. Routine actions are audited with fixed wording.
 
 ## 7. Duplicate prevention
 
@@ -186,7 +186,7 @@ Every session ends with a signed evidence package, and the audit log is hash-cha
 
 ## 10. Backups, recovery and reconciliation
 
-The server keeps one copy of the data, backs it up at every session close, and checks its own counts before any tally is published.
+The server keeps one copy of the data, backs it up at every session close, and checks its own counts before any tally is released.
 
 **Backups and the cold spare**
 
@@ -199,7 +199,7 @@ The server keeps one copy of the data, backs it up at every session close, and c
 
 | Check | Rule | If it fails |
 | --- | --- | --- |
-| R1 | Participation count = ballots committed = receipts issued | The tally cannot be published. The Operator investigates, or voids and re-runs |
+| R1 | Participation count = ballots committed = receipts issued | The tally cannot run. The Operator investigates, or voids and re-runs |
 | R2 | Spool is empty and every spooled ballot is committed | Re-run the batch writer |
 | R3 | Merkle root and hash chain verify | Stop, snapshot, escalate |
 | R4 | Every participant is a roll voter inside the position's scope and had an active enrolled device | Flag for Operator review |
@@ -388,7 +388,7 @@ The main controls are sealed ballots, a device-plus-PIN login, append-only recor
 - **Election control:** move the election from Draft to Registration to Open to Closed. The roll and each position's registered-voter count freeze at Open, and enrollment closes.
 - **Reference data:** districts, sections, license levels, each with its own management page.
 - **Position manager:** create, edit and order positions, and set scope and nominee rules.
-- **Nominee manager:** roll voters with their qualification reasons, outside people, and exceptions with a typed reason.
+- **Nominee manager:** roll voters with qualification details, outside people with an optional note, and rule exceptions with a typed reason.
 - **Voter roll:** Excel or CSV import with validation, duplicate rejection and a preview, the reception form, and export.
 - **Corrections queue:** approve or reject voter-reported edits.
 - **Enrollments:** list devices, revoke a device, approve a new one (when that setting is on) and clear a lockout.

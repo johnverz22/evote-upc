@@ -19,16 +19,9 @@ pub(crate) enum Section {
     Audit,
 }
 
-const SECTIONS: [(Section, &str, &str); 5] = [
+const SECTIONS: [(Section, &str, &str); 2] = [
     (Section::Elections, "Elections", "/operator/elections"),
-    (
-        Section::References,
-        "References",
-        "/operator/roll/references",
-    ),
     (Section::Settings, "Settings", "/operator/settings"),
-    (Section::Startup, "Start-up checks", "/operator/startup"),
-    (Section::Audit, "Audit log", "/operator/audit"),
 ];
 
 /// A tab inside one election.
@@ -142,11 +135,16 @@ pub(crate) fn operator_shell(shell: Shell<'_>, content: Markup) -> Html<String> 
 /// one set, which also hides it from assistive technology. The sign-out is a
 /// plain POST form, so the CSRF middleware injects the token.
 fn top_bar(current: Section) -> Markup {
+    let active = if current == Section::Elections {
+        Section::Elections
+    } else {
+        Section::Settings
+    };
     let links = html! {
         ul {
             @for (section, label, href) in SECTIONS {
                 li {
-                    a href=(href) aria-current=[(section == current).then_some("page")] { (label) }
+                    a href=(href) aria-current=[(section == active).then_some("page")] { (label) }
                 }
             }
         }
@@ -190,18 +188,15 @@ fn election_tabs(election: ElectionNav<'_>) -> Markup {
     let tabs = [
         (Tab::Setup, "Setup", "setup/details"),
         (Tab::Console, "Console", "console"),
+        (Tab::Roll, "Voters", "roll"),
         (Tab::Positions, "Positions", "positions"),
-        (Tab::Roll, "Roll", "roll"),
-        (Tab::Registration, "Enrollment", "enrollments"),
-        (Tab::Corrections, "Corrections", "corrections"),
         (Tab::Results, "Results", "results"),
-        (Tab::Print, "Print", "print"),
     ];
     html! {
         nav.tabs aria-label="Election" {
             ul {
                 @for (tab, label, path) in tabs {
-                    @if setup || tab != Tab::Setup {
+                    @if (setup && tab == Tab::Setup) || (!setup && tab != Tab::Setup) {
                         li {
                             a href={ "/operator/elections/" (election.id) "/" (path) }
                                 aria-current=[(tab == election.current).then_some("page")] {
@@ -232,10 +227,11 @@ mod tests {
     }
 
     #[test]
-    fn the_top_bar_links_every_section_and_signs_out_with_a_post() {
+    fn the_top_bar_keeps_the_global_navigation_short_and_signs_out_with_a_post() {
         let page = operator_shell(Shell::new("T", Section::Elections), html! {}).0;
-        assert!(page.contains("href=\"/operator/roll/references\""));
-        assert!(page.contains("href=\"/operator/audit\""));
+        assert!(page.contains("href=\"/operator/elections\""));
+        assert!(page.contains("href=\"/operator/settings\""));
+        assert!(!page.contains("href=\"/operator/audit\""));
         assert!(page.contains("action=\"/operator/logout\""));
         assert!(page.contains("method=\"post\""));
     }
@@ -255,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn the_enrollment_tab_uses_the_setup_step_name() {
+    fn the_voters_tab_combines_roll_and_enrollment() {
         let tabs = election_tabs(ElectionNav {
             id: 7,
             name: "E",
@@ -264,7 +260,7 @@ mod tests {
             current: Tab::Console,
         })
         .into_string();
-        assert!(tabs.contains(">Enrollment<") && !tabs.contains("Registration"));
+        assert!(tabs.contains(">Voters<") && !tabs.contains("Registration"));
     }
 
     #[test]
@@ -279,7 +275,7 @@ mod tests {
             })
             .into_string();
             assert_eq!(tabs.contains("/operator/elections/7/setup/details"), shown);
-            assert!(tabs.contains("console\" aria-current=\"page\""));
+            assert_eq!(tabs.contains("console\" aria-current=\"page\""), !shown);
         }
     }
 }

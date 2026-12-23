@@ -1043,8 +1043,8 @@ pub(crate) async fn vote_ballot_page(
          <p class=\"notice\">After you submit, you cannot change your vote.</p>\
          <button id=\"submit-ballot\" type=\"button\">Yes, submit my ballot</button> <button id=\"edit-choice\" type=\"button\" class=\"secondary\">No, go back and change</button></section></div>\
          <section id=\"receipt\" hidden><h2 id=\"receipt-heading\" tabindex=\"-1\">Your vote was recorded</h2><p>This receipt proves your ballot was counted. It does not show who you chose.</p>\
-         <p>Inclusion code: <strong id=\"receipt-code\"></strong></p><p>Participation stamp: <strong id=\"receipt-stamp\"></strong></p>\
-         <p>Take a screenshot or write down the inclusion code if you want to keep it.</p><button id=\"receipt-done\" type=\"button\">I am finished</button><p class=\"hint\">This phone locks itself after one minute.</p></section>\
+         <p>Inclusion code: <strong id=\"receipt-code\"></strong></p><p>Receipt stamp: <strong id=\"receipt-stamp\"></strong></p>\
+         <div id=\"receipt-qr\" role=\"img\" aria-label=\"Receipt QR code\"></div><p>Save this receipt to check that your vote was counted.</p><button id=\"receipt-done\" type=\"button\">I am finished</button><p class=\"hint\">This phone locks itself after one minute.</p></section>\
          <p id=\"ballot-error\" role=\"alert\"></p></div>\
          <script src=\"/assets/nacl-fast.min.js\" defer></script><script src=\"/assets/blake2b.js\" defer></script>\
          <script src=\"/assets/seal.js\" defer></script>\
@@ -1163,14 +1163,21 @@ pub(crate) async fn vote_submit(
                 HeaderValue::from_static("application/json"),
             );
             let inclusion_code = hex::encode(code);
-            (
-                StatusCode::OK,
-                response_headers,
-                format!(
-                    "{{\"inclusion_code\":\"{inclusion_code}\",\"receipt_stamp\":\"{receipt_stamp}\"}}"
-                ),
-            )
-                .into_response()
+            let receipt_data = format!("{inclusion_code}\n{receipt_stamp}");
+            let qr_svg = qrcode::QrCode::new(receipt_data.as_bytes())
+                .ok()
+                .map(|qr| {
+                    qr.render::<qrcode::render::svg::Color<'_>>()
+                        .min_dimensions(240, 240)
+                        .build()
+                })
+                .unwrap_or_default();
+            let receipt = serde_json::json!({
+                "inclusion_code": inclusion_code,
+                "receipt_stamp": receipt_stamp,
+                "qr_svg": qr_svg,
+            });
+            (StatusCode::OK, response_headers, receipt.to_string()).into_response()
         }
         Ok(store::SubmitOutcome::AlreadyVoted) => (
             StatusCode::CONFLICT,
@@ -1231,18 +1238,16 @@ pub(crate) async fn approve_enrollment(
     }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct RevokeForm {
-    reason: String,
-}
-
 pub(crate) async fn revoke_enrollment(
     State(state): State<AppState>,
     Path((election_id, device_id)): Path<(i64, i64)>,
-    Form(form): Form<RevokeForm>,
 ) -> Response {
     let back = format!("/operator/elections/{election_id}/enrollments");
-    match state.store.revoke_device(device_id, &form.reason).await {
+    match state
+        .store
+        .revoke_device(device_id, "revoked by operator")
+        .await
+    {
         Ok(()) => Redirect::to(&back).into_response(),
         Err(err) => operator_error_response(err, &back),
     }
@@ -2025,7 +2030,7 @@ pub(crate) mod tests {
         assert!(ballot_body.contains("id=\"receipt-code\""));
         assert!(ballot_body.contains("id=\"receipt-stamp\""));
         assert!(ballot_body.contains("proves your ballot was counted"));
-        assert!(ballot_body.contains("Take a screenshot or write down the inclusion code"));
+        assert!(ballot_body.contains("Save this receipt to check that your vote was counted."));
         assert!(ballot_body.contains("data-session=\""));
         for forbidden in ["Ana", "LIC-100", "turnout", "Voters who have taken part"] {
             assert!(!ballot_body.contains(forbidden), "{forbidden}");
@@ -2160,21 +2165,6 @@ pub(crate) mod tests {
             .find(|r| r.voter_name.contains("Ana"))
             .unwrap()
             .device_id;
-        let revoke_no_reason = app
-            .clone()
-            .oneshot(
-                Request::post(format!(
-                    "/operator/elections/{eid}/enrollments/{ana_dev_id}/revoke"
-                ))
-                .header(header::COOKIE, &op_cookies)
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!("csrf={csrf_token}&reason=   ")))
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(revoke_no_reason.status(), StatusCode::BAD_REQUEST);
-
         let revoke_ok = app
             .clone()
             .oneshot(
@@ -2183,12 +2173,25 @@ pub(crate) mod tests {
                 ))
                 .header(header::COOKIE, &op_cookies)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!("csrf={csrf_token}&reason=Lost+phone")))
+                .body(Body::from(format!("csrf={csrf_token}")))
                 .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(revoke_ok.status(), StatusCode::SEE_OTHER);
+        assert!(
+            store
+                .list_enrollments(eid)
+                .await
+                .unwrap()
+                .rows
+                .iter()
+                .find(|row| row.device_id == ana_dev_id)
+                .unwrap()
+                .revoked_reason
+                .as_deref()
+                == Some("revoked by operator")
+        );
 
         let vote_after_revoke = app
             .clone()

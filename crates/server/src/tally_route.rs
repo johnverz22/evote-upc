@@ -99,7 +99,9 @@ async fn tally_results(
             .collect(),
         winner: None,
     };
-    PublicResult::from_published(&published)
+    let mut view = PublicResult::from_published(&published)?;
+    view.registered = facts.registered_count;
+    Some(view)
 }
 
 fn tally_href(election_id: i64, session_id: i64) -> String {
@@ -150,53 +152,32 @@ pub(crate) async fn tally_page(
         };
         let publish_action =
             format!("/operator/elections/{election_id}/sessions/{session_id}/publish");
-        let invalid_str = tally.invalid.to_string();
-        // Names for the stored counts, so the operator sees the same table the
-        // public page will show. Falls back to the raw JSON when the session
-        // facts cannot be read.
+        // Names for stored counts, using the same card as public results.
         let results = tally_results(&state, &election.name, election_id, session_id, &tally).await;
         let counts_markup = match results {
-            Some(view) => {
-                let mut rows: Vec<Vec<maud::Markup>> = view
-                    .rows
-                    .iter()
-                    .map(|(name, votes)| {
-                        vec![
-                            maud::html! { (name.clone()) },
-                            maud::html! { (votes.to_string()) },
-                        ]
-                    })
-                    .collect();
-                rows.push(vec![
-                    maud::html! { "Abstain" },
-                    maud::html! { (view.abstain.to_string()) },
-                ]);
-                rows.push(vec![
-                    maud::html! { "Invalid" },
-                    maud::html! { (view.invalid.to_string()) },
-                ]);
-                maud::html! { (ui::data_table(&["Candidate", "Votes"], &rows, "No counts.")) }
-            }
-            None => maud::html! { pre { (tally.counts_json) } },
+            Some(view) => maud::html! {
+                (maud::PreEscaped(crate::results::result_html(&view)))
+            },
+            None => maud::html! {
+                (ui::alert(
+                    ui::Tone::Error,
+                    "The named result cannot be shown because the session details are unavailable.",
+                ))
+            },
         };
         html! {
             (ui::card(None, html! {
                 p { (badge) " This session has been tallied (" (status) ")." }
                 p { "Counts by candidate, most votes first:" }
                 (counts_markup)
-                (ui::definition_list(&[
-                    ("Invalid ballots", html! { (invalid_str) }),
+                    (ui::definition_list(&[
                     ("Merkle root", html! { code { (tally.merkle_root) } }),
                 ]))
             }))
             @if !tally.published {
-                (ui::card(Some("Publish"), html! {
-                    p {
-                        "Publishing runs the reconciliation checks again, makes these counts \
-                         public and moves the position on. It cannot be undone."
-                    }
-                    (ui::reason_form(&publish_action, "Reason", "Publish", ui::ButtonKind::Primary))
-                }))
+                form method="post" action=(publish_action) {
+                    (ui::button("Show result", ui::ButtonKind::Primary))
+                }
             }
             p { (ui::link_button("Back to the console", &back)) }
         }
@@ -278,8 +259,39 @@ pub(crate) async fn tally_submit(
     )
     .await;
     match result {
-        Ok(TallyOutcome::Computed(_) | TallyOutcome::Existing(_)) => {
-            Redirect::to(&back).into_response()
+        Ok(TallyOutcome::Computed(tally) | TallyOutcome::Existing(tally)) => {
+            if !tally.published {
+                match crate::publish::release(&state, session_id, "released after count").await {
+                    Ok(()) => {}
+                    Err(crate::publish::PublishError::TieDecisionNeeded) => {
+                        return Redirect::to(&format!(
+                            "/operator/elections/{election_id}/sessions/{session_id}/tie"
+                        ))
+                        .into_response();
+                    }
+                    Err(crate::publish::PublishError::NothingToRank) => {
+                        return operator_message_response(
+                            StatusCode::CONFLICT,
+                            "No votes to rank. Void and run again.",
+                            &console_href(election_id),
+                        );
+                    }
+                    Err(crate::publish::PublishError::Blocked(_)) => {
+                        return Redirect::to(&format!(
+                            "/operator/elections/{election_id}/sessions/{session_id}/reconciliation"
+                        ))
+                        .into_response();
+                    }
+                    Err(error) => {
+                        return operator_message_response(
+                            StatusCode::CONFLICT,
+                            &error.to_string(),
+                            &console_href(election_id),
+                        );
+                    }
+                }
+            }
+            Redirect::to(&console_href(election_id)).into_response()
         }
         Err(error) => error_response(error, election_id, session_id),
     }
@@ -595,9 +607,11 @@ mod tests {
         assert!(s.f.store.stored_tally(s.session).await.unwrap().is_none());
         assert!(s.audit("key_load_failed").await.is_empty());
         assert!(s.audit("tally_computed").await.is_empty());
-        // The same request from the machine itself is accepted.
+        // The same request from the machine itself is accepted, and stops
+        // at auto-release because there are no votes to rank.
         let (status, ..) = s.post(PASSPHRASE).await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(s.f.store.stored_tally(s.session).await.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -613,14 +627,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_right_passphrase_stores_the_tally_and_a_repeat_asks_for_none() {
+    async fn a_no_vote_tally_stops_for_void_and_repeat_needs_no_passphrase() {
         let s = setup(true, true, Some(key_dir())).await;
         let (_, form) = s.get_from(Some(peer([127, 0, 0, 1]))).await;
         assert!(form.contains("name=\"passphrase\"") && form.contains("type=\"password\""));
 
-        let (status, location, ..) = s.post(PASSPHRASE).await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(location.as_deref(), Some(s.uri.as_str()));
+        let (status, _, _, body) = s.post(PASSPHRASE).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body.contains("No votes to rank. Void and run again."));
         let stored = s.f.store.stored_tally(s.session).await.unwrap().unwrap();
         assert!(!stored.published);
         assert!(stored.counts_json.contains("\"abstain\":0"));
@@ -632,7 +646,7 @@ mod tests {
         // A repeat, even with a wrong passphrase, returns the stored result:
         // no passphrase is used, no failure is counted or audited.
         let (status, ..) = s.post(WRONG).await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(status, StatusCode::CONFLICT);
         assert!(s.audit("key_load_failed").await.is_empty());
         assert_eq!(s.audit("tally_computed").await.len(), 1);
     }

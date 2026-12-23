@@ -444,7 +444,14 @@ pub(crate) async fn submit(
     )
     .await
     {
-        Ok(()) => Redirect::to(&console).into_response(),
+        Ok(()) => {
+            match crate::publish::release(&state, session_id, "released after tie decision").await {
+                Ok(()) => Redirect::to(&console).into_response(),
+                Err(error) => {
+                    operator_message_response(StatusCode::CONFLICT, &error.to_string(), &console)
+                }
+            }
+        }
         Err(ApproveError::Store(error)) => operator_error_response(error, &console),
         Err(ApproveError::Locked(wait)) => {
             let mut response = refusal(

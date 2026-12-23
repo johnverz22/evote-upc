@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 
 use axum::{
-    Form,
     extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Redirect, Response},
@@ -16,10 +15,9 @@ use election_core::domain::NomineeId;
 use election_core::rules::{Stage1Decision, Stage1Tally, Stage2Decision, Stage2Tally, TallyError};
 use election_core::session::Stage;
 use maud::html;
-use serde::Deserialize;
 use store::{PublishCheck, PublishDecision, PublishResult, Store, StoreError};
 
-use crate::{AppState, operator_error_response, operator_message_response, require_reason, ui};
+use crate::{AppState, operator_error_response, operator_message_response, ui};
 
 /// Why a session could not be published.
 #[derive(Debug, thiserror::Error)]
@@ -207,16 +205,25 @@ pub async fn publish(store: &Store, session_id: i64, reason: &str) -> Result<(),
     }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct PublishForm {
-    reason: String,
+/// Releases a counted result and performs the same cache refresh and backup
+/// used by the explicit recovery action.
+pub(crate) async fn release(
+    state: &AppState,
+    session_id: i64,
+    reason: &str,
+) -> Result<(), PublishError> {
+    publish(&state.store, session_id, reason).await?;
+    if let Err(error) = state.controller.refresh_result().await {
+        tracing::warn!(%error, "released result, but public state could not be refreshed");
+    }
+    state.controller.backup_now(session_id).await;
+    Ok(())
 }
 
 /// `POST /operator/elections/{id}/sessions/{session_id}/publish`.
 pub(crate) async fn publish_submit(
     State(state): State<AppState>,
     Path((election_id, session_id)): Path<(i64, i64)>,
-    Form(form): Form<PublishForm>,
 ) -> Response {
     let console = format!("/operator/elections/{election_id}/console");
     match state.store.session_election_id(session_id).await {
@@ -226,22 +233,8 @@ pub(crate) async fn publish_submit(
         }
         Err(error) => return operator_error_response(error, &console),
     }
-    let reason = match require_reason(&form.reason) {
-        Ok(reason) => reason,
-        Err(response) => return response,
-    };
-    match publish(&state.store, session_id, reason).await {
-        Ok(()) => {
-            // The result is public from this moment: tell the display and the
-            // polling endpoint. A failure here leaves the publish in place;
-            // the next start-up reads the result again.
-            if let Err(error) = state.controller.refresh_result().await {
-                tracing::warn!(%error, "published, but the public state could not be refreshed");
-            }
-            // A published result is a restore point: one more backup (M7.7-D).
-            state.controller.backup_now(session_id).await;
-            Redirect::to(&console).into_response()
-        }
+    match release(&state, session_id, "released after count").await {
+        Ok(()) => Redirect::to(&console).into_response(),
         Err(PublishError::Blocked(_)) => {
             let here =
                 format!("/operator/elections/{election_id}/sessions/{session_id}/reconciliation");

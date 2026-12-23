@@ -1,7 +1,4 @@
-//! Publish and visibility tests (`docs/implementation-tasks.md` M7.5-G):
-//! every refusal leaves `published_at` empty and no `result_published`
-//! entry, a clean publish shows the result everywhere public, and nothing
-//! public appears before the publish POST.
+//! Automatic result release and visibility tests.
 
 use axum::{
     body::Body,
@@ -15,7 +12,7 @@ use crate::test_fixtures::{
 };
 
 /// Tallies through the loopback route with the fixture passphrase.
-async fn tally(voted: &VotedSession) {
+async fn tally(voted: &VotedSession) -> StatusCode {
     let (cookies, csrf) = voted.operator_login().await;
     let response = voted
         .app
@@ -38,10 +35,10 @@ async fn tally(voted: &VotedSession) {
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    response.status()
 }
 
-/// The publish POST as the operator, with a typed reason.
+/// Recovery action for a result that tallying left unreleased.
 async fn publish_post(voted: &VotedSession) -> (StatusCode, String) {
     let (cookies, token) = voted.operator_login().await;
     let response = voted
@@ -51,7 +48,7 @@ async fn publish_post(voted: &VotedSession) -> (StatusCode, String) {
                 voted.election, voted.session_id
             ),
             &cookies,
-            format!("csrf={token}&reason=counts%20match"),
+            format!("csrf={token}"),
         )
         .await;
     let status = response.status();
@@ -89,7 +86,6 @@ async fn get_public(voted: &VotedSession, uri: &str) -> String {
 #[tokio::test]
 async fn publish_is_refused_when_reconciliation_fails() {
     let voted = closed_voted_session(&[Choice::Nominee(1), Choice::Abstain]).await;
-    tally(&voted).await;
     // A ballot row that was never sealed: R3's recomputed root no longer
     // matches the recorded one (and R1 sees an unreceipted ballot).
     {
@@ -125,7 +121,7 @@ async fn publish_is_refused_when_reconciliation_fails() {
         .await
         .unwrap();
     }
-    let (status, _) = publish_post(&voted).await;
+    let status = tally(&voted).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_nothing_published(&voted).await;
 }
@@ -133,7 +129,8 @@ async fn publish_is_refused_when_reconciliation_fails() {
 #[tokio::test]
 async fn publish_is_refused_while_an_r4_flag_is_not_acknowledged() {
     let voted = closed_voted_session_flagged(&[Choice::Nominee(1), Choice::Abstain]).await;
-    tally(&voted).await;
+    let status = tally(&voted).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
     // R1 to R3 pass; only the device-less voter is flagged.
     let check = voted
         .store
@@ -145,8 +142,6 @@ async fn publish_is_refused_while_an_r4_flag_is_not_acknowledged() {
         check.reconciliation.r4,
         election_core::reconcile::R4::Flagged(_)
     ));
-    let (status, _) = publish_post(&voted).await;
-    assert_eq!(status, StatusCode::CONFLICT);
     assert_nothing_published(&voted).await;
 }
 
@@ -188,15 +183,16 @@ async fn a_published_result_shows_everywhere_and_elects_the_position() {
     // Two votes for nominee one of three voters: 3 * 2 >= 2 * 3, a stage 1 win.
     let voted =
         closed_voted_session(&[Choice::Nominee(1), Choice::Nominee(1), Choice::Abstain]).await;
-    tally(&voted).await;
-    // Nothing public before the publish POST.
-    for uri in ["/results", "/session/state", "/display"] {
-        let body = get_public(&voted, uri).await;
-        assert!(!body.contains("Fixture One"), "{uri} leaked a name");
-        assert!(!body.contains("Fixture Two"), "{uri} leaked a name");
-    }
-    let (status, _) = publish_post(&voted).await;
-    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(tally(&voted).await, StatusCode::SEE_OTHER);
+    assert!(
+        voted
+            .store
+            .stored_tally(voted.session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .published
+    );
 
     for uri in ["/results", "/session/state", "/display"] {
         let body = get_public(&voted, uri).await;

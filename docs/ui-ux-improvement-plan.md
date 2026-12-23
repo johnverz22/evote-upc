@@ -61,7 +61,7 @@ This plan builds on `docs/ui-revision-plan.md` (palette, maud components, guided
 | C4 | **"election not open"** is repeated once per row next to every Start button (the test asserts three occurrences). | Console |
 | C5 | **Two checkboxes with no explanation**: "Update license matches" and "Confirm new districts and sections". The operator cannot tell what ticking them does or when it is required. | Voters |
 | C6 | **"Only when 'New district…' is selected"** helper text below an always-visible empty input. The field exists even when it does nothing. | New election |
-| C7 | **Console intro paragraph** ("A closed position blocks every other start until its result is published. Void it to run the vote again. An elected position can be vacated…") is one dense sentence block; rules are hidden in prose. | Console |
+| C7 | **Console intro paragraph** ("A closed position blocks every other start until its result is released. Void it to run the vote again. An elected position can be vacated…") is one dense sentence block; rules are hidden in prose. | Console |
 | C8 | Abbreviated or internal vocabulary shown to users ("Stage 1: 60 s", "Scope NWLD / Section 3", "Registration" tab versus "Enrollment" step). "Registration" and "Enrollment" name the same thing in two places. | Positions, tabs, setup |
 
 ### 2.3 UX and flow
@@ -207,7 +207,7 @@ Goal: during an event the operator sees state at a glance and cannot take a bloc
 **C3. Positions table → status list** (`console.rs` start_block/state_label) (C2, C3, C4, U2, U12)
 - Replace the table with a list of position rows, each: order number, title (no duplicated prefix), scope badge, **state badge**, a compact meta line ("Registered voters: 214 · Nominees: 4"), and one action area.
 - Rename column **R → "Registered voters"** (and show "Fixed when voting opens" instead of "not fixed") (C2, C3). Add a tooltip-free `<abbr>`-less plain explanation in a footnote.
-- **Disable, don't repeat.** When Start is blocked, render one `disabled_button` per row with `aria-describedby` pointing at a single reason line **per distinct reason**, shown once above the list ("Start is unavailable until the election is open.") (C4). Where the reason is a specific blocking position ("Region 1 President must be published first"), render that reason on the row and link to it (U12).
+- **Disable, don't repeat.** When Start is blocked, render one `disabled_button` per row with `aria-describedby` pointing at a single reason line **per distinct reason**, shown once above the list ("Start is unavailable until the election is open.") (C4). Where the reason is a specific blocking position ("Region 1 President's result must be released first"), render that reason on the row and link to it (U12).
 - Group rows: *Ready to start*, *Needs nominees*, *In progress / closed*, *Published*. Collapse the groups that are empty.
 - Convert the two-paragraph rules text (C7) into a short "How starting works" disclosure with three bullets (closed position blocks others; void to rerun; vacate to open a new round).
 
@@ -240,9 +240,9 @@ Goal: during an event the operator sees state at a glance and cannot take a bloc
 
 **D4. Roll, Enrollment, Corrections, Results, Print**
 - Roll: search box + filters (district, section, enrolled yes/no) with htmx table refresh; sticky table header; row count; pagination via the existing `pager`. Show "Enrolled" as a badge with icon.
-- Enrollment: pending approvals as a priority queue at the top (Approve / Reject as primary/danger buttons with the reason flow), then the rest.
+- Enrollment: pending approvals as a priority queue at the top (Approve / Reject buttons, audited without a typed reason), then the rest.
 - Corrections: each correction type becomes a card with a one-line description and the reason form inline.
-- Results/Print: clear "Published" vs "Not yet published" states, a print-preview link, and verification status badges.
+- Results/Print: one result card with the winner first, zero-vote nominees folded together, and a print-preview link. A tally releases automatically after required checks and decisions.
 
 **D5. Tables everywhere** (`data_table`, CSS)
 - Zebra or hover row highlight, sticky header inside `.table-wrap`, right-aligned numeric columns with `tabular-nums`, truncated long text with title on hover/focus, and an `empty` row with an action.

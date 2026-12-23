@@ -357,9 +357,6 @@ mod tests {
 
     async fn publish(voted: &crate::test_fixtures::VotedSession) {
         tally(voted).await;
-        crate::publish::publish(&voted.store, voted.session_id, "counts match")
-            .await
-            .unwrap();
     }
 
     async fn post(
@@ -495,22 +492,14 @@ mod tests {
         let voted =
             closed_voted_session(&[Choice::Nominee(1), Choice::Nominee(2), Choice::Abstain]).await;
         tally(&voted).await;
-        let spool = voted
-            .store
-            .spool_state(voted.session_id, true)
-            .await
-            .unwrap();
-        let result = voted
-            .store
-            .publish_session(
-                voted.session_id,
-                "counts reviewed",
-                store::PublishDecision::Top3Review,
-                spool,
-            )
-            .await
-            .unwrap();
-        assert_eq!(result, store::PublishResult::Published);
+        assert!(
+            voted
+                .store
+                .stored_tally(voted.session_id)
+                .await
+                .unwrap()
+                .is_some_and(|t| t.published)
+        );
         let (cookie, token) = check_csrf(&voted).await;
         for (code, stamp) in &voted.receipts {
             let code_uri = format!("/results/{}/check/code", voted.session_id);

@@ -1040,10 +1040,6 @@ fn enrollment_counts(data: &LaunchData, approval: &str) -> Markup {
             }
         }
         (ui::definition_list(&[
-            (
-                "Enrolled",
-                html! { (data.enrolled_voters) " of " (data.roll_voters) },
-            ),
             ("Waiting for approval", html! { (data.pending_approvals) }),
             (
                 "Operator approval",

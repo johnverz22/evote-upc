@@ -54,6 +54,14 @@
     var stamp = receipt.receipt_stamp;
     document.getElementById("receipt-code").textContent = receiptCode;
     document.getElementById("receipt-stamp").textContent = stamp;
+    var qrSlot = document.getElementById("receipt-qr");
+    if (qrSlot && typeof receipt.qr_svg === "string" && receipt.qr_svg.indexOf("<svg") !== -1) {
+      var parsedQr = new DOMParser().parseFromString(receipt.qr_svg, "image/svg+xml");
+      var svg = parsedQr.documentElement;
+      if (svg && svg.localName === "svg" && !parsedQr.querySelector("parsererror")) {
+        qrSlot.replaceChildren(document.importNode(svg, true));
+      }
+    }
     document.getElementById("ballot-content").hidden = true;
     form.replaceChildren();
     choiceText.textContent = "";

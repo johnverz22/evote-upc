@@ -287,18 +287,12 @@ async fn an_eligible_voter_gets_a_receipt_and_is_locked_out_of_the_page() {
         0x01_u8, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
         0xcd, 0xef,
     ]);
-    let stamp = body
-        .strip_prefix(&format!(
-            "{{\"inclusion_code\":\"{code}\",\"receipt_stamp\":\""
-        ))
-        .and_then(|rest| rest.strip_suffix("\"}"))
-        .unwrap();
+    let receipt: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(receipt["inclusion_code"], code);
+    let stamp = receipt["receipt_stamp"].as_str().unwrap();
     assert_eq!(stamp.len(), 64);
     assert!(stamp.bytes().all(|b| b.is_ascii_hexdigit()));
-    assert_eq!(
-        body,
-        format!("{{\"inclusion_code\":\"{code}\",\"receipt_stamp\":\"{stamp}\"}}")
-    );
+    assert!(receipt["qr_svg"].as_str().unwrap().contains("<svg"));
 
     // Participation and the spool are both durable; ballots.db waits for M6.6.
     assert_eq!(h.store.participation_count(session).await.unwrap(), 1);
@@ -345,10 +339,10 @@ async fn an_eligible_voter_gets_a_receipt_and_is_locked_out_of_the_page() {
         .submit(&device, &voter_again, CODE, &sealed_hex("ee"))
         .await;
     assert_eq!(retry.status(), StatusCode::OK);
-    assert_eq!(
-        body_string(retry).await,
-        format!("{{\"inclusion_code\":\"{code}\",\"receipt_stamp\":\"{stamp}\"}}")
-    );
+    let retry: serde_json::Value = serde_json::from_str(&body_string(retry).await).unwrap();
+    assert_eq!(retry["inclusion_code"], code);
+    assert_eq!(retry["receipt_stamp"], stamp);
+    assert_eq!(retry["qr_svg"], receipt["qr_svg"]);
     assert_eq!(
         std::fs::metadata(h.spool_segment(session)).unwrap().len(),
         RECORD_LEN as u64

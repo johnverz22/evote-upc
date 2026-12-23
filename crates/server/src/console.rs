@@ -150,6 +150,7 @@ fn session_panel(
     titles: &[PositionRecord],
     controller: &SessionController,
     turnout: i64,
+    tallied: bool,
     names: &StageNames,
 ) -> Markup {
     let Some(session) = session else {
@@ -185,14 +186,13 @@ fn session_panel(
     let void_href = format!("{base}/positions/{}/void", session.position_id);
     let resume_href = format!("{base}/sessions/{}/resume", session.id);
     let close_action = format!("{base}/sessions/{}/close", session.id);
-    let extend_href = format!("{base}/sessions/{}/extend", session.id);
     let total = registered.max(turnout).max(1);
     html! {
         div.card.session-live {
             div.session-live-head {
                 div {
                     h2 { (title) }
-                    p.meta { "Stage " (stage.number()) ": " (stage_label) " · " (status) }
+                    p.meta { (stage_label) " · " (status) }
                 }
                 @if public.phase == PublicPhase::Open && session.suspended_at.is_none() {
                     div.timer aria-live="polite" { (mm_ss(public.remaining_ms)) }
@@ -208,17 +208,37 @@ fn session_panel(
                 @if session.suspended_at.is_some() {
                     (ui::link_button("Resume", &resume_href))
                     " "
-                    (ui::link_button("Void", &void_href))
+                    a.button.danger href=(void_href) { "Void" }
                 } @else if public.phase == PublicPhase::Open {
                     form method="post" action=(close_action) {
                         (ui::button("Close now", ButtonKind::Primary))
                     }
                     " "
-                    (ui::link_button("Extend", &extend_href))
-                    " "
-                    (ui::link_button("Void", &void_href))
+                    form method="post" action=(format!("{base}/sessions/{}/extend", session.id)) {
+                        input type="hidden" name="seconds" value="30";
+                        (ui::button("+30 s", ButtonKind::Secondary))
+                    }
+                    div.session-danger-actions {
+                        a.button.danger href=(void_href) { "Void session" }
+                    }
                 } @else {
-                    (ui::link_button("Void", &void_href))
+                    @if !tallied {
+                        form.inline-tally method="post" action=(format!("{base}/sessions/{}/tally", session.id)) {
+                            div.field {
+                                label for="console-tally-passphrase" { "Tally key passphrase" }
+                                input #console-tally-passphrase type="password" name="passphrase" required autocomplete="off" hx-preserve="true";
+                            }
+                            (ui::button("Count votes", ButtonKind::Primary))
+                        }
+                    } @else {
+                        (ui::link_button(
+                            "Reconciliation",
+                            &format!("{base}/sessions/{}/reconciliation", session.id),
+                        ))
+                    }
+                    div.session-danger-actions {
+                        a.button.danger href=(void_href) { "Void session" }
+                    }
                 }
             }
         }
@@ -251,9 +271,12 @@ async fn live_data(
     let names = store.stage_names(election_id).await?.unwrap_or_default();
     let session = store.unfinished_session().await?;
     let session = session.filter(|s| s.election_id == election_id);
-    let turnout = match &session {
-        Some(s) => store.turnout(s.id).await?,
-        None => 0,
+    let (turnout, tallied) = match &session {
+        Some(s) => (
+            store.turnout(s.id).await?,
+            store.stored_tally(s.id).await?.is_some(),
+        ),
+        None => (0, false),
     };
     let gate = controller.startup_status().await?.blocker();
     let audit = store.recent_audit(AUDIT_ROWS).await?;
@@ -273,7 +296,11 @@ async fn live_data(
             position.id
         );
         let parsed = PositionState::parse(&position.state);
-        let start_action = if in_setup {
+        let unfinished = parsed.is_some_and(election_core::session::is_unfinished);
+        let start_action = if in_setup
+            || unfinished
+            || matches!(position.state.as_str(), "elected" | "voided" | "vacated")
+        {
             html! {}
         } else {
             match start_block(election_open, gate, position, &positions) {
@@ -305,7 +332,6 @@ async fn live_data(
                 }
             }
         };
-        let unfinished = parsed.is_some_and(election_core::session::is_unfinished);
         let can_vacate = position.state == "elected" && election_open;
         let top3_session = if position.state == "top3_review" {
             store.latest_closed_session(position.id).await?
@@ -326,6 +352,10 @@ async fn live_data(
             @if can_vacate {
                 " "
                 (ui::link_button("Vacate", &format!("{base}/vacate")))
+            }
+            @if position.state == "elected" {
+                " "
+                (ui::link_button("View result", &format!("/operator/elections/{election_id}/results")))
             }
             @if let Some(session_id) = top3_session {
                 " "
@@ -416,7 +446,7 @@ async fn live_data(
                 (ui::alert(Tone::Info, &not_open_msg))
             }
         }
-        (session_panel(session.as_ref(), &positions, controller, turnout, &names))
+        (session_panel(session.as_ref(), &positions, controller, turnout, tallied, &names))
         (ui::card(Some("Positions"), html! {
             @if !in_setup {
                 details.how-it-works {
@@ -742,7 +772,7 @@ pub(crate) mod tests {
         let (status, body) = fetch(&fixture, &console(&fixture)).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("/setup/details\">Setup</a>"));
-        assert!(body.contains("/console\" aria-current=\"page\">Console</a>"));
+        assert!(!body.contains("/console\""));
         assert!(body.contains("This election is still in setup."));
         // Positions and roll are in place; nobody has enrolled yet.
         assert!(body.contains("4 of 6 steps done. Next: Enrollment."));
@@ -792,8 +822,8 @@ pub(crate) mod tests {
         assert!(live.contains("Position 0</h2>") && live.contains("Nomination"));
         assert!(live.contains("1:30") && live.contains("open"));
         assert!(live.contains("Stage 1: Nomination (open)</span>"));
-        assert!(live.contains("Close now") && live.contains(">Extend</a>"));
-        assert!(live.contains("/void\">Void</a>"));
+        assert!(live.contains("Close now") && live.contains(">+30 s</button>"));
+        assert!(live.contains("class=\"button danger\""));
         assert!(live.contains("another position is unfinished"));
         assert!(live.contains("<strong>0</strong> of 1 registered voters have taken part"));
 

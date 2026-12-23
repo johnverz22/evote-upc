@@ -157,7 +157,7 @@ One page, top to bottom:
 1. **Stage names.** Two text fields with the defaults "Nomination" and "Election", a live preview ("Stage 1: Nomination, Stage 2: Election"), 1 to 40 characters each, plain text, escaped everywhere. Stage 1 is the nomination vote that can elect a nominee outright (2/3 of registered voters); stage 2 is the election among the top three, run only when stage 1 elects nobody. The page says so in one sentence so the names chosen fit. The names are locked once voting opens.
 2. **Session plan.** One duration field (seconds, 10 to 3600) that applies to both stages of every position, prefilled from the settings default. Below it, one row per position in running order: position, scope, registered voters so far, and the duration. Each position is one session at a time, one after the other, as the console already enforces. Up and down buttons reorder.
 3. **Readiness checklist**, each line a link to the place that fixes it: at least one position; roll has voters; at least one enrolled voter; no enrollment waiting for approval; tally public key imported; signing key imported; backup recipient set; start-up checks green. Nominees are not listed (decision 11); a note says they are confirmed on the console before each position starts.
-4. **Final button.** "Open voting", with the typed reason the server already requires, enabled when the checklist is clear. It is the existing action. After opening, the operator lands on the console, where sessions are started one position at a time.
+4. **Final button.** "Open voting", enabled when the checklist is clear. The action is audited without asking for a typed reason. After opening, the operator lands on the console, where sessions are started one position at a time.
 
 ### Nominees at session start
 
@@ -245,7 +245,7 @@ New module `crates/server/src/ui/` using `maud` (decision 3) (or a small `web-ui
 | `data_table` (columns, rows, row actions, empty state, optional sort and paging) | The 12 hand-written tables |
 | `status_badge` (text plus icon plus tone) | Plain text states |
 | `alert` (info, warn, error, success) | `role=alert` paragraphs and `.notice` |
-| `reason_form` | The repeated "typed reason" forms for sensitive actions |
+| `reason_form` | Typed reasons for actions that discard votes, override a rule or record an irreversible decision |
 | `definition_list` | Key-value blocks on the console and results pages |
 | `pager` | The audit log `before=` links |
 | `stepper` (ordered steps, done, current, locked; `aria-current="step"`, text plus icon, not colour alone) | New: the setup wizard header |
@@ -271,7 +271,7 @@ Move each page to the components and delete its inline markup. Order, smallest f
 3. Positions and nominees (the management page; step 2 and 3 reuse its store calls)
 4. Roll import and export, registration, enrollments, corrections (step 4 reuses the import preview and reception form)
 5. Console (live) with "Confirm nominees" before a position starts, print, venue display
-6. Tally, top-3, tie, reconciliation, publish, results, audit
+6. Tally, top-3, tie, reconciliation, results, audit
 
 Uniformity checks per page: same header, same spacing, same table, same button order (primary action last, destructive actions separated and with a reason prompt where the invariants require it).
 

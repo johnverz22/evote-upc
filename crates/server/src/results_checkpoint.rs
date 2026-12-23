@@ -209,27 +209,6 @@ impl Election {
         assert_eq!(response.status(), StatusCode::SEE_OTHER, "tally refused");
     }
 
-    /// Publishes with a typed reason; asserts the redirect.
-    async fn publish(&self, session_id: i64, reason: &str) {
-        let (cookies, csrf) = self.operator_login().await;
-        let response = self
-            .operator_post(
-                &format!(
-                    "/operator/elections/{}/sessions/{session_id}/publish",
-                    self.election
-                ),
-                &cookies,
-                &csrf,
-                &format!("reason={}", reason.replace(' ', "%20")),
-            )
-            .await;
-        assert_eq!(
-            response.status(),
-            StatusCode::SEE_OTHER,
-            "publish of session {session_id} refused"
-        );
-    }
-
     /// Approves the top-3 list of a stage 1 session (typed tie reason).
     async fn approve_top3(&self, session_id: i64, advance: &[i64], tie_reason: &str) {
         let (cookies, csrf) = self.operator_login().await;
@@ -571,7 +550,6 @@ async fn run_all(e: &Election) -> Flow {
     }
     e.close(national_s1).await;
     e.tally(national_s1).await;
-    e.publish(national_s1, "counts match").await;
 
     // CP2: the section position. Stage 1: Sec One twice, Sec Two/Three/Four
     // once each — no two-thirds winner and a tie at the third-place cutoff.
@@ -590,7 +568,6 @@ async fn run_all(e: &Election) -> Flow {
     }
     e.close(section_s1).await;
     e.tally(section_s1).await;
-    e.publish(section_s1, "counts match").await;
 
     // Top-3 review: advance the top three; the cutoff tie between Sec Three
     // and Sec Four is the operator's decision and needs a reason.
@@ -619,7 +596,6 @@ async fn run_all(e: &Election) -> Flow {
     e.tally(section_s2).await;
     e.decide_tie(section_s2, s(1), "drew lots, the seat goes to Sec Two")
         .await;
-    e.publish(section_s2, "counts match").await;
 
     // CP3: the Beta position wins stage 1, is vacated, and the new round is
     // elected.
@@ -637,7 +613,6 @@ async fn run_all(e: &Election) -> Flow {
     }
     e.close(vacancy_s1).await;
     e.tally(vacancy_s1).await;
-    e.publish(vacancy_s1, "counts match").await;
 
     let replacement = e
         .harness
@@ -663,7 +638,6 @@ async fn run_all(e: &Election) -> Flow {
     }
     e.close(vacancy_s2).await;
     e.tally(vacancy_s2).await;
-    e.publish(vacancy_s2, "counts match").await;
 
     Flow {
         national_s1,
@@ -722,7 +696,6 @@ async fn cp1_national_wins_stage_1_and_is_backed_up() {
     e.vote(6, session, Choice::Abstain).await;
     e.close(session).await;
     e.tally(session).await;
-    e.publish(session, "counts match").await;
 
     // Exactly 3 * 6 = 2 * 9: the stored tally shows six votes for Nat One.
     let tally = e.store().stored_tally(session).await.unwrap().unwrap();
@@ -771,7 +744,6 @@ async fn cp2_section_runs_top3_review_stage2_and_a_decided_tie() {
         }
         e.close(s1).await;
         e.tally(s1).await;
-        e.publish(s1, "counts match").await;
         e.approve_top3(
             s1,
             &[s(0), s(1), s(2)],
@@ -806,7 +778,6 @@ async fn cp2_section_runs_top3_review_stage2_and_a_decided_tie() {
         assert_eq!(blocked.status(), StatusCode::CONFLICT);
         e.decide_tie(s2, s(1), "drew lots, the seat goes to Sec Two")
             .await;
-        e.publish(s2, "counts match").await;
     }
     let position = e
         .store()
@@ -842,7 +813,6 @@ async fn cp3_vacancy_runs_a_new_round_and_shows_on_the_printed_page() {
     }
     e.close(s1).await;
     e.tally(s1).await;
-    e.publish(s1, "counts match").await;
 
     let replacement = e
         .harness
@@ -867,7 +837,6 @@ async fn cp3_vacancy_runs_a_new_round_and_shows_on_the_printed_page() {
     }
     e.close(round2).await;
     e.tally(round2).await;
-    e.publish(round2, "counts match").await;
 
     let positions = e.store().positions(e.election).await.unwrap();
     let original = positions.iter().find(|p| p.id == e.vacancy).unwrap();
@@ -1221,7 +1190,6 @@ async fn cp6b_an_out_of_scope_participant_blocks_publish_until_acknowledged() {
     // The typed acknowledgement clears it and the publish goes through.
     e.acknowledge_r4(session, "reviewed the flagged participant")
         .await;
-    e.publish(session, "counts match").await;
 }
 
 // CP6c. A wrong passphrase leaves exactly one `key_load_failed` entry and

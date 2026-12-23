@@ -387,9 +387,7 @@
     }
   }
   #ballot-choice > button[type="submit"] {
-    position: sticky;
-    bottom: 0.75rem;
-    z-index: 2;
+    margin-top: 1rem;
   }
   [role="alert"]:not(:empty), [role="status"]:not(:empty) {
     border-radius: var(--radius);
@@ -776,7 +774,7 @@
     margin: 0;
     accent-color: var(--primary);
   }
-  button.danger {
+  button.danger, a.button.danger {
     border-color: var(--error);
     background-color: var(--bg);
     color: var(--error);
@@ -1255,9 +1253,6 @@
   margin: 0 0 var(--space-4);
 }
 .step-actions {
-  position: sticky;
-  bottom: 0;
-  z-index: 10;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1269,6 +1264,58 @@
   border: 1px solid var(--divider);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-2);
+}
+.result-winner {
+  display: grid;
+  gap: .2rem;
+  margin: 1rem 0;
+}
+.result-winner span {
+  font-size: .85rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+}
+.result-winner strong {
+  font-size: clamp(1.8rem, 5vw, 3rem);
+  line-height: 1.1;
+}
+.result-counts {
+  list-style: none;
+  padding: 0;
+  margin: 1rem 0;
+}
+.result-counts > li {
+  padding: .45rem 0;
+  border-bottom: 1px solid var(--divider);
+}
+.result-counts > li > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.result-counts meter {
+  display: block;
+  width: min(100%, 32rem);
+  height: 1rem;
+  margin-top: .25rem;
+}
+.result-meta {
+  font-variant-numeric: tabular-nums;
+}
+.session-danger-actions {
+  border-inline-start: 3px solid var(--error);
+  padding-inline-start: var(--space-3);
+  margin-inline-start: auto;
+}
+.inline-tally {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-2);
+}
+.inline-tally .field {
+  margin: 0;
 }
 .req-card {
   padding: 0;

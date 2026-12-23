@@ -54,20 +54,6 @@ pub(crate) fn workbook_card(id: i64) -> Markup {
     )
 }
 
-fn csv_card(id: i64) -> Markup {
-    ui::card(
-        Some("Import CSV text"),
-        html! {
-            form method="post" action={ "/operator/elections/" (id) "/roll/import-preview" } {
-                (ui::textarea_field("CSV data", "csv", "", true, None))
-                (ui::checkbox("Update license matches", "update_matches", false))
-                (ui::checkbox("Confirm new districts and sections", "confirm_new_references", false))
-                (ui::button("Preview import", ButtonKind::Primary))
-            }
-        },
-    )
-}
-
 pub(crate) async fn roll_page(State(store): State<Store>, Path(id): Path<i64>) -> Response {
     let election = match election(&store, id).await {
         Ok(election) => election,
@@ -90,7 +76,6 @@ pub(crate) async fn roll_page(State(store): State<Store>, Path(id): Path<i64>) -
         ]))
         (reception_card(id, "roll"))
         (workbook_card(id))
-        (csv_card(id))
         (ui::card(Some("Export and reference data"), html! {
             ul {
                 li { a href={ "/operator/elections/" (id) "/roll.csv" } { "Export CSV" } }
@@ -295,18 +280,12 @@ pub(crate) async fn corrections_page(State(store): State<Store>, Path(id): Path<
             };
             let decision = if c.status == "pending" {
                 html! {
-                    (ui::reason_form(
-                        &format!("{base}/{}/approve", c.id),
-                        "Reason to approve",
-                        "Approve",
-                        ButtonKind::Primary,
-                    ))
-                    (ui::reason_form(
-                        &format!("{base}/{}/reject", c.id),
-                        "Reason to reject",
-                        "Reject",
-                        ButtonKind::Secondary,
-                    ))
+                    form method="post" action={ (base) "/" (c.id) "/approve" } {
+                        (ui::button("Approve", ButtonKind::Primary))
+                    }
+                    form method="post" action={ (base) "/" (c.id) "/reject" } {
+                        (ui::button("Reject", ButtonKind::Secondary))
+                    }
                 }
             } else {
                 let tone = if c.status == "approved" {
@@ -335,7 +314,7 @@ pub(crate) async fn corrections_page(State(store): State<Store>, Path(id): Path<
         "No corrections have been reported.",
     );
     ui::operator_shell(
-        Shell::for_election("Corrections queue", &election, Tab::Corrections),
+        Shell::for_election("Corrections queue", &election, Tab::Roll),
         body,
     )
     .into_response()
@@ -381,12 +360,13 @@ pub(crate) async fn enrollments_page(
                     }
                 }
                 @if row.status != "revoked" {
-                    (ui::reason_form(
-                        &format!("{base}/{}/revoke", row.device_id),
-                        "Reason",
-                        "Revoke",
-                        ButtonKind::Danger,
-                    ))
+                    details.inline-confirm {
+                        summary { "Revoke" }
+                        p { "The voter must enroll this device again before voting." }
+                        form method="post" action={ (base) "/" (row.device_id) "/revoke" } {
+                            (ui::button("Confirm revoke", ButtonKind::Danger))
+                        }
+                    }
                 } @else if let Some(reason) = &row.revoked_reason {
                     "Revoked: " (reason)
                 }
@@ -414,7 +394,7 @@ pub(crate) async fn enrollments_page(
         ))
     };
     ui::operator_shell(
-        Shell::for_election("Enrollments", &election, Tab::Registration),
+        Shell::for_election("Enrollments", &election, Tab::Roll),
         body,
     )
     .into_response()

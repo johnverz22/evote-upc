@@ -15,7 +15,7 @@ Sub-plan of the Portable Election System design specification. It covers only th
 | Voter fields | First name, middle name (optional), last name, license number, birthdate, sex, district, section, license level (optional) |
 | Voter registration | Voters do not self-register. They match against the roll, confirm their record, set a PIN, and receive a phone credential |
 | Credential | Bound to one voter and one election event. Valid for all sessions of that event and useless for any other |
-| Nominees | A roll voter or an outside person entered by name. The operator may nominate anyone, with a typed reason when rules are not met |
+| Nominees | A roll voter or an outside person entered by name. A rule override needs a reason; an outside nominee may have an optional note |
 | Stage 1 rule | Elected when the top nominee has 2/3 of all registered voters in the position's scope. Abstentions and non-voters stay in the base |
 | Vacancy | A vacated position becomes a new position that is voted on again |
 | License levels | Managed on a page by the operator |
@@ -25,8 +25,8 @@ Sub-plan of the Portable Election System design specification. It covers only th
 
 One signed-in person holds all duties. The app compensates for the missing separation:
 
-- **Second factor for sensitive actions: deferred.** TOTP and the fresh-code step-up are not built for now. The operator signs in with username and password only. Until TOTP returns, voiding a session, vacating a position, extending or resuming a session, approving the top 3, breaking a tie, publishing results and approving roll corrections each require a typed reason plus an audit entry, and nothing else. The server keeps one named function, `require_reason`, where a step-up check can be added back (section 2.1).
-- **Everything is audited.** Each of those actions needs a typed reason and is written to the hash-chained audit log.
+- **Second factor for sensitive actions: deferred.** TOTP and fresh-code step-up are not built. Operators sign in with username and password. Voiding a session, vacating a result, deciding a tie, disqualifying a top-three nominee, overriding nominee eligibility, acknowledging R4 flags, and continuing without backup media require a typed reason and an audit entry. Routine actions such as opening, closing, extending or resuming sessions, corrections, enrollment approval, device revocation and counting are audited with fixed action wording.
+- **Everything is audited.** Sensitive decisions retain typed reasons; routine actions retain an audit entry without asking the operator to write a reason.
 - **Keys stay off the server.** The tally private key and signing key live on the operator's USB stick and are loaded into memory only to sign or tally.
 - **No voter self-service.** Voters cannot revoke or re-enroll a phone. Only the operator can.
 
@@ -93,7 +93,7 @@ The app generates the template. Columns:
 | section | yes | Must belong to the district |
 | license_level | no | Must be in the managed list; empty means unlicensed |
 
-CSV with the same columns is accepted. Reading uses `calamine`, and the template is written with `rust_xlsxwriter`.
+The operator imports Excel workbooks using these columns. Reading uses `calamine`, and the template is written with `rust_xlsxwriter`.
 
 ### 4.2 Import flow
 
@@ -110,7 +110,7 @@ A form with the same fields and the same validation adds or edits one voter. The
 ### 4.4 Voter-reported corrections
 
 - A voter who finds an error in their record can edit it while confirming it during enrollment.
-- The edit is saved as a **pending correction** beside the roll value and changes nothing until the operator approves it, with a typed reason and an audit entry (TOTP deferred). The operator sees a queue with old value, new value and voter.
+- The edit is saved as a **pending correction** beside the roll value and changes nothing until the operator approves or rejects it. Both decisions are audited. The operator sees a queue with old value, new value and voter.
 - Until approved, qualification, scope and counts use the roll value.
 - Corrections to license number and birthdate are marked high risk, since they are the identity pair.
 - After the election opens, an approved correction to district or section does not change who may vote or any position's `R`. Those were fixed at opening. The queue warns the operator.
@@ -192,8 +192,8 @@ The operator orders the positions before the election opens, and may reorder or 
 1. The operator selects the next position and presses **Start**.
 2. The start dialog shows the stage and the duration pre-filled from the position's default. The operator sets the system-wide default on the admin settings page (initially 60 seconds); a position may override it. The operator can edit it for this session.
 3. The session opens. Phones are notified by push (SSE), with jittered polling as a fallback (section 7.6). A voter who unlocks with the PIN gets the ballot link at once.
-4. A countdown runs on the server's monotonic clock, held in memory only. At zero, or on **Close now**, new submits are refused at once and the session drains for at most 10 seconds: submits admitted before the deadline may finish committing, and the session closes when they finish or the grace ends. The operator can also **Extend** (TOTP and a reason; 10 to 600 seconds per extension, any number of times). Extend is refused after the deadline, while draining and while suspended. Durations are 10 to 3,600 seconds.
-5. At close, reconciliation runs and the tally is prepared. The operator reviews and publishes it.
+4. A countdown runs on the server's monotonic clock, held in memory only. At zero, or on **Close now**, new submits are refused at once and the session drains for at most 10 seconds: submits admitted before the deadline may finish committing, and the session closes when they finish or the grace ends. The operator can add 30 seconds from the console; the action is audited without a typed reason. Extend is refused after the deadline, while draining and while suspended. Durations are 10 to 3,600 seconds.
+5. At close, reconciliation runs, then the tally is counted and released automatically. R1-R3 failures block counting; R4 flags require a reasoned acknowledgement before release. A stage-two tie requires a signed reasoned decision. No-vote tallies require voiding and rerunning.
 6. A stage 2 session follows the same loop after top-3 review.
 
 ### 7.3 Sequential rule, enforced by the server
@@ -211,7 +211,7 @@ The operator orders the positions before the election opens, and may reorder or 
 
 ### 7.5 Interruptions
 
-If the server restarts mid-session, then before it accepts connections it replays the spool (from M6) and marks every open session `suspended`, with one audit entry; a session already suspended is not logged again. A clean stop and a crash take the same path. A suspended session accepts nothing, shows as paused to voters, and still blocks other starts and closing the election. The operator can only **resume** it (a reason and a new duration, which is logged) or void it; Close now and Extend are refused. Voters unlock again, because unlock sessions are in memory. A receipt is issued only after the data is durable, so no receipted ballot is lost.
+If the server restarts mid-session, then before it accepts connections it replays the spool (from M6) and marks every open session `suspended`, with one audit entry; a session already suspended is not logged again. A clean stop and a crash take the same path. A suspended session accepts nothing, shows as paused to voters, and still blocks other starts and closing the election. The operator can **resume** it for a chosen duration or void it; both actions are audited, and void still needs a reason. Close now and Extend are refused. Voters unlock again, because unlock sessions are in memory. A receipt is issued only after the data is durable, so no receipted ballot is lost.
 
 ### 7.6 Start-up checks and the clock
 
@@ -232,9 +232,9 @@ One public state value with a version number (phase, position title, scope in wo
 - Writes go through one writer: the sealed ballot is appended to a durable spool, then the participation row and receipt are committed, and a batch writer moves ballots into the ballots file in shuffled order once at least 20 are waiting and always at close.
 - At close the ballot list is sorted by hash before decryption. Payloads that do not decrypt to a valid choice are counted as invalid.
 - The tally private key is loaded from the operator's USB stick only to tally.
-- **No live candidate counts.** During a session the console and the venue display show turnout only. Candidate counts first exist when the operator tallies after close and are public only after publish. A live count would reveal each voter's choice to anyone who knows who just voted, and early counts could sway voters still in the queue; the shuffled batches of 20 or more exist to prevent the first. Decided 2026-12-06 (live-results issue, option B). An operator-only live view would need the tally key on the server during voting and is not adopted.
+- **No live candidate counts.** During a session the console and the venue display show turnout only. Candidate counts first exist when the operator tallies after close and are released automatically after required checks and decisions. A live count would reveal each voter's choice to anyone who knows who just voted, and early counts could sway voters still in the queue; the shuffled batches of 20 or more exist to prevent the first. Decided 2026-12-06 (live-results issue, option B). An operator-only live view would need the tally key on the server during voting and is not adopted.
 - Triggers reject UPDATE and DELETE on participation, ballots and the audit log. The audit log is hash-chained, and every session produces a signed evidence package (sorted ballot hashes, Merkle root, counts, anonymous tally, `R`, the approved list, the audit slice, the signature).
-- Reconciliation at every close: participation count equals ballots committed and receipts issued, the spool is empty, the Merkle root and hash chain verify, and every participant is a roll voter inside the position's scope with an active device. A failure blocks publishing.
+- Reconciliation at every close: participation count equals ballots committed and receipts issued, the spool is empty, the Merkle root and hash chain verify, and every participant is a roll voter inside the position's scope with an active device. R1-R3 failure blocks tallying; R4 flags block release until acknowledged with a reason.
 - **Receipt stamp.** The stamp in `participation.receipt_stamp` is `HMAC-SHA256(stamp_key, "evote/stamp/v1" || voter_id || position_session_id)`. `stamp_key` is 32 random bytes made when the election opens and kept in `settings`; it is not the signing key, which never lives on the server (section 9.1). The server alone verifies stamps. The offline Ed25519 key signs the evidence package. This wins over the specification's word "signed".
 - The app records its own binary hash in the audit log at start.
 
@@ -387,8 +387,8 @@ A closed binary is harder for others to audit. To keep the election checkable:
 | License number and birthdate are guessable | Rate limits, PIN, enrollment list with revoke, optional approval mode |
 | 2/3 of all registered voters is hard to reach | Stated in 6.1. Positions with low turnout go to stage 2 |
 | Voter corrections could change scope or qualification | Corrections apply only when approved, and scope and `R` are fixed at opening |
-| Open nominations (outside people, rule exceptions) | Typed reason, audit log |
-| Single operator can act alone | Typed reasons, audit log, keys on USB (TOTP deferred) |
+| Open nominations (outside people, rule exceptions) | Optional outside-person note; typed reason for a rule override; audit log |
+| Single operator can act alone | Reasons for destructive decisions and rule overrides, audit log, keys on USB (TOTP deferred) |
 | Closed binary reduces auditability | Binary hash recorded, open evidence format, verifier |
 | Storage cannot be shared between hosts | Credential trait now, same-hostname plan later |
 
