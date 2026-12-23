@@ -346,11 +346,7 @@ impl SessionController {
 
     /// A controller as the running server builds it.
     #[must_use]
-    pub fn configured(
-        store: Store,
-        clocks: Clocks,
-        report: Option<StartupReport>,
-    ) -> Self {
+    pub fn configured(store: Store, clocks: Clocks, report: Option<StartupReport>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 store,
@@ -1070,7 +1066,7 @@ mod tests {
             .connect()
             .await
             .unwrap();
-        conn.execute(sqlx::query("INSERT INTO participation VALUES (1, ?, 'r1')").bind(session_id))
+        conn.execute(sqlx::query("INSERT INTO participation VALUES (1, ?)").bind(session_id))
             .await
             .unwrap();
         conn.close().await.unwrap();

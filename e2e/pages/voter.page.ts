@@ -41,10 +41,7 @@ export class VoterPage {
     await this.page.getByRole('button', { name: 'Unlock' }).click();
   }
 
-  async castBallot(choiceIndexOrAbstain: number | 'abstain'): Promise<{
-    inclusionCode: string;
-    stamp: string;
-  }> {
+  async castBallot(choiceIndexOrAbstain: number | 'abstain'): Promise<{ inclusionCode: string }> {
     if (!this.page.url().endsWith('/vote/ballot')) {
       await this.page.locator('a[href="/vote/ballot"]').click();
     }
@@ -63,7 +60,6 @@ export class VoterPage {
 
     await expect(this.page.locator('#receipt-done')).toBeVisible();
     const inclusionCode = (await this.page.locator('#receipt-code').textContent())?.trim() || '';
-    const stamp = (await this.page.locator('#receipt-stamp').textContent())?.trim() || '';
-    return { inclusionCode, stamp };
+    return { inclusionCode };
   }
 }

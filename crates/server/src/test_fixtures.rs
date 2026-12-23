@@ -177,8 +177,8 @@ pub(crate) struct VotedSession {
     pub(crate) position_id: i64,
     pub(crate) session_id: i64,
     pub(crate) nominee_ids: Vec<i64>,
-    /// `(inclusion code, receipt stamp)` of each submit, in submit order.
-    pub(crate) receipts: Vec<(String, String)>,
+    /// The inclusion code of each submit, in submit order.
+    pub(crate) receipts: Vec<String>,
 }
 
 /// Builds a [`VotedSession`] with one real `POST /vote/submit` per choice.
@@ -202,11 +202,7 @@ pub(crate) async fn open_voted_session(choices: &[Choice]) -> VotedSession {
     voted_session(choices, false, false).await
 }
 
-async fn voted_session(
-    choices: &[Choice],
-    idle_voter: bool,
-    close: bool,
-) -> VotedSession {
+async fn voted_session(choices: &[Choice], idle_voter: bool, close: bool) -> VotedSession {
     let count = choices.len();
     assert!(count <= MAX_VOTERS, "too many choices for the fixture");
     let voters = if idle_voter { count + 1 } else { count };
@@ -295,8 +291,7 @@ async fn voted_session(
         )
         .unwrap();
         let inclusion_code = body["inclusion_code"].as_str().unwrap().to_owned();
-        let receipt_stamp = body["receipt_stamp"].as_str().unwrap().to_owned();
-        receipts.push((inclusion_code, receipt_stamp));
+        receipts.push(inclusion_code);
     }
 
     if idle_voter {
@@ -472,7 +467,7 @@ mod tests {
 
         let ballots = voted.store.ballots_sorted(voted.session_id).await.unwrap();
         assert_eq!(ballots.len(), 3);
-        for (code, _) in &voted.receipts {
+        for code in &voted.receipts {
             let bytes: [u8; INCLUSION_CODE_LEN] = hex::decode(code).unwrap().try_into().unwrap();
             let hash = inclusion_hash(&bytes);
             assert!(

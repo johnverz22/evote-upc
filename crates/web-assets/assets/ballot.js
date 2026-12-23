@@ -46,14 +46,11 @@
     return item ? item.getAttribute("data-name") : "";
   }
   function showReceipt(receipt) {
-    if (!receipt || receipt.inclusion_code !== code || !/^[0-9a-f]{64}$/.test(receipt.receipt_stamp)) {
+    if (!receipt || receipt.inclusion_code !== code) {
       error.textContent = "Your ballot was submitted, but the receipt could not be displayed. Ask a helper at the desk.";
       return;
     }
-    var receiptCode = code;
-    var stamp = receipt.receipt_stamp;
-    document.getElementById("receipt-code").textContent = receiptCode;
-    document.getElementById("receipt-stamp").textContent = stamp;
+    document.getElementById("receipt-code").textContent = code;
     var qrSlot = document.getElementById("receipt-qr");
     if (qrSlot && typeof receipt.qr_svg === "string" && receipt.qr_svg.indexOf("<svg") !== -1) {
       var parsedQr = new DOMParser().parseFromString(receipt.qr_svg, "image/svg+xml");

@@ -183,7 +183,7 @@ mod tests {
     #[test]
     fn receipt_script_is_embedded_and_local() {
         let ballot = std::str::from_utf8(asset("ballot.js").unwrap().body).unwrap();
-        for needed in ["receipt-code", "receipt-stamp", "sessionStorage", "unlock"] {
+        for needed in ["receipt-code", "sessionStorage", "unlock"] {
             assert!(ballot.contains(needed), "{needed}");
         }
         for forbidden in ["innerHTML", "document.write", "http://", "https://"] {

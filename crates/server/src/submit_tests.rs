@@ -1,5 +1,5 @@
 //! Tests for `POST /vote/submit` (M6.4): eligibility, the spool, the receipt
-//! stamp, the auto-lock after a receipt, and the commit grace.
+//! receipt, the auto-lock after a receipt, and the commit grace.
 
 use std::io;
 use std::sync::Arc;
@@ -70,10 +70,7 @@ impl Harness {
         Self::build(store_and_dir, clocks).await
     }
 
-    async fn build(
-        store_and_dir: (tempfile::TempDir, Store, i64),
-        clocks: Clocks,
-    ) -> (Self, i64) {
+    async fn build(store_and_dir: (tempfile::TempDir, Store, i64), clocks: Clocks) -> (Self, i64) {
         let (dir, store, eid) = store_and_dir;
         store.start_registration(eid).await.unwrap();
         let controller = SessionController::new(store.clone(), clocks);
@@ -278,9 +275,9 @@ async fn an_eligible_voter_gets_a_receipt_and_is_locked_out_of_the_page() {
     ]);
     let receipt: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(receipt["inclusion_code"], code);
-    let stamp = receipt["receipt_stamp"].as_str().unwrap();
-    assert_eq!(stamp.len(), 64);
-    assert!(stamp.bytes().all(|b| b.is_ascii_hexdigit()));
+    let mut fields: Vec<_> = receipt.as_object().unwrap().keys().cloned().collect();
+    fields.sort();
+    assert_eq!(fields, ["inclusion_code", "qr_svg"]);
     assert!(receipt["qr_svg"].as_str().unwrap().contains("<svg"));
 
     // Participation and the spool are both durable; ballots.db waits for M6.6.
@@ -321,7 +318,7 @@ async fn an_eligible_voter_gets_a_receipt_and_is_locked_out_of_the_page() {
         "/vote/unlock"
     );
 
-    // A retry with the same inclusion code returns the same stamp and does
+    // A retry with the same inclusion code returns the same receipt and does
     // not add a second spool record.
     let voter_again = h.unlock(&device, "4829").await;
     let retry = h
@@ -330,7 +327,6 @@ async fn an_eligible_voter_gets_a_receipt_and_is_locked_out_of_the_page() {
     assert_eq!(retry.status(), StatusCode::OK);
     let retry: serde_json::Value = serde_json::from_str(&body_string(retry).await).unwrap();
     assert_eq!(retry["inclusion_code"], code);
-    assert_eq!(retry["receipt_stamp"], stamp);
     assert_eq!(retry["qr_svg"], receipt["qr_svg"]);
     assert_eq!(
         std::fs::metadata(h.spool_segment(session)).unwrap().len(),
@@ -572,7 +568,7 @@ async fn a_failed_fdatasync_answers_503_with_retry_after_and_no_receipt() {
         .parse()
         .unwrap();
     assert!((1..=3).contains(&wait));
-    assert!(!body_string(res).await.contains("receipt_stamp"));
+    assert!(!body_string(res).await.contains("inclusion_code"));
     assert_eq!(h.store.participation_count(session).await.unwrap(), 0);
 
     // The voter session survives a failed submit, so the browser can retry

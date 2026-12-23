@@ -254,10 +254,10 @@
   [data-field="countdown"] { font-variant-numeric: tabular-nums; }
 
   /* Receipt codes, inclusion codes and hashes: system monospace. */
-  #receipt-code, #receipt-stamp, code, kbd, samp {
+  #receipt-code, code, kbd, samp {
     font-family: ui-monospace, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums slashed-zero;
   }
-  #receipt-code, #receipt-stamp { display: block; font-size: 1rem; word-break: break-all; }
+  #receipt-code { display: block; font-size: 1rem; word-break: break-all; }
   #receipt-qr { max-width: 100%; height: auto; image-rendering: pixelated; background: #fff; border: 2px solid var(--text); }
 
   /* Tables. Voter pages (tallies, results) scroll inside the table, never the

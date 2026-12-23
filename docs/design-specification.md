@@ -163,10 +163,10 @@ The system never stores a link between a voter and their ballot, and nothing sto
 - **Validation at tally.** The server checks only size and format on submit. Payloads that decrypt to an unknown session or nominee are reported as invalid ballots and excluded from the valid count.
 - **Keys.** An offline operator command generates the keys, writes the private keys encrypted to USB, and the server imports only public keys. The tally private key is never on the server. The Operator holds it in an encrypted file on a USB stick, with the Ed25519 signing key, and loads it into memory only to tally at close.
 - **Separate stores.** Participation lives in `main.db` and ballots in `ballots.db`, two files that never reference each other. A ballot row has a random ID (primary key of a table without rowid), the session ID, the sealed payload and the inclusion hash. It has no timestamp, no sequence number and no voter ID. Participation rows carry no timestamp either.
-- **Decoupled writes.** The writer first appends the sealed ballot to a durable (fsync) spool, then commits the participation row and receipt stamp. A batch writer then moves spooled ballots into `ballots.db` in shuffled order, once at least 20 are waiting and always at close. The spool is deleted after commit, and the write-ahead logs are checkpointed at close.
+- **Decoupled writes.** The writer first appends the sealed ballot to a durable (fsync) spool, then commits the participation row. A batch writer then moves spooled ballots into `ballots.db` in shuffled order, once at least 20 are waiting and always at close. The spool is deleted after commit, and the write-ahead logs are checkpointed at close.
 - **Mixing at close.** The ballot list is sorted by ballot hash, which removes insertion order before decryption, hashing and publication.
 - **No content in logs.** Application, web and database logs never include payloads or per-voter submit timing.
-- **Receipt.** After submit the voter gets an inclusion code (the random 128-bit value the browser generated; its hash is stored with the ballot) and a signed participation stamp (voter and session, no time). Together they prove the ballot was included and the voter took part. They do not reveal or prove the choice, which prevents vote selling and coercion. The receipt is shown as text and can be saved or screenshotted.
+- **Receipt.** After submit the voter gets an inclusion code (the random 128-bit value the browser generated; its hash is stored with the ballot), as text and as a QR code holding `EVOTE2:<code>`. It shows that the ballot was counted. It does not show or prove the choice.
 - **Residual risk.** A person with root on the server during the event could serve altered pages or study write order on disk. This is reduced by the second factor and audit trail on operator actions, the absence of timestamps, shuffled batches and the offline tally key. It is not eliminated.
 
 ## 9. Record integrity and evidence
@@ -223,7 +223,7 @@ Eighteen tables live in `main.db` and one in `ballots.db`. A durable spool file 
 | `nominees` | main | id, position\_id, voter\_id (nullable), display\_name, outside\_person, qualified, qualification\_reason, exception\_reason |
 | `devices` | main | id, election\_id, voter\_id, token\_hash, pin\_hash, failed\_attempts, locked\_at, enrolled\_at, status (active, pending\_approval, revoked), revoked\_reason |
 | `position_sessions` | main | id, position\_id, stage, opened\_at, deadline, closed\_at, duration\_seconds, extended\_seconds, voided\_at, void\_reason |
-| `participation` | main | voter\_id, position\_session\_id, receipt\_stamp. UNIQUE(voter\_id, position\_session\_id). No timestamp |
+| `participation` | main | voter\_id, position\_session\_id. UNIQUE(voter\_id, position\_session\_id). No timestamp |
 | `approvals` | main | position\_session\_id, approved\_list, tie\_decisions, reasons, signature |
 | `tallies` | main | position\_session\_id, counts, invalid\_count, merkle\_root, signature, published\_at |
 | `audit_log` | main | id, at, actor, action, detail, prev\_hash, hash. No per-voter voting events |

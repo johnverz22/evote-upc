@@ -627,10 +627,7 @@ async fn participation_has_no_time_and_is_append_only() {
             .await
             .unwrap();
     let columns: Vec<_> = columns.into_iter().map(|(name,)| name).collect();
-    assert_eq!(
-        columns,
-        ["voter_id", "position_session_id", "receipt_stamp"]
-    );
+    assert_eq!(columns, ["voter_id", "position_session_id"]);
     assert!(
         conn.execute("SELECT rowid FROM participation")
             .await
@@ -638,16 +635,14 @@ async fn participation_has_no_time_and_is_append_only() {
     );
 
     // The raw connection has foreign keys off, so no parent rows are needed.
-    conn.execute("INSERT INTO participation VALUES (1, 1, 'r1')")
+    conn.execute("INSERT INTO participation VALUES (1, 1)")
         .await
         .unwrap();
     let duplicate = conn
-        .execute("INSERT INTO participation VALUES (1, 1, 'r2')")
+        .execute("INSERT INTO participation VALUES (1, 1)")
         .await;
     assert!(duplicate.unwrap_err().to_string().contains("UNIQUE"));
-    let update = conn
-        .execute("UPDATE participation SET receipt_stamp = 'x'")
-        .await;
+    let update = conn.execute("UPDATE participation SET voter_id = 2").await;
     assert!(update.unwrap_err().to_string().contains("append-only"));
     let delete = conn.execute("DELETE FROM participation").await;
     assert!(delete.unwrap_err().to_string().contains("append-only"));
@@ -2748,4 +2743,108 @@ async fn setup_progress_counts_each_wizard_step() {
     assert_eq!(progress[0].positions, 1);
     assert_eq!(progress[0].voters, 2);
     assert_eq!(progress[0].enrolled, 1);
+}
+
+#[tokio::test]
+async fn migration_0012_drops_the_stamp_and_keeps_participation_append_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let migrations = tempfile::tempdir().unwrap();
+    for (name, sql) in [
+        (
+            "0001_audit_log.sql",
+            include_str!("../migrations/main/0001_audit_log.sql"),
+        ),
+        (
+            "0002_schema.sql",
+            include_str!("../migrations/main/0002_schema.sql"),
+        ),
+        (
+            "0003_enrollment.sql",
+            include_str!("../migrations/main/0003_enrollment.sql"),
+        ),
+        (
+            "0004_sessions.sql",
+            include_str!("../migrations/main/0004_sessions.sql"),
+        ),
+        (
+            "0005_drop_totp.sql",
+            include_str!("../migrations/main/0005_drop_totp.sql"),
+        ),
+        (
+            "0006_voting.sql",
+            include_str!("../migrations/main/0006_voting.sql"),
+        ),
+        (
+            "0007_results.sql",
+            include_str!("../migrations/main/0007_results.sql"),
+        ),
+        (
+            "0008_drop_departments.sql",
+            include_str!("../migrations/main/0008_drop_departments.sql"),
+        ),
+        (
+            "0009_stage_names.sql",
+            include_str!("../migrations/main/0009_stage_names.sql"),
+        ),
+        (
+            "0010_auto_nominees.sql",
+            include_str!("../migrations/main/0010_auto_nominees.sql"),
+        ),
+        (
+            "0011_drop_ballot_delay.sql",
+            include_str!("../migrations/main/0011_drop_ballot_delay.sql"),
+        ),
+    ] {
+        std::fs::write(migrations.path().join(name), sql).unwrap();
+    }
+    let mut conn = SqliteConnectOptions::new()
+        .filename(dir.path().join(MAIN_DB))
+        .create_if_missing(true)
+        .foreign_keys(false)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::migrate::Migrator::new(migrations.path())
+        .await
+        .unwrap()
+        .run(&mut conn)
+        .await
+        .unwrap();
+    // Migration 0008 turns foreign keys back on; the invented rows have no parents.
+    conn.execute("PRAGMA foreign_keys = OFF").await.unwrap();
+    for sql in [
+        "INSERT INTO participation VALUES (1, 1, 'invented-stamp')",
+        "INSERT INTO settings (key, value) VALUES ('stamp_key_1', 'invented')",
+        "INSERT INTO settings (key, value) VALUES ('backup_recipient_1', 'invented')",
+        "INSERT INTO settings (key, value) VALUES ('signing_public_key_1', 'invented')",
+    ] {
+        conn.execute(sql).await.unwrap();
+    }
+
+    sqlx::migrate!("./migrations/main")
+        .run(&mut conn)
+        .await
+        .unwrap();
+
+    let rows: Vec<(i64, i64)> = sqlx::query_as("SELECT * FROM participation")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(rows, [(1, 1)]);
+    let keys: Vec<(String,)> = sqlx::query_as(
+        "SELECT key FROM settings
+         WHERE key IN ('stamp_key_1', 'backup_recipient_1', 'signing_public_key_1')",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(keys, [("signing_public_key_1".to_owned(),)]);
+    for sql in [
+        "UPDATE participation SET voter_id = 2",
+        "DELETE FROM participation",
+        "UPDATE settings SET value = 'x' WHERE key = 'signing_public_key_1'",
+        "DELETE FROM settings WHERE key = 'signing_public_key_1'",
+    ] {
+        assert!(conn.execute(sql).await.is_err(), "{sql}");
+    }
 }

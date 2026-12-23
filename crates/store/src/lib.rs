@@ -91,8 +91,8 @@ pub struct SubmitItem {
 /// What became of a [`SubmitItem`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SubmitOutcome {
-    /// Spooled and recorded, both durable. The stamp is the receipt's.
-    Receipt { receipt_stamp: String },
+    /// Spooled and recorded, both durable.
+    Receipt,
     /// The voter already has a participation row for this session, but the
     /// supplied inclusion hash is not one of its existing session ballots.
     AlreadyVoted,
@@ -131,10 +131,8 @@ pub enum AuditStatus {
 /// The result for one [`ParticipationEntry`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParticipationOutcome {
-    /// The receipt stamp, the same every time for the same voter and session.
-    pub receipt_stamp: String,
-    /// False when the voter already had a row, so a retry gets the same stamp
-    /// and nothing new is written (M6 decision 8, rule 2).
+    /// False when the voter already had a row, so a retry writes
+    /// nothing new (M6 decision 8, rule 2).
     pub newly_recorded: bool,
 }
 

@@ -58,9 +58,7 @@ test.describe('Voter ballot & live console', () => {
 
       await expect(phone.page.locator('#receipt-done')).toBeVisible();
       const code = (await phone.page.locator('#receipt-code').textContent())?.trim() || '';
-      const stamp = (await phone.page.locator('#receipt-stamp').textContent())?.trim() || '';
       expect(code.length).toBeGreaterThan(4);
-      expect(stamp.length).toBeGreaterThan(4);
 
       // OP-21: Live console shows turnout (1) and NO nominee names/counts
       await operatorPage.goto(`${server.baseUrl}/operator/elections/${seeded.electionId}/console`);

@@ -1,8 +1,7 @@
-//! Receipt checks (`docs/implementation-tasks.md` M7.5, decision 14): two
-//! separate requests that are never joined. The inclusion-code lookup reads
-//! `ballots.db`; the stamp lookup reads `participation` in `main.db`. Neither
-//! handler sees a voter id, writes an audit entry or logs the submitted
-//! value, and both share one request budget.
+//! Receipt check (`docs/implementation-tasks.md` M7.5): whether an inclusion
+//! code is in a published session's ballot list. It reads `ballots.db` only.
+//! The handlers never see a voter id, write an audit entry or log the
+//! submitted value.
 
 use std::time::Instant;
 
@@ -20,11 +19,6 @@ const CODE_INCLUDED: &str = "This code is in the published ballot list.";
 const CODE_MISSING: &str = "This code is not in the published ballot list.";
 const CODE_NOTE: &str =
     "A match shows your ballot was counted in this session. It does not show what you chose.";
-const STAMP_RECORDED: &str = "This stamp is recorded for this session.";
-const STAMP_MISSING: &str = "This stamp is not recorded for this session.";
-const STAMP_NOTE: &str =
-    "A match shows you took part in this session. It does not show what you chose.";
-
 /// Exactly `N` bytes of hex, after trimming whitespace and lowercasing.
 fn parse_hex<const N: usize>(raw: &str) -> Option<[u8; N]> {
     let raw = raw.trim().to_lowercase();
@@ -110,7 +104,7 @@ fn check_form(action: &str, label: &str, name: &str) -> String {
     )
 }
 
-/// `GET /results/{session_id}/check`: the two separate check forms.
+/// `GET /results/{session_id}/check`: the check form for one session.
 pub(crate) async fn check_page(
     State(state): State<AppState>,
     Path(session_id): Path<i64>,
@@ -119,17 +113,11 @@ pub(crate) async fn check_page(
         Ok(true) => web::page(
             "Receipt check",
             &format!(
-                "<h1>Receipt check</h1><p>Session {session_id}. The two checks are separate: \
-                 each answers on its own.</p>{}{}",
+                "<h1>Receipt check</h1><p>Session {session_id}.</p>{}",
                 check_form(
                     &format!("/results/{session_id}/check/code"),
                     "Inclusion code",
                     "code"
-                ),
-                check_form(
-                    &format!("/results/{session_id}/check/stamp"),
-                    "Receipt stamp",
-                    "stamp"
                 ),
             ),
         )
@@ -167,8 +155,7 @@ pub(crate) struct CodeForm {
     code: String,
 }
 
-/// `POST /results/{session_id}/check/code`: the first of the two separate
-/// requests. Reads `ballots.db` only, through [`store::Store::ballot_included`].
+/// `POST /results/{session_id}/check/code`. Reads `ballots.db` only, through [`store::Store::ballot_included`].
 pub(crate) async fn code_submit(
     State(state): State<AppState>,
     Path(session_id): Path<i64>,
@@ -188,66 +175,6 @@ pub(crate) async fn code_submit(
             Ok(false) => answer_page(session_id, CODE_MISSING, CODE_NOTE),
             Err(error) => {
                 tracing::warn!(%error, "inclusion check cannot read ballots");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    web::page("Unavailable", "<h1>The check cannot run right now.</h1>"),
-                )
-                    .into_response()
-            }
-        },
-        Ok(false) => not_found(),
-        Err(response) => response,
-    }
-}
-
-/// `GET /results/{session_id}/check/stamp`: the stamp form alone.
-pub(crate) async fn stamp_page(
-    State(state): State<AppState>,
-    Path(session_id): Path<i64>,
-) -> Response {
-    match open_session(&state, session_id).await {
-        Ok(true) => web::page(
-            "Check a receipt stamp",
-            &format!(
-                "<h1>Check a receipt stamp</h1>{}",
-                check_form(
-                    &format!("/results/{session_id}/check/stamp"),
-                    "Receipt stamp",
-                    "stamp"
-                )
-            ),
-        )
-        .into_response(),
-        Ok(false) => not_found(),
-        Err(response) => response,
-    }
-}
-
-#[derive(Deserialize)]
-pub(crate) struct StampForm {
-    stamp: String,
-}
-
-/// `POST /results/{session_id}/check/stamp`: the second, separate request.
-/// Reads `participation` only, through [`store::Store::stamp_recorded`].
-pub(crate) async fn stamp_submit(
-    State(state): State<AppState>,
-    Path(session_id): Path<i64>,
-    Form(form): Form<StampForm>,
-) -> Response {
-    let Some(stamp) = parse_hex::<32>(&form.stamp) else {
-        return bad_request("A receipt stamp is 64 hexadecimal characters.");
-    };
-    if let Err(response) = limited(&state) {
-        return response;
-    }
-    let stamp = hex::encode(stamp);
-    match open_session(&state, session_id).await {
-        Ok(true) => match state.store.stamp_recorded(session_id, &stamp).await {
-            Ok(true) => answer_page(session_id, STAMP_RECORDED, STAMP_NOTE),
-            Ok(false) => answer_page(session_id, STAMP_MISSING, STAMP_NOTE),
-            Err(error) => {
-                tracing::warn!(%error, "stamp check cannot read participation");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     web::page("Unavailable", "<h1>The check cannot run right now.</h1>"),
@@ -397,7 +324,7 @@ mod tests {
             assert!(!body.contains("not in the published"));
         }
         // Whitespace and case are fine.
-        let code = voted.receipts[0].0.to_uppercase();
+        let code = voted.receipts[0].to_uppercase();
         let (status, body) = send(
             &voted.app,
             "POST",
@@ -418,39 +345,25 @@ mod tests {
         for uri in [
             format!("/results/{}/check", voted.session_id),
             format!("/results/{}/check/code", voted.session_id),
-            format!("/results/{}/check/stamp", voted.session_id),
             "/results/999/check".to_owned(),
         ] {
             let (status, _) = send(&voted.app, "GET", &uri, None, None, None).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
         }
-        let code = &"a".repeat(32);
-        let stamp = &"b".repeat(64);
-        for (uri, field) in [
-            (
-                format!("/results/{}/check/code", voted.session_id),
-                format!("code={code}"),
-            ),
-            (
-                format!("/results/{}/check/stamp", voted.session_id),
-                format!("stamp={stamp}"),
-            ),
-        ] {
-            let (status, body) = send(
-                &voted.app,
-                "POST",
-                &uri,
-                Some(&cookie),
-                Some(&token),
-                Some(field),
-            )
-            .await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
-        }
+        let (status, body) = send(
+            &voted.app,
+            "POST",
+            &format!("/results/{}/check/code", voted.session_id),
+            Some(&cookie),
+            Some(&token),
+            Some(format!("code={}", "a".repeat(32))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     }
 
     #[tokio::test]
-    async fn the_check_page_holds_two_separate_forms() {
+    async fn the_check_page_holds_only_the_code_form() {
         let voted = closed_voted_session(&[Choice::Nominee(1)]).await;
         publish(&voted).await;
         let response = voted
@@ -469,10 +382,9 @@ mod tests {
             .unwrap();
         let body = String::from_utf8_lossy(&bytes);
         assert!(body.contains(&format!("/results/{}/check/code", voted.session_id)));
-        assert!(body.contains(&format!("/results/{}/check/stamp", voted.session_id)));
         assert!(body.contains("name=code"));
-        assert!(body.contains("name=stamp"));
-        // The forms carry only their own field: no voter id anywhere. The body
+        assert!(!body.contains("stamp"));
+        // The form carries only its own field: no voter id anywhere. The body
         // class `ui-voter` is page styling, not data, so it is set aside.
         assert!(!body.replace("class=\"ui-voter\"", "").contains("voter"));
     }
@@ -486,7 +398,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_code_and_a_stamp_from_one_receipt_each_verify() {
+    async fn every_receipt_code_verifies_and_the_stamp_route_is_gone() {
         // Three voters split across the choices: no stage-1 winner, so the
         // publish decision is Top3Review.
         let voted =
@@ -501,23 +413,12 @@ mod tests {
                 .is_some_and(|t| t.published)
         );
         let (cookie, token) = check_csrf(&voted).await;
-        for (code, stamp) in &voted.receipts {
-            let code_uri = format!("/results/{}/check/code", voted.session_id);
-            let stamp_uri = format!("/results/{}/check/stamp", voted.session_id);
+        let code_uri = format!("/results/{}/check/code", voted.session_id);
+        for code in &voted.receipts {
             let (status, body) =
                 post(&voted, &code_uri, &cookie, &token, &format!("code={code}")).await;
             assert_eq!(status, StatusCode::OK);
             assert!(body.contains("is in the published ballot list"), "{body}");
-            let (status, body) = post(
-                &voted,
-                &stamp_uri,
-                &cookie,
-                &token,
-                &format!("stamp={stamp}"),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK);
-            assert!(body.contains("is recorded for this session"), "{body}");
             let bad_code = flip_last(code);
             let (status, body) = post(
                 &voted,
@@ -532,40 +433,22 @@ mod tests {
                 body.contains("is not in the published ballot list"),
                 "{body}"
             );
-            let bad_stamp = flip_last(stamp);
-            let (status, body) = post(
-                &voted,
-                &stamp_uri,
-                &cookie,
-                &token,
-                &format!("stamp={bad_stamp}"),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK);
-            assert!(body.contains("is not recorded for this session"), "{body}");
         }
+        let stamp_uri = format!("/results/{}/check/stamp", voted.session_id);
+        let (status, _) = post(&voted, &stamp_uri, &cookie, &token, "stamp=00").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
     async fn unpublished_sessions_answer_not_found() {
         let voted = closed_voted_session(&[Choice::Nominee(1)]).await;
         let (cookie, token) = check_csrf(&voted).await;
-        // Even a real code and stamp answer 404 before publish: the response
-        // does not reveal that the session exists.
-        let (code, stamp) = &voted.receipts[0];
-        for (uri, field) in [
-            (
-                format!("/results/{}/check/code", voted.session_id),
-                format!("code={code}"),
-            ),
-            (
-                format!("/results/{}/check/stamp", voted.session_id),
-                format!("stamp={stamp}"),
-            ),
-        ] {
-            let (status, _) = post(&voted, &uri, &cookie, &token, &field).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
-        }
+        // Even a real code answers 404 before publish: the response does not
+        // reveal that the session exists.
+        let uri = format!("/results/{}/check/code", voted.session_id);
+        let field = format!("code={}", voted.receipts[0]);
+        let (status, _) = post(&voted, &uri, &cookie, &token, &field).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
     }
 
     #[tokio::test]
@@ -574,7 +457,7 @@ mod tests {
         publish(&voted).await;
         let (cookie, token) = check_csrf(&voted).await;
         let before = voted.store.audit_entries().await.unwrap().len();
-        let (code, stamp) = &voted.receipts[0];
+        let code = &voted.receipts[0];
         for _ in 0..5 {
             post(
                 &voted,
@@ -584,18 +467,10 @@ mod tests {
                 &format!("code={code}"),
             )
             .await;
-            post(
-                &voted,
-                &format!("/results/{}/check/stamp", voted.session_id),
-                &cookie,
-                &token,
-                &format!("stamp={stamp}"),
-            )
-            .await;
         }
         let after = voted.store.audit_entries().await.unwrap().len();
         assert_eq!(before, after);
-        // The check page's only fields are the two checks and the CSRF token.
+        // The check page's only fields are the code and the CSRF token.
         let response = voted
             .app
             .clone()
@@ -617,18 +492,17 @@ mod tests {
             .filter(|name| !name.is_empty())
             .collect();
         names.sort_unstable();
-        assert_eq!(names, ["code", "csrf", "csrf", "stamp"]);
+        assert_eq!(names, ["code", "csrf"]);
     }
 
     #[tokio::test]
-    async fn the_two_checks_share_only_the_limiter() {
+    async fn code_checks_are_rate_limited() {
         let voted = closed_voted_session(&[Choice::Nominee(1)]).await;
         publish(&voted).await;
         let (cookie, token) = check_csrf(&voted).await;
-        let (code, stamp) = voted.receipts[0].clone();
+        let code = voted.receipts[0].clone();
         let code_uri = format!("/results/{}/check/code", voted.session_id);
-        let stamp_uri = format!("/results/{}/check/stamp", voted.session_id);
-        // Spend the whole shared budget on code requests.
+        // Spend the whole budget.
         for _ in 0..crate::limits::RECEIPT_CHECK_MAX {
             let (status, _) =
                 post(&voted, &code_uri, &cookie, &token, &format!("code={code}")).await;
@@ -653,15 +527,5 @@ mod tests {
         };
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert!(headers);
-        // The stamp check shares the same budget: it is refused too.
-        let (status, _) = post(
-            &voted,
-            &stamp_uri,
-            &cookie,
-            &token,
-            &format!("stamp={stamp}"),
-        )
-        .await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     }
 }

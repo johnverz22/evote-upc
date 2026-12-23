@@ -1099,7 +1099,7 @@ pub(crate) async fn vote_ballot_page(
          <p class=\"notice\">After you submit, you cannot change your vote.</p>\
          <button id=\"submit-ballot\" type=\"button\">Yes, submit my ballot</button> <button id=\"edit-choice\" type=\"button\" class=\"secondary\">No, go back and change</button></section></div>\
          <section id=\"receipt\" hidden><h2 id=\"receipt-heading\" tabindex=\"-1\">Your vote was recorded</h2><p>This receipt proves your ballot was counted. Save this receipt to check that your vote was counted. It does not show who you chose.</p>\
-         <p>Inclusion code: <strong id=\"receipt-code\"></strong></p><p>Receipt stamp: <strong id=\"receipt-stamp\"></strong></p>\
+         <p>Inclusion code: <strong id=\"receipt-code\"></strong></p>\
          <div id=\"receipt-qr\" role=\"img\" aria-label=\"Receipt QR code\"></div><button id=\"receipt-done\" type=\"button\">I am finished</button><p class=\"hint\">Locks in 1 minute.</p></section>\
          <p id=\"ballot-error\" role=\"alert\"></p></div>\
          <script src=\"/assets/nacl-fast.min.js\" defer></script><script src=\"/assets/blake2b.js\" defer></script>\
@@ -1147,7 +1147,7 @@ fn submit_busy() -> Response {
 /// Order of checks (M6 decision 5): the permit first (a cheap refusal once the
 /// session is closing), then the form, then the voter's scope, then the
 /// writer, which checks idempotency, spools, and records participation. The
-/// receipt stamp is returned only after the spool entry and the participation
+/// receipt is returned only after the spool entry and the participation
 /// row are durable, and the voter session ends in the same request (decision
 /// 13). Nothing here logs the body, the code or the voter.
 pub(crate) async fn vote_submit(
@@ -1203,7 +1203,7 @@ pub(crate) async fn vote_submit(
         may_commit: Box::new(move || permit.may_commit()),
     };
     match state.store.submit_ballot(item).await {
-        Ok(store::SubmitOutcome::Receipt { receipt_stamp }) => {
+        Ok(store::SubmitOutcome::Receipt) => {
             // The voter session ends in the same request that returns the
             // receipt; the device credential stays (decision 13).
             if let Some(token) = web::cookie_value(&headers, VOTER_COOKIE) {
@@ -1219,18 +1219,10 @@ pub(crate) async fn vote_submit(
                 HeaderValue::from_static("application/json"),
             );
             let inclusion_code = hex::encode(code);
-            let receipt_data = format!("{inclusion_code}\n{receipt_stamp}");
-            let qr_svg = qrcode::QrCode::new(receipt_data.as_bytes())
-                .ok()
-                .map(|qr| {
-                    qr.render::<qrcode::render::svg::Color<'_>>()
-                        .min_dimensions(240, 240)
-                        .build()
-                })
-                .unwrap_or_default();
+            let receipt_data = receipt_qr_payload(&inclusion_code);
+            let qr_svg = receipt_qr_svg(&receipt_data);
             let receipt = serde_json::json!({
                 "inclusion_code": inclusion_code,
-                "receipt_stamp": receipt_stamp,
                 "qr_svg": qr_svg,
             });
             (StatusCode::OK, response_headers, receipt.to_string()).into_response()
@@ -1248,6 +1240,23 @@ pub(crate) async fn vote_submit(
             .into_response(),
         Err(error) => submit_store_error(&error),
     }
+}
+
+/// What the receipt QR code holds: the format version and the inclusion code.
+fn receipt_qr_payload(inclusion_code: &str) -> String {
+    format!("EVOTE2:{inclusion_code}")
+}
+
+/// The receipt QR as inline SVG, or empty when it cannot be drawn.
+fn receipt_qr_svg(payload: &str) -> String {
+    qrcode::QrCode::new(payload.as_bytes())
+        .ok()
+        .map(|qr| {
+            qr.render::<qrcode::render::svg::Color<'_>>()
+                .min_dimensions(240, 240)
+                .build()
+        })
+        .unwrap_or_default()
 }
 
 fn closed_response() -> Response {
@@ -1322,6 +1331,16 @@ pub(crate) async fn clear_enrollment_lockout(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn the_receipt_qr_holds_only_the_version_and_the_inclusion_code() {
+        let code = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            super::receipt_qr_payload(code),
+            "EVOTE2:0123456789abcdef0123456789abcdef"
+        );
+        assert!(super::receipt_qr_svg(&super::receipt_qr_payload(code)).contains("<svg"));
+    }
+
     use axum::{
         body::Body,
         http::{Request, StatusCode, header},
@@ -2080,7 +2099,7 @@ pub(crate) mod tests {
         assert!(ballot_body.contains("Abstain"));
         assert!(ballot_body.contains("/assets/ballot.js"));
         assert!(ballot_body.contains("id=\"receipt-code\""));
-        assert!(ballot_body.contains("id=\"receipt-stamp\""));
+        assert!(!ballot_body.contains("receipt-stamp"));
         assert!(ballot_body.contains("proves your ballot was counted"));
         assert!(ballot_body.contains("Save this receipt to check that your vote was counted."));
         assert!(ballot_body.contains("data-session=\""));

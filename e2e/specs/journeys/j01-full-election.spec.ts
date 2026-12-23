@@ -45,7 +45,7 @@ test.describe('Golden journey J-01 @p0', () => {
 
     // 25 voters enroll and cast ballots (above 20-ballot batch threshold):
     // 17 for nominee 0 (3*17 = 51 >= 2*25 = 50 -> Stage 1 direct win!), 5 for nominee 1, 3 for nominee 2
-    const receipts: { inclusionCode: string; stamp: string }[] = [];
+    const receipts: { inclusionCode: string }[] = [];
     for (let i = 0; i < 25; i++) {
       const choice = i < 17 ? 0 : i < 22 ? 1 : 2;
       const phone = phones[i];
@@ -53,7 +53,6 @@ test.describe('Golden journey J-01 @p0', () => {
       await voter.unlock('7391');
       const receipt = await voter.castBallot(choice);
       expect(receipt.inclusionCode.length).toBeGreaterThan(4);
-      expect(receipt.stamp.length).toBeGreaterThan(4);
       receipts.push(receipt);
       // Close context immediately so we don't hold 25 contexts open
       await phone.context.close();

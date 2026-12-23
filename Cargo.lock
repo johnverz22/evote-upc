@@ -695,7 +695,6 @@ dependencies = [
 name = "election-core"
 version = "0.1.0"
 dependencies = [
- "hmac 0.12.1",
  "proptest",
  "sha2 0.10.9",
  "thiserror 2.0.21",

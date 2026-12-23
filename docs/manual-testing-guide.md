@@ -121,7 +121,7 @@ Each voter needs their **own cookie jar** — the voter session cookie is `HttpO
 5. **Vote (`/vote` → `/vote/ballot`):**
    - On `/vote`, check the live notice (position title, stage name such as `Stage 1: Nomination`, who may vote, and countdown) and click **Open the ballot**.
    - Select a nominee (the card highlights with a 3px border and `✓ Selected`) or **Abstain**, click **Review my choice**, then **Yes, submit my ballot** (or **No, go back and change**).
-   - Verify the receipt shows an **Inclusion code** and **Participation stamp**. Keep it — you will check it later.
+   - Verify the receipt shows an **Inclusion code** and a QR code. Keep it — you will check it later.
    - Click **I am finished** (or wait for auto-lock) and confirm the receipt clears.
    - Unlock again and revisit `/vote/ballot` to verify double-voting is blocked.
 
@@ -139,7 +139,7 @@ Each voter needs their **own cookie jar** — the voter session cookie is `HttpO
 8. **Verify public views & audit:**
    - `/display` (venue projector screen): shows the published winner.
    - `/results`: shows published results.
-   - `/results/{session_id}/check`: verify an inclusion code or participation stamp from a voter receipt.
+   - `/results/{session_id}/check`: verify the inclusion code from a voter receipt.
    - `/operator/audit`: verify the banner reads `Audit chain verified` and `chain.json` downloads.
 
 Optional extras worth trying:

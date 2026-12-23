@@ -44,14 +44,14 @@ Enrollment is open before voting begins.
 
 After you submit:
 
-- The screen shows **Your vote was recorded**, an **Inclusion code**, and a **Participation stamp**.
+- The screen shows **Your vote was recorded**, and an **Inclusion code** with a QR code.
 - This receipt proves your ballot was counted without showing who you chose. Take a screenshot or write down the inclusion code if you want to check it later.
 - Tap **I am finished** (or let the screen auto-lock after one minute) so nobody else can use your phone.
 
 ## 5. Check Published Results and Your Receipt
 
 - Open `/results` (or watch the venue display) after the operator publishes the tally.
-- To verify your receipt, open `/results/{session_id}/check` (linked from each published result) and enter your **Inclusion code** or **Participation stamp**.
+- To verify your receipt, open `/results/{session_id}/check` (linked from each published result) and enter your **Inclusion code**.
 
 ## Troubleshooting
 

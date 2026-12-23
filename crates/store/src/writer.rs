@@ -2794,20 +2794,6 @@ async fn open_election(
         .execute(&mut *tx)
         .await?;
 
-    // The receipt-stamp key (M6 decision 9): 32 random bytes made once, here,
-    // kept in `settings` and never logged. It is not the signing key.
-    let mut stamp_key = [0_u8; 32];
-    getrandom::fill(&mut stamp_key).map_err(|_| {
-        StoreError::Io(std::io::Error::other(
-            "the operating system random source failed",
-        ))
-    })?;
-    sqlx::query("INSERT INTO settings (key, value) VALUES (?, ?)")
-        .bind(stamp_key_setting(election_id))
-        .bind(key_to_hex(&stamp_key))
-        .execute(&mut *tx)
-        .await?;
-
     append_audit_in_tx(
         &mut tx,
         "operator",
@@ -2819,19 +2805,6 @@ async fn open_election(
     .await?;
     tx.commit().await?;
     Ok(hash)
-}
-
-/// The `settings` key that holds an election's receipt-stamp key.
-fn stamp_key_setting(election_id: i64) -> String {
-    format!("stamp_key_{election_id}")
-}
-
-fn key_to_hex(key: &[u8; 32]) -> String {
-    use std::fmt::Write as _;
-    key.iter().fold(String::with_capacity(64), |mut out, byte| {
-        let _ = write!(out, "{byte:02x}");
-        out
-    })
 }
 
 fn key_from_hex(text: &str) -> Option<[u8; 32]> {
@@ -3037,10 +3010,7 @@ async fn classify(
     let has_row = has_participation(conn, item.voter_id, session).await?;
     let known = hash_known(side, session, &item.inclusion_hash).await?;
     Ok(match (has_row, known) {
-        (true, true) => match participation_stamp(conn, item.voter_id, session).await? {
-            Some(receipt_stamp) => Verdict::Done(SubmitOutcome::Receipt { receipt_stamp }),
-            None => Verdict::Done(SubmitOutcome::AlreadyVoted),
-        },
+        (true, true) => Verdict::Done(SubmitOutcome::Receipt),
         (true, false) => Verdict::Done(SubmitOutcome::AlreadyVoted),
         (false, true) => {
             let left = match unreceipted_left.get(&session) {
@@ -3140,9 +3110,7 @@ async fn submit_group(
     for (index, first) in same_request.into_iter().enumerate() {
         let Some(first) = first else { continue };
         results[index] = Some(match results[first].as_ref() {
-            Some(Ok(SubmitOutcome::Receipt { receipt_stamp })) => Ok(SubmitOutcome::Receipt {
-                receipt_stamp: receipt_stamp.clone(),
-            }),
+            Some(Ok(SubmitOutcome::Receipt)) => Ok(SubmitOutcome::Receipt),
             Some(Ok(SubmitOutcome::Closed)) => Ok(SubmitOutcome::Closed),
             Some(Ok(SubmitOutcome::AlreadyVoted)) => Ok(SubmitOutcome::AlreadyVoted),
             Some(Ok(SubmitOutcome::CodeRefused)) => Ok(SubmitOutcome::CodeRefused),
@@ -3397,30 +3365,13 @@ async fn complete_orphans(
         })
         .collect();
     match record_participation(conn, entries).await {
-        Ok(outcomes) => {
-            for (&index, outcome) in completions.iter().zip(outcomes) {
-                results[index] = Some(Ok(SubmitOutcome::Receipt {
-                    receipt_stamp: outcome.receipt_stamp,
-                }));
+        Ok(_) => {
+            for &index in completions {
+                results[index] = Some(Ok(SubmitOutcome::Receipt));
             }
         }
         Err(error) => fail_group(results, completions, &error.to_string()),
     }
-}
-
-async fn participation_stamp(
-    conn: &mut SqliteConnection,
-    voter_id: i64,
-    position_session_id: i64,
-) -> Result<Option<String>, StoreError> {
-    let row: Option<(String,)> = sqlx::query_as(
-        "SELECT receipt_stamp FROM participation WHERE voter_id = ? AND position_session_id = ?",
-    )
-    .bind(voter_id)
-    .bind(position_session_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    Ok(row.map(|(stamp,)| stamp))
 }
 
 fn fail_group(
@@ -3481,11 +3432,9 @@ async fn commit_admitted(
         })
         .collect();
     match record_participation(conn, entries).await {
-        Ok(outcomes) => {
-            for (&index, outcome) in admitted.iter().zip(outcomes) {
-                results[index] = Some(Ok(SubmitOutcome::Receipt {
-                    receipt_stamp: outcome.receipt_stamp,
-                }));
+        Ok(_) => {
+            for &index in &admitted {
+                results[index] = Some(Ok(SubmitOutcome::Receipt));
             }
         }
         Err(error) => fail_group(results, &admitted, &error.to_string()),
@@ -3509,49 +3458,24 @@ async fn has_participation(
 
 /// Inserts participation rows for a group of submits in one transaction (M6.4).
 /// A row that already exists is left alone and reported as not new, so a retry
-/// returns the same stamp. Nothing here sees a ballot, a choice or a time.
+/// writes nothing. Nothing here sees a ballot, a choice or a time.
 async fn record_participation(
     conn: &mut SqliteConnection,
     entries: Vec<ParticipationEntry>,
 ) -> Result<Vec<ParticipationOutcome>, StoreError> {
     let mut tx = conn.begin().await?;
-    let mut keys: std::collections::HashMap<i64, [u8; 32]> = std::collections::HashMap::new();
     let mut outcomes = Vec::with_capacity(entries.len());
     for entry in entries {
-        let key = if let Some(key) = keys.get(&entry.position_session_id) {
-            *key
-        } else {
-            let stored: Option<(String,)> = sqlx::query_as(
-                "SELECT value FROM settings WHERE key = 'stamp_key_' || (
-                     SELECT p.election_id
-                     FROM position_sessions ps JOIN positions p ON p.id = ps.position_id
-                     WHERE ps.id = ?)",
-            )
-            .bind(entry.position_session_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-            let key = stored
-                .and_then(|(hex,)| key_from_hex(&hex))
-                .ok_or_else(|| {
-                    StoreError::InvalidReference("session or election stamp key not found".into())
-                })?;
-            keys.insert(entry.position_session_id, key);
-            key
-        };
-        let receipt_stamp =
-            election_core::ballot::receipt_stamp(&key, entry.voter_id, entry.position_session_id);
         let inserted = sqlx::query(
-            "INSERT INTO participation (voter_id, position_session_id, receipt_stamp)
-             VALUES (?, ?, ?)
+            "INSERT INTO participation (voter_id, position_session_id)
+             VALUES (?, ?)
              ON CONFLICT (voter_id, position_session_id) DO NOTHING",
         )
         .bind(entry.voter_id)
         .bind(entry.position_session_id)
-        .bind(&receipt_stamp)
         .execute(&mut *tx)
         .await?;
         outcomes.push(ParticipationOutcome {
-            receipt_stamp,
             newly_recorded: inserted.rows_affected() == 1,
         });
     }

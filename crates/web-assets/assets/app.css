@@ -35,9 +35,6 @@
   .block {
     display: block;
   }
-  .contents {
-    display: contents;
-  }
   .hidden {
     display: none;
   }
@@ -526,11 +523,11 @@
   [data-field="countdown"] {
     font-variant-numeric: tabular-nums;
   }
-  #receipt-code, #receipt-stamp, code, kbd, samp {
+  #receipt-code, code, kbd, samp {
     font-family: ui-monospace, Menlo, Consolas, monospace;
     font-variant-numeric: tabular-nums slashed-zero;
   }
-  #receipt-code, #receipt-stamp {
+  #receipt-code {
     display: block;
     font-size: 1rem;
     word-break: break-all;

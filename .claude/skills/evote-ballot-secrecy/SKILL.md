@@ -15,13 +15,13 @@ No file, column, ordering, timestamp, log line, error or metric may let anyone l
 
 - `ballots` lives in `ballots.db`, never in `main.db`, and neither file has a foreign key or reference to the other.
 - A ballot row has: random `id` (primary key, no autoincrement, `WITHOUT ROWID`), `position_session_id`, `sealed_payload`, `inclusion_hash`. Nothing else. No voter ID, timestamp, sequence, rowid order or `created_at`.
-- `participation` has `(voter_id, position_session_id, receipt_stamp)` and `UNIQUE(voter_id, position_session_id)`. No timestamp column.
+- `participation` has `(voter_id, position_session_id)` and `UNIQUE(voter_id, position_session_id)`. No timestamp column.
 - Participation, ballots and `audit_log` are append-only: triggers reject `UPDATE` and `DELETE`. Test the triggers.
 - `audit_log` is hash-chained: `hash = H(prev_hash || canonical(actor, action, detail))`. Use an established hash crate.
 
 ## Write path rules
 
-- Order is fixed: append sealed ballot to the durable spool (fsync) then commit the participation row and receipt stamp, then issue the receipt. Never issue a receipt first.
+- Order is fixed: append sealed ballot to the durable spool (fsync) then commit the participation row, then issue the receipt. Never issue a receipt first.
 - Submit is idempotent by the browser's 128-bit inclusion code. Same code returns the same receipt. A different code from the same voter returns "already voted" and spools nothing.
 - The batch writer moves ballots into `ballots.db` in shuffled order, only when at least 20 are waiting, and always at close. Shuffle with an OS-seeded CSPRNG, not an input-derived order.
 - At close, sort ballots by hash before decryption. Undecryptable or invalid payloads count as invalid.

@@ -822,7 +822,7 @@ pub(crate) mod tests {
             .connect()
             .await
             .unwrap();
-        conn.execute(sqlx::query("INSERT INTO participation VALUES (1, ?, 'r1')").bind(session.id))
+        conn.execute(sqlx::query("INSERT INTO participation VALUES (1, ?)").bind(session.id))
             .await
             .unwrap();
         let (_, live) = fetch(&fixture, &format!("{}/live", console(&fixture))).await;

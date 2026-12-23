@@ -407,10 +407,6 @@ fn router(state: AppState) -> Router {
             "/results/{session_id}/check/code",
             get(receipt_check::code_page).post(receipt_check::code_submit),
         )
-        .route(
-            "/results/{session_id}/check/stamp",
-            get(receipt_check::stamp_page).post(receipt_check::stamp_submit),
-        )
         .route("/session/events", get(live::events))
         .route("/session/state", get(live::state_json_response))
         .route("/", get(voter_web::voter_landing))

@@ -308,9 +308,7 @@ mod tests {
     }
 }
 
-/// Receipt-check requests allowed per window, shared by the inclusion-code
-/// and receipt-stamp lookups (M7 decision 14): one budget, so neither lookup
-/// can be used to probe faster than the other.
+/// Receipt-check requests allowed per window (M7 decision 14).
 pub(crate) const RECEIPT_CHECK_MAX: usize = 120;
 pub(crate) const RECEIPT_CHECK_WINDOW: Duration = Duration::from_secs(60);
 

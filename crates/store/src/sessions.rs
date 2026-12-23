@@ -795,29 +795,6 @@ impl Store {
         Ok(count > 0)
     }
 
-    /// Whether a published, unvoided session's participation rows hold this
-    /// receipt stamp (M7.5-D, decision 14). Reads `main.db` only; it never
-    /// touches `ballots.db`, so a hit reveals nothing about what was voted.
-    /// `false` for an unpublished, voided or unknown session.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the database cannot be read.
-    pub async fn stamp_recorded(&self, session_id: i64, stamp: &str) -> Result<bool, StoreError> {
-        if !self.published_unvoided(session_id).await? {
-            return Ok(false);
-        }
-        let (count,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM participation
-             WHERE position_session_id = ? AND receipt_stamp = ?",
-        )
-        .bind(session_id)
-        .bind(stamp)
-        .fetch_one(&self.main_read)
-        .await?;
-        Ok(count > 0)
-    }
-
     /// Runs R1 to R4 for a session without writing anything: the state the
     /// console shows. A run that must be on the record is
     /// [`Store::reconcile_session`].
@@ -1748,12 +1725,11 @@ impl Store {
     /// Records participation for a group of submits in one transaction and
     /// returns one outcome per entry, in order (M6.4 group commit). Idempotent:
     /// an entry whose voter already has a row for the session is not written
-    /// again and comes back with `newly_recorded = false` and the same stamp.
+    /// again and comes back with `newly_recorded = false`.
     ///
     /// # Errors
     ///
     /// Fails, writing nothing, if a session or voter does not exist or the
-    /// election has no stamp key (it is made when the election opens).
     pub async fn record_participation(
         &self,
         entries: Vec<crate::ParticipationEntry>,

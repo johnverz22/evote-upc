@@ -476,48 +476,16 @@ async fn voiding_flags_every_session_of_the_round_once() {
 }
 
 #[tokio::test]
-async fn opening_an_election_makes_one_stamp_key_and_nothing_logs_it() {
+async fn participation_is_recorded_once_and_a_retry_adds_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
-    let (election, _) = open_election(&store).await;
-    let mut conn = raw(dir.path()).await;
-    let rows: Vec<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = ?")
-        .bind(format!("stamp_key_{election}"))
-        .fetch_all(&mut conn)
-        .await
-        .unwrap();
-    assert_eq!(rows.len(), 1);
-    let key = &rows[0].0;
-    assert_eq!(key.len(), 64);
-    assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
-    // The key is never written to the audit log.
-    let details: Vec<(String,)> = sqlx::query_as("SELECT detail FROM audit_log")
-        .fetch_all(&mut conn)
-        .await
-        .unwrap();
-    assert!(details.iter().all(|(d,)| !d.contains(key.as_str())));
-}
-
-#[tokio::test]
-async fn participation_is_recorded_once_and_a_retry_gets_the_same_stamp() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).await.unwrap();
-    let (election, [first, _, _]) = open_election(&store).await;
+    let (_, [first, _, _]) = open_election(&store).await;
     let started = store.start_session(first, Stage::One, 60).await.unwrap();
     let mut conn = raw(dir.path()).await;
     let (voter,): (i64,) = sqlx::query_as("SELECT id FROM voters LIMIT 1")
         .fetch_one(&mut conn)
         .await
         .unwrap();
-    let (hex,): (String,) = sqlx::query_as("SELECT value FROM settings WHERE key = ?")
-        .bind(format!("stamp_key_{election}"))
-        .fetch_one(&mut conn)
-        .await
-        .unwrap();
-    let mut key = [0_u8; 32];
-    for (slot, pair) in key.iter_mut().zip(hex.as_bytes().chunks(2)) {
-        *slot = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
-    }
     let entry = ParticipationEntry {
         voter_id: voter,
         position_session_id: started.session_id,
@@ -530,13 +498,8 @@ async fn participation_is_recorded_once_and_a_retry_gets_the_same_stamp() {
     let first_try = store.record_participation(vec![entry]).await.unwrap();
     assert_eq!(first_try.len(), 1);
     assert!(first_try[0].newly_recorded);
-    assert_eq!(
-        first_try[0].receipt_stamp,
-        election_core::ballot::receipt_stamp(&key, voter, started.session_id)
-    );
     let retry = store.record_participation(vec![entry]).await.unwrap();
     assert!(!retry[0].newly_recorded);
-    assert_eq!(retry[0].receipt_stamp, first_try[0].receipt_stamp);
     assert_eq!(
         store.participation_count(started.session_id).await.unwrap(),
         1
@@ -564,10 +527,8 @@ async fn an_unknown_session_records_nothing() {
         voter_id: voter,
         position_session_id: started.session_id + 1000,
     };
-    assert!(matches!(
-        store.record_participation(vec![good, bad]).await,
-        Err(StoreError::InvalidReference(_))
-    ));
+    // The foreign key on the session refuses the unknown id.
+    assert!(store.record_participation(vec![good, bad]).await.is_err());
     // The whole group rolled back, including the good entry.
     assert_eq!(
         store.participation_count(started.session_id).await.unwrap(),
@@ -586,7 +547,7 @@ async fn participation_rows_still_carry_no_time_or_order_and_stay_append_only() 
             .await
             .unwrap();
     let names: Vec<&str> = columns.iter().map(|(n,)| n.as_str()).collect();
-    assert_eq!(names, ["voter_id", "position_session_id", "receipt_stamp"]);
+    assert_eq!(names, ["voter_id", "position_session_id"]);
     let (without_rowid,): (i64,) =
         sqlx::query_as("SELECT wr FROM pragma_table_list('participation')")
             .fetch_one(&mut conn)
@@ -744,7 +705,7 @@ mod submit {
     }
 
     #[tokio::test]
-    async fn a_submit_is_spooled_then_recorded_and_gets_the_stamp() {
+    async fn a_submit_is_spooled_then_recorded_and_gets_a_receipt() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).await.unwrap();
         let (position, voters) = election_with_voters(&store, 1).await;
@@ -758,10 +719,7 @@ mod submit {
             .submit_ballot(item(voters[0], session, 1, true))
             .await
             .unwrap();
-        let SubmitOutcome::Receipt { receipt_stamp } = outcome else {
-            panic!("expected a receipt, got {outcome:?}");
-        };
-        assert_eq!(receipt_stamp.len(), 64);
+        assert_eq!(outcome, SubmitOutcome::Receipt);
         assert_eq!(store.participation_count(session).await.unwrap(), 1);
         // Nothing reaches ballots.db until the batch writer (M6.6).
         assert_eq!(store.ballot_count(session).await.unwrap(), 0);
@@ -826,12 +784,12 @@ mod submit {
         assert_eq!(store.participation_count(session).await.unwrap(), 0);
 
         // The owner never got a receipt and retries with the same code (rule 3):
-        // a row and the stamp, and no second ballot in the spool.
+        // a row and the receipt, and no second ballot in the spool.
         let completed = store
             .submit_ballot(item(voters[0], session, 5, true))
             .await
             .unwrap();
-        assert!(matches!(completed, SubmitOutcome::Receipt { .. }));
+        assert!(matches!(completed, SubmitOutcome::Receipt));
         assert_eq!(store.participation_count(session).await.unwrap(), 1);
         assert!(spool.appends.lock().unwrap().is_empty());
 
@@ -870,7 +828,7 @@ mod submit {
             .submit_ballot(item(voters[0], session, 1, true))
             .await
             .unwrap();
-        assert!(matches!(first, SubmitOutcome::Receipt { .. }));
+        assert!(matches!(first, SubmitOutcome::Receipt));
 
         let refused = store
             .submit_ballot(item(voters[1], session, 1, true))
@@ -901,7 +859,7 @@ mod submit {
         .await;
         let receipts = outcomes
             .iter()
-            .filter(|outcome| matches!(outcome, Ok(SubmitOutcome::Receipt { .. })))
+            .filter(|outcome| matches!(outcome, Ok(SubmitOutcome::Receipt)))
             .count();
         let refused = outcomes
             .iter()
@@ -930,7 +888,7 @@ mod submit {
         let first = outcomes[0].as_ref().unwrap();
         let second = outcomes[1].as_ref().unwrap();
         assert_eq!(first, second);
-        assert!(matches!(first, SubmitOutcome::Receipt { .. }));
+        assert!(matches!(first, SubmitOutcome::Receipt));
         assert_eq!(store.participation_count(session).await.unwrap(), 1);
         assert_eq!(*spool.appends.lock().unwrap(), vec![(session, 1)]);
     }
@@ -978,7 +936,7 @@ mod submit {
             .submit_ballot(item(voters[0], session, 1, true))
             .await
             .unwrap();
-        assert!(matches!(retry, SubmitOutcome::Receipt { .. }));
+        assert!(matches!(retry, SubmitOutcome::Receipt));
         assert_eq!(store.participation_count(session).await.unwrap(), 1);
     }
 
@@ -1002,7 +960,7 @@ mod submit {
         assert!(
             outcomes
                 .into_iter()
-                .all(|o| matches!(o, Ok(SubmitOutcome::Receipt { .. })))
+                .all(|o| matches!(o, Ok(SubmitOutcome::Receipt)))
         );
         assert_eq!(store.participation_count(session).await.unwrap(), 10);
         // One fdatasync for the whole group, carrying all ten records.
@@ -1026,7 +984,7 @@ mod submit {
         let mut receipts = 0_i64;
         for outcome in outcomes {
             match outcome {
-                Ok(SubmitOutcome::Receipt { .. }) => receipts += 1,
+                Ok(SubmitOutcome::Receipt) => receipts += 1,
                 Err(StoreError::Busy) => {}
                 other => panic!("unexpected submit outcome: {other:?}"),
             }
@@ -1153,7 +1111,7 @@ mod submit {
                 .submit_ballot(item(*voter, session, u8::try_from(n).unwrap(), true))
                 .await
                 .unwrap();
-            assert!(matches!(outcome, SubmitOutcome::Receipt { .. }));
+            assert!(matches!(outcome, SubmitOutcome::Receipt));
         }
         assert_eq!(store.ballot_count(session).await.unwrap(), 0);
         assert_eq!(spooled(dir.path(), session), 19);
@@ -1339,7 +1297,7 @@ mod submit {
             .submit_ballot(item(voters[3], session, 99, true))
             .await
             .unwrap();
-        assert!(matches!(completed, SubmitOutcome::Receipt { .. }));
+        assert!(matches!(completed, SubmitOutcome::Receipt));
         assert_eq!(store.participation_count(session).await.unwrap(), 4);
         assert_eq!(store.ballot_count(session).await.unwrap(), 4);
         let totals = store.finish_session_ballots(session).await.unwrap();
@@ -1475,10 +1433,7 @@ mod submit {
                     "inclusion_hash",
                 ],
             ),
-            (
-                "participation",
-                vec!["voter_id", "position_session_id", "receipt_stamp"],
-            ),
+            ("participation", vec!["voter_id", "position_session_id"]),
         ] {
             let pool = if table == "ballots" {
                 &store.ballots_read
@@ -1595,20 +1550,16 @@ mod submit {
                 .submit_ballot(item(voters[n], session, seed(n), true))
                 .await
                 .unwrap();
-            assert!(matches!(outcome, SubmitOutcome::Receipt { .. }));
+            assert!(matches!(outcome, SubmitOutcome::Receipt));
         }
 
         // Row 3, after the participation commit, before the reply arrives: the
         // voter holds no receipt but the row and the spool record exist.
-        let SubmitOutcome::Receipt {
-            receipt_stamp: lost_reply,
-        } = store
+        let lost_reply = store
             .submit_ballot(item(voters[3], session, seed(3), true))
             .await
-            .unwrap()
-        else {
-            panic!("expected a receipt");
-        };
+            .unwrap();
+        assert_eq!(lost_reply, SubmitOutcome::Receipt);
 
         // Row 2, after the spool fsync, before the participation commit: a
         // durable record and no row for voter 4.
@@ -1653,12 +1604,7 @@ mod submit {
             .submit_ballot(item(voters[3], session, seed(3), true))
             .await
             .unwrap();
-        assert_eq!(
-            again,
-            SubmitOutcome::Receipt {
-                receipt_stamp: lost_reply
-            }
-        );
+        assert_eq!(again, lost_reply);
         assert_eq!(store.participation_count(session).await.unwrap(), 4);
         assert_eq!(store.ballot_count(session).await.unwrap(), 5);
 
@@ -1667,7 +1613,7 @@ mod submit {
             .submit_ballot(item(voters[4], session, seed(4), true))
             .await
             .unwrap();
-        assert!(matches!(claimed, SubmitOutcome::Receipt { .. }));
+        assert!(matches!(claimed, SubmitOutcome::Receipt));
         assert_eq!(store.participation_count(session).await.unwrap(), 5);
         assert_eq!(store.ballot_count(session).await.unwrap(), 5);
 
@@ -1684,7 +1630,7 @@ mod submit {
             .submit_ballot(item(voters[0], session, seed(0), true))
             .await
             .unwrap();
-        assert!(matches!(fresh, SubmitOutcome::Receipt { .. }));
+        assert!(matches!(fresh, SubmitOutcome::Receipt));
 
         // The close: every receipted ballot is present exactly once.
         let totals = store.finish_session_ballots(session).await.unwrap();
@@ -1731,12 +1677,12 @@ mod submit {
             .submit_ballot(item(voters[0], session, 1, true))
             .await
             .unwrap();
-        assert!(matches!(receipt, SubmitOutcome::Receipt { .. }));
+        assert!(matches!(receipt, SubmitOutcome::Receipt));
         let second = store
             .submit_ballot(item(voters[1], session, 2, true))
             .await
             .unwrap();
-        assert!(matches!(second, SubmitOutcome::Receipt { .. }));
+        assert!(matches!(second, SubmitOutcome::Receipt));
         assert_eq!(store.participation_count(session).await.unwrap(), 2);
     }
 
@@ -1771,7 +1717,7 @@ mod submit {
                 .submit_ballot(item(*voter, session, u8::try_from(n).unwrap(), true))
                 .await
                 .unwrap();
-            assert!(matches!(outcome, SubmitOutcome::Receipt { .. }));
+            assert!(matches!(outcome, SubmitOutcome::Receipt));
         }
         barrier(&store).await;
         assert_eq!(store.participation_count(session).await.unwrap(), 20);
@@ -4466,17 +4412,10 @@ async fn the_receipt_lookups_answer_only_for_a_published_session() {
     store.seal_session_ballots(session).await.unwrap();
     let hash = store.ballots_sorted(session).await.unwrap()[0].inclusion_hash;
     let mut conn = raw(dir.path()).await;
-    let (stamp,): (String,) =
-        sqlx::query_as("SELECT receipt_stamp FROM participation WHERE position_session_id = ?")
-            .bind(session)
-            .fetch_one(&mut conn)
-            .await
-            .unwrap();
 
     // Tallied but unpublished: even real values answer false.
     store.record_tally(session, tally_write()).await.unwrap();
     assert!(!store.ballot_included(session, &hash).await.unwrap());
-    assert!(!store.stamp_recorded(session, &stamp).await.unwrap());
 
     sqlx::query(
         "UPDATE tallies SET published_at = '2026-12-07T01:00:00.000Z', \
@@ -4489,15 +4428,7 @@ async fn the_receipt_lookups_answer_only_for_a_published_session() {
 
     assert!(store.ballot_included(session, &hash).await.unwrap());
     assert!(!store.ballot_included(session, &[9_u8; 32]).await.unwrap());
-    assert!(store.stamp_recorded(session, &stamp).await.unwrap());
-    assert!(
-        !store
-            .stamp_recorded(session, &"0".repeat(64))
-            .await
-            .unwrap()
-    );
     assert!(!store.ballot_included(session + 50, &hash).await.unwrap());
-    assert!(!store.stamp_recorded(session + 50, &stamp).await.unwrap());
 }
 
 // ---- M7.5 group 4: the printed results facts -------------------------------

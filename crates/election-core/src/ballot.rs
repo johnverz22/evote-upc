@@ -1,9 +1,9 @@
-//! The plaintext of a ballot, the inclusion hash and the receipt stamp.
+//! The plaintext of a ballot and the inclusion hash.
 //!
 //! The browser seals a fixed-size plaintext to the election public key
-//! (`docs/software-plan.md` section 8, M6 decisions 1 to 3 and 9). This module
+//! (`docs/software-plan.md` section 8, M6 decisions 1 to 3). This module
 //! is the pure side of that format: it builds and reads the plaintext and
-//! computes the two values the server stores. It does no I/O and no
+//! computes the inclusion hash the server stores. It does no I/O and no
 //! cryptography beyond hashing.
 //!
 //! Layout of the 256-byte plaintext, all integers big endian:
@@ -19,7 +19,6 @@
 //! ephemeral key, plaintext, 16-byte tag), so an abstention and a vote look the
 //! same in storage.
 
-use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
 /// Size of the plaintext before sealing.
@@ -36,7 +35,6 @@ pub const PADDING_LEN: usize = PLAINTEXT_LEN - HEADER_LEN;
 pub const INCLUSION_CODE_LEN: usize = 16;
 
 const INCLUSION_DOMAIN: &[u8] = b"evote/inclusion/v1";
-const STAMP_DOMAIN: &[u8] = b"evote/stamp/v1";
 
 /// What a voter chose.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -145,32 +143,6 @@ pub fn inclusion_hash(code: &[u8; INCLUSION_CODE_LEN]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// The receipt stamp for a voter in a session (decision 9): HMAC-SHA256 under
-/// the per-election `stamp_key`, hex encoded. It carries no time, and the same
-/// inputs always give the same stamp, so a retry returns an identical receipt.
-#[must_use]
-pub fn receipt_stamp(stamp_key: &[u8; 32], voter_id: i64, position_session_id: i64) -> String {
-    let mut message = Vec::with_capacity(STAMP_DOMAIN.len() + 16);
-    message.extend_from_slice(STAMP_DOMAIN);
-    message.extend_from_slice(&voter_id.to_be_bytes());
-    message.extend_from_slice(&position_session_id.to_be_bytes());
-    let mac = hmac_sha256(stamp_key, &message);
-    mac.iter().fold(String::with_capacity(64), |mut acc, byte| {
-        use std::fmt::Write as _;
-        let _ = write!(acc, "{byte:02x}");
-        acc
-    })
-}
-
-/// HMAC-SHA256 from the established `hmac` crate (no hand-written crypto).
-fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
-    // HMAC accepts a key of any length, so this cannot fail.
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key)
-        .unwrap_or_else(|_| unreachable!("HMAC takes any key length"));
-    mac.update(message);
-    mac.finalize().into_bytes().into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,31 +204,6 @@ mod tests {
             inclusion_hash(&code),
             inclusion_hash(&[8_u8; INCLUSION_CODE_LEN])
         );
-    }
-
-    #[test]
-    fn hmac_matches_the_rfc_4231_vector() {
-        // RFC 4231 test case 2 uses a 4-byte key; pad it to our fixed 32-byte
-        // key length with zeros, which HMAC treats as the same key.
-        let mut key = [0_u8; 32];
-        key[..4].copy_from_slice(b"Jefe");
-        let mac = hmac_sha256(&key, b"what do ya want for nothing?");
-        let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(
-            hex,
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-    }
-
-    #[test]
-    fn the_stamp_is_deterministic_and_depends_on_every_input() {
-        let key = [3_u8; 32];
-        let stamp = receipt_stamp(&key, 10, 4);
-        assert_eq!(stamp.len(), 64);
-        assert_eq!(stamp, receipt_stamp(&key, 10, 4));
-        assert_ne!(stamp, receipt_stamp(&key, 11, 4));
-        assert_ne!(stamp, receipt_stamp(&key, 10, 5));
-        assert_ne!(stamp, receipt_stamp(&[4_u8; 32], 10, 4));
     }
 
     proptest! {

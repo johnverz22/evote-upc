@@ -155,8 +155,8 @@ impl Election {
     }
 
     /// One real submit by roll voter `index` for `session_id`. Returns the
-    /// `(inclusion code, receipt stamp)` of the receipt.
-    async fn vote(&self, index: usize, session_id: i64, choice: Choice) -> (String, String) {
+    /// inclusion code of the receipt.
+    async fn vote(&self, index: usize, session_id: i64, choice: Choice) -> String {
         let account = &self.voters[index];
         let voter = self.harness.unlock(&account.device, account.pin).await;
         let code = format!("{:032x}", self.code.fetch_add(1, Ordering::Relaxed) + 1);
@@ -175,10 +175,7 @@ impl Election {
                 .unwrap(),
         )
         .unwrap();
-        (
-            body["inclusion_code"].as_str().unwrap().to_owned(),
-            body["receipt_stamp"].as_str().unwrap().to_owned(),
-        )
+        body["inclusion_code"].as_str().unwrap().to_owned()
     }
 
     /// Closes `session_id` and runs the tick: final batch, seal,
@@ -300,8 +297,8 @@ struct Flow {
     section_s2: i64,
     vacancy_s1: i64,
     vacancy_s2: i64,
-    /// `(inclusion code, receipt stamp)` of the first national ballot.
-    national_receipt: (String, String),
+    /// The inclusion code of the first national ballot.
+    national_receipt: String,
 }
 
 /// CP0. Builds the election: the invented fixture keys, a manual clock, a
@@ -795,8 +792,8 @@ async fn cp3_vacancy_runs_a_new_round_and_shows_on_the_printed_page() {
     assert!(printed.contains("Vac Two"), "{printed}");
 }
 
-// CP4. After the full run: a receipt check passes for a real code and
-// stamp, the printed page lists every result with both fingerprints and the
+// CP4. After the full run: a receipt check passes for a real code, the
+// printed page lists every result with both fingerprints and the
 // binary hash, every evidence package verifies against the stored signing
 // key, and the audit chain verifies and lists every step in order.
 #[tokio::test]
@@ -804,8 +801,8 @@ async fn cp4_receipts_print_evidence_and_the_audit_chain_all_verify() {
     let e = election_with_keys().await;
     let flow = run_all(&e).await;
 
-    // The receipt check: one code and one stamp from the national session.
-    let (code, stamp) = &flow.national_receipt;
+    // The receipt check: one code from the national session.
+    let code = &flow.national_receipt;
     let check_get = e
         .harness
         .app
@@ -827,38 +824,26 @@ async fn cp4_receipts_print_evidence_and_the_audit_chain_all_verify() {
         .unwrap()
         .to_owned();
     let csrf = csrf_cookie.split_once('=').unwrap().1.to_owned();
-    for (field, value, expected) in [
-        ("code", code.clone(), "is in the published ballot list"),
-        ("stamp", stamp.clone(), "is recorded for this session"),
-    ] {
-        let uri = if field == "code" {
-            format!("/results/{}/check/code", flow.national_s1)
-        } else {
-            format!("/results/{}/check/stamp", flow.national_s1)
-        };
-        let response = e
-            .harness
-            .app
-            .clone()
-            .oneshot(
-                Request::post(&uri)
-                    .header(header::COOKIE, &csrf_cookie)
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(format!("csrf={csrf}&{field}={value}")))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "{uri}");
-        let body = axum::body::to_bytes(response.into_body(), 1024 * 256)
-            .await
-            .unwrap();
-        assert!(
-            String::from_utf8_lossy(&body).contains(expected),
-            "{field} check: {}",
-            String::from_utf8_lossy(&body)
-        );
-    }
+    let uri = format!("/results/{}/check/code", flow.national_s1);
+    let response = e
+        .harness
+        .app
+        .clone()
+        .oneshot(
+            Request::post(&uri)
+                .header(header::COOKIE, &csrf_cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf={csrf}&code={code}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "{uri}");
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 256)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("is in the published ballot list"), "{body}");
 
     // The printed page: every published result, both fingerprints, binary hash.
     let printed = get_operator(&e, &format!("/operator/elections/{}/print", e.election)).await;
