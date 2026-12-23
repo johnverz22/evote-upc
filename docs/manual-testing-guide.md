@@ -104,7 +104,7 @@ Use a normal Chrome window (not Incognito) for the operator.
    - **Step 5 — Enrollment:** Click **Start enrollment** to display the universal QR code and voter URL. Voters enroll on their phones now (see Section 5). Only enrolled voters with an active device count toward `R` (the registered-voter base for Stage 1's two-thirds rule). Click **Continue** when ready.
    - **Step 6 — Launch:**
      - Optionally edit **Stage 1 name** (default `Nomination`), **Stage 2 name** (default `Election`), and **Duration of each stage** (`10–3600` s), then click **Save**.
-     - Keys import automatically: because `EVOTE_KEY_DIR` points at `/tmp/evote-manual/keys`, the server reads `election.pub` and `signing.pub` itself — no pasting needed. The paste forms remain as a fallback if the directory is not mounted.
+     - The signing key imports automatically: because `EVOTE_KEY_DIR` points at `/tmp/evote-manual/keys`, the server reads `signing.pub` itself — no pasting needed. The paste form remains as a fallback if the directory is not mounted.
      - Verify the **Readiness** checklist is clear (every item links to where it is fixed; nominees are confirmed on the console before each position starts). While any item is missing, **Open voting** stays disabled and the page says "Complete every readiness item above before opening voting."
      - Click **Open voting** once the checklist is clear (this closes enrollment, freezes `R` and the roll, and opens the **Console**).
 

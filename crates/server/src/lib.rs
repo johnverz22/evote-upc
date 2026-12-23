@@ -316,10 +316,6 @@ fn router(state: AppState) -> Router {
         .route("/operator/elections/{id}/open", post(open_election))
         .route("/operator/elections/{id}/close", post(close_election))
         .route(
-            "/operator/elections/{id}/public-key",
-            post(import_public_key),
-        )
-        .route(
             "/operator/elections/{id}/signing-key",
             post(import_signing_key),
         )
@@ -957,48 +953,6 @@ async fn reject_correction(
     {
         Ok(()) => Redirect::to(&next).into_response(),
         Err(error) => operator_error_response(error, &next),
-    }
-}
-
-#[derive(Deserialize)]
-struct ImportPublicKeyForm {
-    public_key_hex: String,
-    expected_fingerprint: Option<String>,
-    setup: Option<String>,
-}
-
-async fn import_public_key(
-    State(store): State<Store>,
-    Path(id): Path<i64>,
-    Form(form): Form<ImportPublicKeyForm>,
-) -> Response {
-    let key_bytes = match keys::parse_public_key_hex(&form.public_key_hex) {
-        Ok(k) => k,
-        Err(error) => {
-            return operator_message_response(
-                StatusCode::BAD_REQUEST,
-                &error.to_string(),
-                &key_back(id, form.setup.as_deref()),
-            );
-        }
-    };
-    let actual_fp = election_core::audit::sha256_hex(&key_bytes);
-    if let Some(expected) = form
-        .expected_fingerprint
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && !expected.eq_ignore_ascii_case(&actual_fp)
-    {
-        return operator_message_response(
-            StatusCode::BAD_REQUEST,
-            "Public key fingerprint does not match.",
-            &key_back(id, form.setup.as_deref()),
-        );
-    }
-    match store.import_election_public_key(id, &key_bytes).await {
-        Ok(_) => Redirect::to(&key_back(id, form.setup.as_deref())).into_response(),
-        Err(error) => operator_error_response(error, &key_back(id, form.setup.as_deref())),
     }
 }
 

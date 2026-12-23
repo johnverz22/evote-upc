@@ -51,8 +51,8 @@ pub struct SealedSession {
 pub struct EvidenceFacts {
     pub election_id: i64,
     pub election_name: String,
-    /// The election public key as stored (32 bytes).
-    pub election_public_key: Vec<u8>,
+    /// The public half of this session's ballot key (32 bytes).
+    pub ballot_public_key: Vec<u8>,
     /// The imported signing public key, 64 hex characters, if imported.
     pub signing_public_key_hex: Option<String>,
     pub position_id: i64,
@@ -1363,11 +1363,12 @@ impl Store {
             Option<String>,
         );
         let row: Option<FactsRow> = sqlx::query_as(
-            "SELECT e.id, e.name, e.public_key, p.id, p.title, s.stage, e.roll_hash,
+            "SELECT e.id, e.name, k.public_key, p.id, p.title, s.stage, e.roll_hash,
                     p.registered_count, s.closed_at, s.voided_at
              FROM position_sessions s
              JOIN positions p ON p.id = s.position_id
              JOIN elections e ON e.id = p.election_id
+             LEFT JOIN session_ballot_keys k ON k.position_session_id = s.id
              WHERE s.id = ?",
         )
         .bind(session_id)
@@ -1395,8 +1396,7 @@ impl Store {
             return Err(bad("the session was voided"));
         }
         let stage = Stage::from_number(stage).ok_or_else(|| bad("bad stage"))?;
-        let election_public_key =
-            public_key.ok_or_else(|| bad("the election has no public key"))?;
+        let ballot_public_key = public_key.ok_or_else(|| bad("the session has no ballot key"))?;
         let roll_hash = roll_hash.ok_or_else(|| bad("the election roll is not frozen"))?;
         let registered_count = registered
             .and_then(|r| u64::try_from(r).ok())
@@ -1415,7 +1415,7 @@ impl Store {
         Ok(EvidenceFacts {
             election_id,
             election_name,
-            election_public_key,
+            ballot_public_key,
             signing_public_key_hex: self.signing_public_key_hex(election_id).await?,
             position_id,
             position_title,

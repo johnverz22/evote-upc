@@ -36,9 +36,9 @@ pub enum AssembleError {
     /// The audit chain does not verify from genesis (R3).
     #[error("the audit chain does not verify: {0}")]
     AuditChain(String),
-    /// The election has no 32-byte public key.
-    #[error("the election public key is not 32 bytes")]
-    ElectionKey,
+    /// The session has no 32-byte ballot public key.
+    #[error("the ballot public key is not 32 bytes")]
+    BallotKey,
     /// No signing public key was imported for the election.
     #[error("no signing public key was imported for this election")]
     SigningKeyNotImported,
@@ -97,11 +97,11 @@ pub fn assemble(
     if verifying.to_bytes() != imported {
         return Err(AssembleError::SigningKeyMismatch);
     }
-    let election_key: [u8; 32] = facts
-        .election_public_key
+    let ballot_key: [u8; 32] = facts
+        .ballot_public_key
         .as_slice()
         .try_into()
-        .map_err(|_| AssembleError::ElectionKey)?;
+        .map_err(|_| AssembleError::BallotKey)?;
 
     let ballots: Vec<_> = facts
         .ballots
@@ -169,7 +169,7 @@ pub fn assemble(
         ballots,
         audit: audit_slice,
         binary_hash: binary_hash.to_owned(),
-        election_key_fingerprint: audit::sha256_hex(&election_key),
+        election_key_fingerprint: audit::sha256_hex(&ballot_key),
         signing_key_fingerprint: audit::sha256_hex(&verifying.to_bytes()),
     };
     body.check_shape().map_err(AssembleError::Shape)?;
@@ -227,7 +227,7 @@ mod tests {
     const SESSION: i64 = 9;
     const BINARY: &str = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
 
-    fn election_secret() -> SecretKey {
+    fn ballot_secret() -> SecretKey {
         SecretKey::from_bytes([42_u8; 32])
     }
 
@@ -237,7 +237,7 @@ mod tests {
 
     fn sealed(choice: Choice, tag: u8) -> SealedBallot {
         let plaintext = ballot::encode(SESSION as u64, choice, &[tag; PADDING_LEN]);
-        let payload = election_secret()
+        let payload = ballot_secret()
             .public_key()
             .seal(&mut OsRng, &plaintext)
             .unwrap();
@@ -293,7 +293,7 @@ mod tests {
         EvidenceFacts {
             election_id: 1,
             election_name: "Invented Election".to_owned(),
-            election_public_key: election_secret().public_key().as_bytes().to_vec(),
+            ballot_public_key: ballot_secret().public_key().as_bytes().to_vec(),
             signing_public_key_hex: Some(hex::encode(signing_key().verifying_key().to_bytes())),
             position_id: 4,
             position_title: "Youth President".to_owned(),
@@ -313,7 +313,7 @@ mod tests {
     }
 
     fn tally_of(facts: &EvidenceFacts) -> TallyRecord {
-        count_ballots(&facts.ballots, &election_secret(), SESSION as u64, &[1, 2])
+        count_ballots(&facts.ballots, &ballot_secret(), SESSION as u64, &[1, 2])
     }
 
     fn built() -> Evidence {
@@ -357,7 +357,7 @@ mod tests {
         );
         assert_eq!(
             package.body.election_key_fingerprint,
-            audit::sha256_hex(&facts.election_public_key)
+            audit::sha256_hex(&facts.ballot_public_key)
         );
         assert_eq!(
             package.body.signing_key_fingerprint,
@@ -481,7 +481,7 @@ mod tests {
     #[test]
     fn the_package_text_holds_no_plaintext_choice_or_secret_key() {
         let json = String::from_utf8(built().to_json()).unwrap();
-        // The election secret and the signing secret are never in the text.
+        // The ballot secret and the signing secret are never in the text.
         assert!(!json.contains(&hex::encode([42_u8; 32])));
         assert!(!json.contains(&hex::encode([7_u8; 32])));
         // A decoded ballot would show the session id and padding in clear; the

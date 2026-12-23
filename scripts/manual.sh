@@ -56,4 +56,4 @@ exec docker run --rm \
   -e EVOTE_OPERATOR_PASSWORD="${EVOTE_OPERATOR_PASSWORD:-test-operator-password-123}" \
   -e EVOTE_KEY_PASSPHRASE="${EVOTE_KEY_PASSPHRASE:-test-key-passphrase-1234}" \
   "$IMAGE" \
-  sh -c 'set -e; mkdir -p /tmp/evote-manual/data /tmp/evote-manual/keys; if [ ! -f /tmp/evote-manual/.bootstrapped ]; then /workspace/target/release/server operator-init && { [ -f /tmp/evote-manual/keys/election.pub ] || /workspace/target/release/server keygen /tmp/evote-manual/keys; } && touch /tmp/evote-manual/.bootstrapped || exit 1; fi; socat TCP-LISTEN:8080,bind=0.0.0.0,fork,reuseaddr TCP:127.0.0.1:18080 & EVOTE_ADDR=127.0.0.1:18080 exec /workspace/target/release/server'
+  sh -c 'set -e; mkdir -p /tmp/evote-manual/data /tmp/evote-manual/keys; if [ ! -f /tmp/evote-manual/.bootstrapped ]; then /workspace/target/release/server operator-init && { [ -f /tmp/evote-manual/keys/signing.pub ] || /workspace/target/release/server keygen /tmp/evote-manual/keys; } && touch /tmp/evote-manual/.bootstrapped || exit 1; fi; socat TCP-LISTEN:8080,bind=0.0.0.0,fork,reuseaddr TCP:127.0.0.1:18080 & EVOTE_ADDR=127.0.0.1:18080 exec /workspace/target/release/server'

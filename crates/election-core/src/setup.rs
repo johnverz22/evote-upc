@@ -460,7 +460,6 @@ pub struct ReadinessInput {
     pub enrolled_voters: u64,
     /// Devices waiting for operator approval. They do not count as registered.
     pub pending_approvals: u64,
-    pub has_public_key: bool,
     pub has_signing_key: bool,
     pub startup_checks_ok: bool,
 }
@@ -473,7 +472,6 @@ pub enum MissingItem {
     EmptyRoll,
     NoEnrolledVoters,
     PendingApprovals,
-    NoPublicKey,
     NoSigningKey,
     StartupChecksFailing,
 }
@@ -487,7 +485,6 @@ impl MissingItem {
             Self::EmptyRoll => "empty_roll",
             Self::NoEnrolledVoters => "no_enrolled_voters",
             Self::PendingApprovals => "pending_approvals",
-            Self::NoPublicKey => "no_public_key",
             Self::NoSigningKey => "no_signing_key",
             Self::StartupChecksFailing => "startup_checks_failing",
         }
@@ -501,7 +498,6 @@ impl MissingItem {
             Self::EmptyRoll => "Add voters to the roll.",
             Self::NoEnrolledVoters => "At least one voter must enroll a phone.",
             Self::PendingApprovals => "Approve or revoke the enrollments that are waiting.",
-            Self::NoPublicKey => "Import the tally public key.",
             Self::NoSigningKey => "Import the signing key.",
             Self::StartupChecksFailing => "Fix the failing start-up checks.",
         }
@@ -524,9 +520,6 @@ pub fn missing_items(input: &ReadinessInput) -> Vec<MissingItem> {
     }
     if input.pending_approvals > 0 {
         missing.push(MissingItem::PendingApprovals);
-    }
-    if !input.has_public_key {
-        missing.push(MissingItem::NoPublicKey);
     }
     if !input.has_signing_key {
         missing.push(MissingItem::NoSigningKey);
@@ -812,7 +805,6 @@ mod tests {
             roll_voters: 100,
             enrolled_voters: 80,
             pending_approvals: 0,
-            has_public_key: true,
             has_signing_key: true,
             startup_checks_ok: true,
         }
@@ -830,7 +822,6 @@ mod tests {
             roll_voters: 0,
             enrolled_voters: 0,
             pending_approvals: 0,
-            has_public_key: false,
             has_signing_key: false,
             startup_checks_ok: false,
         };
@@ -839,7 +830,6 @@ mod tests {
             [
                 MissingItem::NoPositions,
                 MissingItem::EmptyRoll,
-                MissingItem::NoPublicKey,
                 MissingItem::NoSigningKey,
                 MissingItem::StartupChecksFailing,
             ]
@@ -871,7 +861,6 @@ mod tests {
             MissingItem::EmptyRoll,
             MissingItem::NoEnrolledVoters,
             MissingItem::PendingApprovals,
-            MissingItem::NoPublicKey,
             MissingItem::NoSigningKey,
             MissingItem::StartupChecksFailing,
         ];

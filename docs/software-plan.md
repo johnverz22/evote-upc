@@ -39,7 +39,7 @@ One signed-in person holds all duties. The app compensates for the missing separ
 
 - **Second factor for sensitive actions: deferred.** TOTP and fresh-code step-up are not built. Operators sign in with username and password. Voiding a session, vacating a result, deciding a tie, disqualifying a top-three nominee, overriding nominee eligibility, acknowledging R4 flags require a typed reason and an audit entry. Routine actions such as opening, closing, extending or resuming sessions, corrections, enrollment approval, device revocation and counting are audited with fixed action wording.
 - **Everything is audited.** Sensitive decisions retain typed reasons; routine actions retain an audit entry without asking the operator to write a reason.
-- **Keys stay off the server.** The tally private key and signing key live on the operator's USB stick and are loaded into memory only to sign or tally.
+- **Keys.** The server holds each position session's private ballot key only until its count is saved (section 9.1). The signing key stays on the operator's USB stick until migration task T1.4.
 - **No voter self-service.** Voters cannot revoke or re-enroll a phone. Only the operator can.
 
 ### 2.1 Operator account and session
@@ -237,14 +237,14 @@ One public state value with a version number (phase, position title, scope in wo
 
 ## 8. Voting and secrecy
 
-- The browser seals each choice to the election public key before it leaves the phone, using a vendored library that works over plain HTTP. The server never sees a choice in the clear.
+- The browser seals each choice to the session's ballot public key before it leaves the phone, using a vendored library that works over plain HTTP. The server never sees a choice in the clear.
 - Submit is idempotent: the browser sends a random 128-bit inclusion code, and a retry with the same code returns the same receipt.
 - `participation` is unique per `(voter_id, position_session_id)`. Eligibility is checked server-side: the voter is a roll voter inside the position's scope, with an active device.
 - Participation and ballots live in two separate SQLite files that never reference each other. Ballot rows have a random ID, no timestamp and no voter reference. Participation rows carry no timestamp.
 - Writes go through one writer: the sealed ballot is appended to a durable spool, then the participation row and receipt are committed, and a batch writer moves ballots into the ballots file in shuffled order once at least 20 are waiting and always at close.
 - At close the ballot list is sorted by hash before decryption. Payloads that do not decrypt to a valid choice are counted as invalid.
-- The tally private key is loaded from the operator's USB stick only to tally.
-- **No live candidate counts.** During a session the console and the venue display show turnout only. Candidate counts first exist when the operator tallies after close and are released automatically after required checks and decisions. A live count would reveal each voter's choice to anyone who knows who just voted, and early counts could sway voters still in the queue; the shuffled batches of 20 or more exist to prevent the first. Decided 2026-12-06 (live-results issue, option B). An operator-only live view would need the tally key on the server during voting and is not adopted.
+- The private ballot key of a session is read only to tally it, and deleted with the saved tally (section 9.1).
+- **No live candidate counts.** During a session the console and the venue display show turnout only. Candidate counts first exist when the operator tallies after close and are released automatically after required checks and decisions. A live count would reveal each voter's choice to anyone who knows who just voted, and early counts could sway voters still in the queue; the shuffled batches of 20 or more exist to prevent the first. Decided 2026-12-06 (live-results issue, option B). An operator-only live view would use the ballot key during voting and is not adopted.
 - Triggers reject UPDATE and DELETE on participation, ballots and the audit log. The audit log is hash-chained, and every session produces a signed evidence package (sorted ballot hashes, Merkle root, counts, anonymous tally, `R`, the approved list, the audit slice, the signature).
 - Reconciliation at every close: participation count equals ballots committed and receipts issued, the spool is empty, the Merkle root and hash chain verify, and every participant is a roll voter inside the position's scope with an active device. R1-R3 failure blocks tallying; R4 flags block release until acknowledged with a reason.
 - The app records its own binary hash in the audit log at start.
@@ -277,14 +277,14 @@ SQLite, in `main.db` unless noted.
 
 ### 9.1 Keys
 
-An offline operator command generates the election key pair and the signing key, writes the private keys encrypted to the operator's USB stick, and the server imports only the public keys.
+**Ballot keys.** The server makes one X25519 key pair for each position session, inside the transaction that starts it. The ballot page publishes the public half. The private half is kept in `main.db` (`session_private_keys`) and deleted in the transaction that saves the tally, with `secure_delete` on and a WAL checkpoint after it. A count that fails keeps the key. After a saved count the ballots cannot be opened again, so there is no later recount from ballots.
 
-- **Encryption format.** Private keys are written as `age` files encrypted with a passphrase (scrypt), using an established crate. No format or key derivation is hand-rolled. The scrypt work factor is one documented constant, and a test decrypts a committed fixture made from invented keys.
-- **Files.** `election.key.age` and `signing.key.age` on the USB stick; public keys and their fingerprints as plain files that the server imports.
-- **Key types.** X25519 for the election key pair and Ed25519 for the signing key.
+**Signing key** (to be removed by task T1.4 of the migration plan). An offline operator command generates it and writes the private key encrypted to the operator's USB stick; the server imports only the public key.
+
+- **Encryption format.** The private key is an `age` file encrypted with a passphrase (scrypt), using an established crate. The scrypt work factor is one documented constant, and a test decrypts a committed fixture made from invented keys.
+- **Files.** `signing.key.age` on the USB stick; the Ed25519 public key and its fingerprint as plain files.
 - **Passphrase entry.** A terminal prompt in the offline command only, never an argument or environment variable.
-- **Signing key.** The server also imports the Ed25519 signing public key.
-- **Use at tally and signing.** The operator types the passphrase on the console (loopback only until HTTPS) when tallying or signing a top-3 approval. Keys are decrypted into zeroized memory, checked against the imported public keys, used, and dropped in the same request. They are never stored, logged or held in application state (M7 decision 3).
+- **Use at tally and signing.** The operator types the passphrase on the console (loopback only until HTTPS) when tallying or signing a top-3 approval. The key is decrypted into zeroized memory, checked against the imported public key, used, and dropped in the same request.
 
 ### 9.2 Spool recovery
 

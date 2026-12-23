@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+crypto_box.workspace = true
 election-core.workspace = true
 evidence-format.workspace = true
 getrandom.workspace = true
@@ -13,9 +14,9 @@ roll.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
-crypto_box.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 

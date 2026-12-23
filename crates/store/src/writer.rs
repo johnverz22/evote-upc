@@ -208,11 +208,6 @@ enum Command {
         reason: String,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
-    ImportElectionPublicKey {
-        election_id: i64,
-        public_key: Vec<u8>,
-        reply: oneshot::Sender<Result<String, StoreError>>,
-    },
     ImportWriteOnceKey {
         election_id: i64,
         kind: WriteOnceKey,
@@ -723,21 +718,6 @@ impl WriterHandle {
         })
         .await
     }
-    pub(crate) async fn import_election_public_key(
-        &self,
-        election_id: i64,
-        public_key: &[u8],
-    ) -> Result<String, StoreError> {
-        let (reply, response) = oneshot::channel();
-        self.tx
-            .try_send(Command::ImportElectionPublicKey {
-                election_id,
-                public_key: public_key.to_vec(),
-                reply,
-            })
-            .map_err(map_send_error)?;
-        response.await.map_err(|_| StoreError::WriterStopped)?
-    }
     pub(crate) async fn import_write_once_key(
         &self,
         election_id: i64,
@@ -1119,14 +1099,6 @@ async fn run(mut conn: SqliteConnection, mut side: BallotSide, mut rx: mpsc::Rec
                 reply,
             } => {
                 let result = decide_correction(&mut conn, correction_id, approve, &reason).await;
-                let _ = reply.send(result);
-            }
-            Command::ImportElectionPublicKey {
-                election_id,
-                public_key,
-                reply,
-            } => {
-                let result = import_election_public_key(&mut conn, election_id, &public_key).await;
                 let _ = reply.send(result);
             }
             Command::ImportWriteOnceKey {
@@ -2649,24 +2621,17 @@ async fn open_election(
         return Err(StoreError::ReasonRequired);
     }
     let mut tx = conn.begin().await?;
-    let current: Option<(String, Option<Vec<u8>>)> =
-        sqlx::query_as("SELECT status, public_key FROM elections WHERE id = ?")
-            .bind(election_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((raw_status, public_key)) = current else {
+    let current: Option<(String,)> = sqlx::query_as("SELECT status FROM elections WHERE id = ?")
+        .bind(election_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some((raw_status,)) = current else {
         return Err(StoreError::ElectionState);
     };
     let next = EventStatus::parse(&raw_status)
         .ok_or(StoreError::ElectionState)?
         .transition(EventAction::Open)
         .map_err(|_| StoreError::ElectionState)?;
-    if public_key.is_none() {
-        return Err(StoreError::OpenRequirementsNotMet(
-            "an election public key must be imported before opening".into(),
-        ));
-    }
-
     let (pos_count,): (i64,) =
         sqlx::query_as("SELECT count(*) FROM positions WHERE election_id = ?")
             .bind(election_id)
@@ -4117,44 +4082,6 @@ async fn decide_correction(
     }
     tx.commit().await?;
     Ok(())
-}
-
-async fn import_election_public_key(
-    conn: &mut SqliteConnection,
-    election_id: i64,
-    public_key: &[u8],
-) -> Result<String, StoreError> {
-    if public_key.len() != 32 {
-        return Err(StoreError::InvalidReference(
-            "election public key must be 32 bytes".into(),
-        ));
-    }
-    let mut tx = conn.begin().await?;
-    let status: Option<(String,)> = sqlx::query_as("SELECT status FROM elections WHERE id = ?")
-        .bind(election_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if !matches!(
-        status.as_ref().map(|r| r.0.as_str()),
-        Some("draft" | "registration")
-    ) {
-        return Err(StoreError::ElectionState);
-    }
-    sqlx::query("UPDATE elections SET public_key = ? WHERE id = ?")
-        .bind(public_key)
-        .bind(election_id)
-        .execute(&mut *tx)
-        .await?;
-    let fingerprint = audit::sha256_hex(public_key);
-    append_audit_in_tx(
-        &mut tx,
-        "operator",
-        "election_public_key_imported",
-        &format!("election_id={election_id}; fingerprint={fingerprint}"),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(fingerprint)
 }
 
 /// A key kept in `settings` that, once imported, never changes (migration 0007).

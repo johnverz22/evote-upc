@@ -141,6 +141,7 @@ pub struct EvidenceBody {
     pub ballots: Vec<SealedBallot>,
     pub audit: AuditSlice,
     pub binary_hash: String,
+    /// SHA-256 of the session's ballot public key.
     pub election_key_fingerprint: String,
     pub signing_key_fingerprint: String,
 }

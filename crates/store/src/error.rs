@@ -16,6 +16,8 @@ pub enum StoreError {
     Busy,
     #[error("the writer task has stopped")]
     WriterStopped,
+    #[error("the operating system gave no randomness for the ballot key")]
+    KeyGeneration,
     #[error("{0}")]
     AuditChain(#[from] ChainError),
     #[error("the election roll is frozen")]

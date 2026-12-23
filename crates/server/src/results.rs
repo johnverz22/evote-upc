@@ -958,10 +958,6 @@ mod tests {
             )
             .await
             .unwrap();
-        store
-            .import_election_public_key(election2, &[9; 32])
-            .await
-            .unwrap();
         crate::test_fixtures::enroll_unenrolled(store, election2).await;
         store.open_election(election2, "start").await.unwrap();
         let other = store

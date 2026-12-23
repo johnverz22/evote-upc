@@ -9,17 +9,14 @@ use age::secrecy::SecretString;
 use anyhow::{Context, bail};
 use ed25519_dalek::SigningKey;
 use election_core::audit::sha256_hex;
-use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
-/// Documented scrypt log2 work factor (`N = 2^18`) for `election.key.age` and
-/// `signing.key.age`.
+/// Documented scrypt log2 work factor (`N = 2^18`) for `signing.key.age`.
 pub const AGE_SCRYPT_WORK_FACTOR: u8 = 18;
 
 /// Summary of generated key files written to the offline output directory.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GeneratedKeySummary {
-    pub election_fingerprint: String,
     pub signing_fingerprint: String,
 }
 
@@ -51,9 +48,9 @@ pub fn decrypt_with_passphrase(ciphertext: &[u8], passphrase: &str) -> anyhow::R
     Ok(decrypted)
 }
 
-/// Generates an X25519 election key pair and an Ed25519 signing key pair,
-/// writing encrypted private keys and plain public key/fingerprint files to
-/// `output_dir`.
+/// Generates an Ed25519 signing key pair, writing the encrypted private key and
+/// plain public key and fingerprint files to `output_dir`. Ballot keys are not
+/// made here: the server makes one per position session.
 pub fn generate_and_write_keys(
     output_dir: &Path,
     passphrase: &str,
@@ -64,14 +61,7 @@ pub fn generate_and_write_keys(
     fs::create_dir_all(output_dir)
         .with_context(|| format!("cannot create {}", output_dir.display()))?;
 
-    let names = [
-        "election.key.age",
-        "election.pub",
-        "election.fingerprint",
-        "signing.key.age",
-        "signing.pub",
-        "signing.fingerprint",
-    ];
+    let names = ["signing.key.age", "signing.pub", "signing.fingerprint"];
     for name in names {
         let path = output_dir.join(name);
         if path.exists() {
@@ -79,23 +69,19 @@ pub fn generate_and_write_keys(
         }
     }
 
-    let mut election_seed = [0u8; 32];
-    getrandom::fill(&mut election_seed).context("failed to generate election key randomness")?;
     let mut signing_seed = [0u8; 32];
     getrandom::fill(&mut signing_seed).context("failed to generate signing key randomness")?;
 
-    write_key_bundle(output_dir, passphrase, election_seed, signing_seed)
+    write_key_bundle(output_dir, passphrase, signing_seed)
 }
 
-/// Public key file names `generate_and_write_keys` writes next to the
-/// encrypted private keys.
-pub const ELECTION_PUB_FILE: &str = "election.pub";
-/// See [`ELECTION_PUB_FILE`].
+/// Public key file name `generate_and_write_keys` writes next to the
+/// encrypted private key.
 pub const SIGNING_PUB_FILE: &str = "signing.pub";
 
-/// Imports the public key material in `key_dir` for `election_id` that is not
-/// already stored: `election.pub` and `signing.pub`. Only
-/// the public files are read; the encrypted private keys are never touched.
+/// Imports `signing.pub` from `key_dir` for `election_id` if it is not already
+/// stored. Only the public file is read; the encrypted private key is never
+/// touched.
 /// A missing, unreadable or invalid file is skipped, so the manual import
 /// forms remain the fallback. Values already imported are left alone, so this
 /// can run on every launch-page render.
@@ -107,17 +93,6 @@ pub async fn auto_import_public_keys(
     let Some(dir) = key_dir else {
         return;
     };
-    if store
-        .election_public_key(election_id)
-        .await
-        .ok()
-        .flatten()
-        .is_none()
-        && let Ok(raw) = fs::read_to_string(dir.join(ELECTION_PUB_FILE))
-        && let Ok(key) = parse_public_key_hex(&raw)
-    {
-        let _ = store.import_election_public_key(election_id, &key).await;
-    }
     if store
         .signing_public_key_hex(election_id)
         .await
@@ -134,31 +109,14 @@ pub async fn auto_import_public_keys(
 pub(crate) fn write_key_bundle(
     output_dir: &Path,
     passphrase: &str,
-    election_seed: [u8; 32],
     signing_seed: [u8; 32],
 ) -> anyhow::Result<GeneratedKeySummary> {
-    let election_secret = StaticSecret::from(election_seed);
-    let election_pub = X25519PublicKey::from(&election_secret);
-    let election_pub_bytes = election_pub.as_bytes();
-    let election_fingerprint = sha256_hex(election_pub_bytes);
-
     let signing_key = SigningKey::from_bytes(&signing_seed);
     let signing_pub = signing_key.verifying_key();
     let signing_pub_bytes = signing_pub.as_bytes();
     let signing_fingerprint = sha256_hex(signing_pub_bytes);
 
-    let election_age = encrypt_with_passphrase(&election_seed, passphrase)?;
     let signing_age = encrypt_with_passphrase(&signing_seed, passphrase)?;
-
-    fs::write(output_dir.join("election.key.age"), election_age)?;
-    fs::write(
-        output_dir.join("election.pub"),
-        format!("{}\n", hex::encode(election_pub_bytes)),
-    )?;
-    fs::write(
-        output_dir.join("election.fingerprint"),
-        format!("{election_fingerprint}\n"),
-    )?;
 
     fs::write(output_dir.join("signing.key.age"), signing_age)?;
     fs::write(
@@ -171,12 +129,11 @@ pub(crate) fn write_key_bundle(
     )?;
 
     Ok(GeneratedKeySummary {
-        election_fingerprint,
         signing_fingerprint,
     })
 }
 
-/// Parses a 64-character hex public key (as stored in `election.pub`).
+/// Parses a 64-character hex public key (as stored in `signing.pub`).
 pub fn parse_public_key_hex(raw: &str) -> anyhow::Result<[u8; 32]> {
     let trimmed = raw.trim();
     let bytes = hex::decode(trimmed).context("public key must be valid hex")?;
@@ -186,8 +143,6 @@ pub fn parse_public_key_hex(raw: &str) -> anyhow::Result<[u8; 32]> {
     Ok(array)
 }
 
-/// File name of the encrypted election private key on the USB stick.
-pub const ELECTION_KEY_FILE: &str = "election.key.age";
 /// File name of the encrypted signing private key on the USB stick.
 pub const SIGNING_KEY_FILE: &str = "signing.key.age";
 
@@ -240,20 +195,6 @@ fn read_seed(
     Ok(seed)
 }
 
-/// Loads the election private key (`election.key.age`) into memory. The
-/// caller drops it as soon as the count is done; it is never stored.
-///
-/// # Errors
-///
-/// See [`KeyLoadError`].
-pub fn load_election_secret(
-    key_dir: &Path,
-    passphrase: &str,
-) -> Result<crypto_box::SecretKey, KeyLoadError> {
-    let seed = read_seed(key_dir, ELECTION_KEY_FILE, passphrase)?;
-    Ok(crypto_box::SecretKey::from_bytes(*seed))
-}
-
 /// Loads the Ed25519 signing key (`signing.key.age`) into memory.
 ///
 /// # Errors
@@ -271,27 +212,11 @@ mod tests {
     const FIXTURE_PASSPHRASE: &str = "test-invented-passphrase";
 
     #[test]
-    fn fixture_round_trip_decrypts_invented_keys() {
+    fn fixture_round_trip_decrypts_the_invented_key() {
         let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        let election_age = fs::read(fixture_dir.join("election.key.age")).unwrap();
-        let election_pub_hex = fs::read_to_string(fixture_dir.join("election.pub")).unwrap();
-        let election_fp = fs::read_to_string(fixture_dir.join("election.fingerprint")).unwrap();
-
         let signing_age = fs::read(fixture_dir.join("signing.key.age")).unwrap();
         let signing_pub_hex = fs::read_to_string(fixture_dir.join("signing.pub")).unwrap();
         let signing_fp = fs::read_to_string(fixture_dir.join("signing.fingerprint")).unwrap();
-
-        let dec_election = decrypt_with_passphrase(&election_age, FIXTURE_PASSPHRASE).unwrap();
-        let election_seed: [u8; 32] = dec_election.try_into().unwrap();
-        let derived_election_pub = X25519PublicKey::from(&StaticSecret::from(election_seed));
-        assert_eq!(
-            derived_election_pub.as_bytes(),
-            &parse_public_key_hex(&election_pub_hex).unwrap()
-        );
-        assert_eq!(
-            sha256_hex(derived_election_pub.as_bytes()),
-            election_fp.trim()
-        );
 
         let dec_signing = decrypt_with_passphrase(&signing_age, FIXTURE_PASSPHRASE).unwrap();
         let signing_seed: [u8; 32] = dec_signing.try_into().unwrap();
@@ -309,44 +234,23 @@ mod tests {
     #[test]
     fn wrong_passphrase_is_refused() {
         let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        let election_age = fs::read(fixture_dir.join("election.key.age")).unwrap();
-        assert!(decrypt_with_passphrase(&election_age, "wrong-passphrase").is_err());
+        let signing_age = fs::read(fixture_dir.join("signing.key.age")).unwrap();
+        assert!(decrypt_with_passphrase(&signing_age, "wrong-passphrase").is_err());
     }
 
-    #[tokio::test]
-    async fn generate_and_import_writes_no_private_key_to_data_dir() {
+    #[test]
+    fn keygen_writes_the_signing_files_only() {
         let usb_dir = tempfile::tempdir().unwrap();
-        let data_dir = tempfile::tempdir().unwrap();
-
-        let summary = generate_and_write_keys(usb_dir.path(), "invented-usb-passphrase").unwrap();
-        let pub_hex = fs::read_to_string(usb_dir.path().join("election.pub")).unwrap();
-        let pub_bytes = parse_public_key_hex(&pub_hex).unwrap();
-        assert_eq!(sha256_hex(&pub_bytes), summary.election_fingerprint);
-
-        let store = store::Store::open(data_dir.path()).await.unwrap();
-        let eid = store
-            .create_election("Keyed Event", "2026-11-01", store::ElectionScope::National)
-            .await
-            .unwrap();
-        let fp = store
-            .import_election_public_key(eid, &pub_bytes)
-            .await
-            .unwrap();
-        assert_eq!(fp, summary.election_fingerprint);
-        assert!(store.elections().await.unwrap()[0].has_public_key);
-
-        // Verify no private key files exist anywhere under data_dir.
-        for entry in fs::read_dir(data_dir.path()).unwrap() {
-            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-            assert!(
-                !name.contains(".key"),
-                "unexpected key file {name} in data_dir"
-            );
-            assert!(
-                !name.ends_with(".age"),
-                "unexpected age file {name} in data_dir"
-            );
-        }
+        generate_and_write_keys(usb_dir.path(), "invented-usb-passphrase").unwrap();
+        let mut names: Vec<String> = fs::read_dir(usb_dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["signing.fingerprint", "signing.key.age", "signing.pub"]
+        );
     }
 
     #[tokio::test]
@@ -383,23 +287,26 @@ mod tests {
 
         // No key dir: nothing is imported.
         auto_import_public_keys(&store, eid, None).await;
-        assert!(store.election_public_key(eid).await.unwrap().is_none());
+        assert!(store.signing_public_key_hex(eid).await.unwrap().is_none());
 
         // An empty dir: still nothing.
         let empty = tempfile::tempdir().unwrap();
         auto_import_public_keys(&store, eid, Some(empty.path())).await;
-        assert!(store.election_public_key(eid).await.unwrap().is_none());
+        assert!(store.signing_public_key_hex(eid).await.unwrap().is_none());
 
-        // The generated key files import both public values.
+        // The generated key file imports the public value.
         auto_import_public_keys(&store, eid, Some(usb_dir.path())).await;
-        assert!(store.elections().await.unwrap()[0].has_public_key);
-        assert!(store.signing_public_key_hex(eid).await.unwrap().is_some());
+        let imported = store.signing_public_key_hex(eid).await.unwrap().unwrap();
 
         // A second run is a no-op and does not fail.
         auto_import_public_keys(&store, eid, Some(usb_dir.path())).await;
         assert_eq!(
-            sha256_hex(&store.election_public_key(eid).await.unwrap().unwrap()),
-            summary.election_fingerprint
+            store.signing_public_key_hex(eid).await.unwrap(),
+            Some(imported.clone())
+        );
+        assert_eq!(
+            sha256_hex(&hex::decode(imported).unwrap()),
+            summary.signing_fingerprint
         );
     }
 
@@ -410,13 +317,8 @@ mod tests {
     }
 
     #[test]
-    fn loaders_return_the_keys_behind_the_fixture_public_keys() {
+    fn the_loader_returns_the_key_behind_the_fixture_public_key() {
         let dir = fixture_dir();
-        let election = load_election_secret(&dir, FIXTURE_PASSPHRASE).unwrap();
-        let election_pub =
-            parse_public_key_hex(&fs::read_to_string(dir.join("election.pub")).unwrap()).unwrap();
-        assert_eq!(election.public_key().as_bytes(), &election_pub);
-
         let signing = load_signing_key(&dir, FIXTURE_PASSPHRASE).unwrap();
         let signing_pub =
             parse_public_key_hex(&fs::read_to_string(dir.join("signing.pub")).unwrap()).unwrap();
@@ -424,29 +326,18 @@ mod tests {
     }
 
     #[test]
-    fn loaders_refuse_a_wrong_passphrase_without_echoing_it() {
-        let dir = fixture_dir();
+    fn the_loader_refuses_a_wrong_passphrase_without_echoing_it() {
         let wrong = "wrong-invented-passphrase";
-        let election = load_election_secret(&dir, wrong).err().unwrap();
-        let signing = load_signing_key(&dir, wrong).err().unwrap();
-        assert_eq!(election, KeyLoadError::Decrypt);
-        assert_eq!(signing, KeyLoadError::Decrypt);
-        for error in [election, signing] {
-            assert!(!error.to_string().contains(wrong));
-            assert!(!format!("{error:?}").contains(wrong));
-            assert_eq!(error.reason(), "bad_passphrase");
-        }
+        let error = load_signing_key(&fixture_dir(), wrong).err().unwrap();
+        assert_eq!(error, KeyLoadError::Decrypt);
+        assert!(!error.to_string().contains(wrong));
+        assert!(!format!("{error:?}").contains(wrong));
+        assert_eq!(error.reason(), "bad_passphrase");
     }
 
     #[test]
-    fn loaders_name_a_missing_key_file_and_a_short_key() {
+    fn the_loader_names_a_missing_key_file_and_a_short_key() {
         let empty = tempfile::tempdir().unwrap();
-        assert_eq!(
-            load_election_secret(empty.path(), FIXTURE_PASSPHRASE)
-                .err()
-                .unwrap(),
-            KeyLoadError::FileUnreadable(ELECTION_KEY_FILE)
-        );
         assert_eq!(
             load_signing_key(empty.path(), FIXTURE_PASSPHRASE)
                 .err()
@@ -456,9 +347,9 @@ mod tests {
 
         let short = tempfile::tempdir().unwrap();
         let encrypted = encrypt_with_passphrase(&[9_u8; 31], FIXTURE_PASSPHRASE).unwrap();
-        fs::write(short.path().join(ELECTION_KEY_FILE), encrypted).unwrap();
+        fs::write(short.path().join(SIGNING_KEY_FILE), encrypted).unwrap();
         assert_eq!(
-            load_election_secret(short.path(), FIXTURE_PASSPHRASE)
+            load_signing_key(short.path(), FIXTURE_PASSPHRASE)
                 .err()
                 .unwrap(),
             KeyLoadError::BadLength

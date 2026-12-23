@@ -24,10 +24,10 @@ use store::{EvidenceFacts, SealedBallot, Store, StoreError, StoredTally, TallyWr
 use zeroize::Zeroizing;
 
 use crate::evidence::{AssembleError, assemble, tally_write};
-use crate::keys::{KeyLoadError, load_election_secret, load_signing_key};
+use crate::keys::{KeyLoadError, load_signing_key};
 use crate::limits::SlidingWindowLimiter;
 
-/// The sealed box does not open under the election key.
+/// The sealed box does not open under the session's ballot key.
 pub const REASON_DOES_NOT_OPEN: &str = "does_not_open";
 /// The plaintext has the wrong length, an unknown version or no session.
 pub const REASON_BAD_PLAINTEXT: &str = "bad_plaintext";
@@ -97,7 +97,7 @@ pub fn count_ballots(
 /// plain reason.
 #[derive(Clone, Debug, Default)]
 pub struct TallyConfig {
-    /// Where `election.key.age` and `signing.key.age` are mounted, if set.
+    /// Where `signing.key.age` is mounted, if set.
     pub key_dir: Option<PathBuf>,
     /// SHA-256 of the running binary, lowercase hex.
     pub binary_hash: String,
@@ -140,9 +140,14 @@ pub enum TallyError {
     /// A key file could not be loaded.
     #[error(transparent)]
     Key(#[from] KeyLoadError),
-    /// The decrypted election key is not the election's registered key.
-    #[error("the election key on the stick does not match this election")]
-    ElectionKeyMismatch,
+    /// The session's private ballot key is not stored, so nothing can be
+    /// opened.
+    #[error("the ballot key of this session is missing")]
+    BallotKeyMissing,
+    /// The stored private key is not the one the ballot page published. No
+    /// ballot is opened and the key is kept.
+    #[error("the ballot key of this session is damaged")]
+    BallotKeyMismatch,
     /// The package could not be built or signed (includes a signing key that
     /// is not the imported one).
     #[error(transparent)]
@@ -162,7 +167,6 @@ impl TallyError {
     pub fn key_refusal_reason(&self) -> Option<&'static str> {
         match self {
             Self::Key(error) => Some(error.reason()),
-            Self::ElectionKeyMismatch => Some("election_key_mismatch"),
             Self::Assemble(AssembleError::SigningKeyMismatch) => Some("signing_key_mismatch"),
             _ => None,
         }
@@ -179,11 +183,11 @@ pub enum TallyOutcome {
     Computed(StoredTally),
 }
 
-/// Loads both keys, counts, signs, and drops both keys; returns what the
-/// store writes. Synchronous on purpose (see the module note).
+/// Counts with the session's ballot key, loads the signing key, signs, and
+/// drops both keys; returns what the store writes. Synchronous on purpose (see the module note).
 ///
-/// Order: both keys load first, then the election key must equal the
-/// election's registered public key, and only then is any ballot opened. The
+/// Order: the signing key loads first, then the private ballot key must match
+/// the published public key, and only then is any ballot opened. The
 /// signing key is checked against the imported public key by
 /// [`assemble`](crate::evidence::assemble), which signs nothing on a mismatch.
 ///
@@ -193,14 +197,15 @@ pub enum TallyOutcome {
 /// [`assemble`](crate::evidence::assemble) refuses. Nothing is written here.
 pub fn compute_tally(
     facts: &EvidenceFacts,
+    ballot_key: &[u8],
     key_dir: &Path,
     passphrase: &str,
     binary_hash: &str,
 ) -> Result<TallyWrite, TallyError> {
-    let election = load_election_secret(key_dir, passphrase)?;
     let signing = load_signing_key(key_dir, passphrase)?;
-    if election.public_key().as_bytes().as_slice() != facts.election_public_key.as_slice() {
-        return Err(TallyError::ElectionKeyMismatch);
+    let secret = SecretKey::from_slice(ballot_key).map_err(|_| TallyError::BallotKeyMismatch)?;
+    if secret.public_key().as_bytes().as_slice() != facts.ballot_public_key.as_slice() {
+        return Err(TallyError::BallotKeyMismatch);
     }
     let session_id = u64::try_from(facts.session_id).map_err(|_| AssembleError::OutOfRange)?;
     let nominees = facts
@@ -208,8 +213,8 @@ pub fn compute_tally(
         .iter()
         .map(|(id, _)| u64::try_from(*id).map_err(|_| AssembleError::OutOfRange))
         .collect::<Result<Vec<_>, _>>()?;
-    let record = count_ballots(&facts.ballots, &election, session_id, &nominees);
-    drop(election);
+    let record = count_ballots(&facts.ballots, &secret, session_id, &nominees);
+    drop(secret);
     // A session that passed R2 has no uncommitted spool record.
     let package = assemble(facts, record, 0, binary_hash, &signing)?;
     drop(signing);
@@ -228,7 +233,8 @@ pub fn compute_tally(
 ///    entry with a fixed reason and the session number, and changes nothing
 ///    else.
 /// 4. The keys are loaded, used and dropped on one blocking thread
-///    ([`compute_tally`]); the store write follows with no key in scope.
+///    ([`compute_tally`]); the store write follows with no key in scope and
+///    deletes the session's private ballot key with the tally.
 ///
 /// R2 reads the real spool state and re-runs the batch writer once before it
 /// can fail (`Store::spool_state` with `rerun`).
@@ -276,12 +282,18 @@ pub async fn run_tally(
     // with the `reconciliation` entry that cleared this tally.
     let facts = store.evidence_facts(session_id).await.map_err(not_ready)?;
 
+    let ballot_key = store
+        .ballot_private_key(session_id)
+        .await
+        .map_err(TallyError::Store)?
+        .ok_or(TallyError::BallotKeyMissing)?;
+
     limiter
         .check_at(PASSPHRASE_LIMIT_KEY, Instant::now())
         .map_err(TallyError::Locked)?;
 
     let computed = tokio::task::spawn_blocking(move || {
-        compute_tally(&facts, &key_dir, &passphrase, &binary_hash)
+        compute_tally(&facts, &ballot_key, &key_dir, &passphrase, &binary_hash)
     })
     .await
     .map_err(|_| TallyError::TaskFailed)?;
@@ -447,12 +459,15 @@ mod tests {
         parse_public_key_hex(&std::fs::read_to_string(fixture_dir().join(name)).unwrap()).unwrap()
     }
 
-    fn sealed_to_fixture(choice: Choice, tag: u8) -> SealedBallot {
-        let key = crypto_box::PublicKey::from(fixture_pub("election.pub"));
+    fn ballot_key() -> [u8; 32] {
+        secret().to_bytes()
+    }
+
+    fn sealed_for_session(choice: Choice, tag: u8) -> SealedBallot {
         let plaintext = ballot::encode(SESSION, choice, &[tag; PADDING_LEN]);
         SealedBallot {
             inclusion_hash: ballot::inclusion_hash(&[tag; ballot::INCLUSION_CODE_LEN]),
-            sealed_payload: key.seal(&mut OsRng, &plaintext).unwrap(),
+            sealed_payload: secret().public_key().seal(&mut OsRng, &plaintext).unwrap(),
         }
     }
 
@@ -477,15 +492,15 @@ mod tests {
         records
     }
 
-    /// Facts for a sealed session whose ballots are sealed to the fixture
-    /// election key: nominee 1 twice, nominee 2 once, one abstention and one
+    /// Facts for a sealed session whose ballots are sealed to its ballot
+    /// key: nominee 1 twice, nominee 2 once, one abstention and one
     /// block of garbage.
     fn fixture_facts() -> EvidenceFacts {
         let mut ballots = vec![
-            sealed_to_fixture(Choice::Nominee(1), 1),
-            sealed_to_fixture(Choice::Nominee(1), 2),
-            sealed_to_fixture(Choice::Nominee(2), 3),
-            sealed_to_fixture(Choice::Abstain, 4),
+            sealed_for_session(Choice::Nominee(1), 1),
+            sealed_for_session(Choice::Nominee(1), 2),
+            sealed_for_session(Choice::Nominee(2), 3),
+            sealed_for_session(Choice::Abstain, 4),
             SealedBallot {
                 inclusion_hash: ballot::inclusion_hash(&[5_u8; ballot::INCLUSION_CODE_LEN]),
                 sealed_payload: vec![0_u8; ballot::SEALED_LEN],
@@ -500,14 +515,12 @@ mod tests {
         EvidenceFacts {
             election_id: 1,
             election_name: "Invented Election".to_owned(),
-            election_public_key: fixture_pub("election.pub").to_vec(),
+            ballot_public_key: secret().public_key().as_bytes().to_vec(),
             signing_public_key_hex: Some(hex::encode(fixture_pub("signing.pub"))),
             position_id: 4,
             position_title: "Youth President".to_owned(),
             session_id: SESSION_ID,
             stage: Stage::One,
-            // A mixed value: the fixture election seed is [0x11; 32], so an
-            // all-"1" roll hash would falsely trip the seed-scan test.
             roll_hash: "deadbeef".repeat(8),
             registered_count: 10,
             candidates: vec![
@@ -531,6 +544,7 @@ mod tests {
     fn compute_tally_with_the_fixture_keys_gives_the_exact_counts() {
         let write = compute_tally(
             &fixture_facts(),
+            &ballot_key(),
             &fixture_dir(),
             FIXTURE_PASSPHRASE,
             &binary_hash(),
@@ -551,9 +565,15 @@ mod tests {
     #[test]
     fn a_wrong_passphrase_is_refused_and_named_for_the_audit() {
         let wrong = "wrong-invented-passphrase";
-        let error = compute_tally(&fixture_facts(), &fixture_dir(), wrong, &binary_hash())
-            .err()
-            .unwrap();
+        let error = compute_tally(
+            &fixture_facts(),
+            &ballot_key(),
+            &fixture_dir(),
+            wrong,
+            &binary_hash(),
+        )
+        .err()
+        .unwrap();
         assert!(matches!(error, TallyError::Key(KeyLoadError::Decrypt)));
         assert_eq!(error.key_refusal_reason(), Some("bad_passphrase"));
         assert!(!error.to_string().contains(wrong));
@@ -565,6 +585,7 @@ mod tests {
         let empty = tempfile::tempdir().unwrap();
         let error = compute_tally(
             &fixture_facts(),
+            &ballot_key(),
             empty.path(),
             FIXTURE_PASSPHRASE,
             &binary_hash(),
@@ -579,23 +600,35 @@ mod tests {
     }
 
     #[test]
-    fn an_election_key_that_does_not_match_the_election_is_refused() {
-        let mut facts = fixture_facts();
-        facts.election_public_key = vec![5_u8; 32];
-        let error = compute_tally(&facts, &fixture_dir(), FIXTURE_PASSPHRASE, &binary_hash())
+    fn a_ballot_key_that_does_not_match_the_published_one_opens_nothing() {
+        for wrong in [vec![5_u8; 32], vec![5_u8; 31]] {
+            let error = compute_tally(
+                &fixture_facts(),
+                &wrong,
+                &fixture_dir(),
+                FIXTURE_PASSPHRASE,
+                &binary_hash(),
+            )
             .err()
             .unwrap();
-        assert!(matches!(error, TallyError::ElectionKeyMismatch));
-        assert_eq!(error.key_refusal_reason(), Some("election_key_mismatch"));
+            assert!(matches!(error, TallyError::BallotKeyMismatch));
+            assert_eq!(error.key_refusal_reason(), None);
+        }
     }
 
     #[test]
     fn a_signing_key_that_is_not_the_imported_one_signs_nothing() {
         let mut facts = fixture_facts();
         facts.signing_public_key_hex = Some("07".repeat(32));
-        let error = compute_tally(&facts, &fixture_dir(), FIXTURE_PASSPHRASE, &binary_hash())
-            .err()
-            .unwrap();
+        let error = compute_tally(
+            &facts,
+            &ballot_key(),
+            &fixture_dir(),
+            FIXTURE_PASSPHRASE,
+            &binary_hash(),
+        )
+        .err()
+        .unwrap();
         assert!(matches!(
             error,
             TallyError::Assemble(AssembleError::SigningKeyMismatch)
@@ -603,9 +636,15 @@ mod tests {
         assert_eq!(error.key_refusal_reason(), Some("signing_key_mismatch"));
 
         facts.signing_public_key_hex = None;
-        let error = compute_tally(&facts, &fixture_dir(), FIXTURE_PASSPHRASE, &binary_hash())
-            .err()
-            .unwrap();
+        let error = compute_tally(
+            &facts,
+            &ballot_key(),
+            &fixture_dir(),
+            FIXTURE_PASSPHRASE,
+            &binary_hash(),
+        )
+        .err()
+        .unwrap();
         assert!(matches!(
             error,
             TallyError::Assemble(AssembleError::SigningKeyNotImported)
@@ -617,14 +656,19 @@ mod tests {
     fn neither_key_nor_passphrase_appears_in_the_output() {
         let dir = fixture_dir();
         let facts = fixture_facts();
-        let write = compute_tally(&facts, &dir, FIXTURE_PASSPHRASE, &binary_hash()).unwrap();
-        let mut seeds = Vec::new();
-        for file in ["election.key.age", "signing.key.age"] {
-            let encrypted = std::fs::read(dir.join(file)).unwrap();
-            let seed = decrypt_with_passphrase(&encrypted, FIXTURE_PASSPHRASE).unwrap();
-            assert_eq!(seed.len(), 32);
-            seeds.push(seed);
-        }
+        let write = compute_tally(
+            &facts,
+            &ballot_key(),
+            &dir,
+            FIXTURE_PASSPHRASE,
+            &binary_hash(),
+        )
+        .unwrap();
+        let encrypted = std::fs::read(dir.join("signing.key.age")).unwrap();
+        let signing_seed = decrypt_with_passphrase(&encrypted, FIXTURE_PASSPHRASE).unwrap();
+        assert_eq!(signing_seed.len(), 32);
+        let mut seeds = vec![signing_seed];
+        seeds.push(ballot_key().to_vec());
         let outputs: Vec<&[u8]> = vec![
             write.counts_json.as_bytes(),
             write.package.as_slice(),
@@ -640,9 +684,9 @@ mod tests {
         for output in &outputs {
             assert!(!contains(output, FIXTURE_PASSPHRASE.as_bytes()));
         }
-        // The key seeds really derive the fixture public keys, so the scan
+        // The signing seed really derives the fixture public key, so the scan
         // above looked for the right bytes.
-        let signing_seed: [u8; 32] = seeds[1].clone().try_into().unwrap();
+        let signing_seed: [u8; 32] = seeds[0].clone().try_into().unwrap();
         let derived = SigningKey::from_bytes(&signing_seed).verifying_key();
         assert_eq!(derived.to_bytes(), fixture_pub("signing.pub"));
     }
@@ -651,10 +695,10 @@ mod tests {
     fn a_short_key_file_is_refused_before_any_ballot_is_opened() {
         let dir = tempfile::tempdir().unwrap();
         let short = encrypt_with_passphrase(&[1_u8; 31], FIXTURE_PASSPHRASE).unwrap();
-        std::fs::write(dir.path().join("election.key.age"), &short).unwrap();
         std::fs::write(dir.path().join("signing.key.age"), &short).unwrap();
         let error = compute_tally(
             &fixture_facts(),
+            &ballot_key(),
             dir.path(),
             FIXTURE_PASSPHRASE,
             &binary_hash(),
@@ -708,5 +752,120 @@ mod tests {
         );
         let now = Instant::now();
         assert!(limiter.check_at(PASSPHRASE_LIMIT_KEY, now).is_ok());
+    }
+
+    use election_core::session::Stage as SessionStage;
+
+    use crate::test_fixtures::{VotedSession, closed_voted_session, keys_dir};
+
+    /// Every byte of `main.db` and its write-ahead log.
+    fn main_db_bytes(voted: &VotedSession) -> Vec<u8> {
+        let database = voted._dir.path().join(store::MAIN_DB);
+        let mut bytes = std::fs::read(&database).unwrap();
+        let mut wal = database.into_os_string();
+        wal.push("-wal");
+        bytes.extend(std::fs::read(wal).unwrap_or_default());
+        bytes
+    }
+
+    async fn count(voted: &VotedSession, passphrase: &str) -> Result<TallyOutcome, TallyError> {
+        run_tally(
+            &voted.store,
+            &passphrase_limiter(),
+            keys_dir(),
+            Zeroizing::new(passphrase.to_owned()),
+            voted.session_id,
+            binary_hash(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn counting_destroys_the_private_ballot_key() {
+        let voted = closed_voted_session(&[Choice::Abstain]).await;
+        let private = voted
+            .store
+            .ballot_private_key(voted.session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        // The scan looks for bytes that really are on disk before the count.
+        assert!(contains(&main_db_bytes(&voted), &private));
+
+        let outcome = count(&voted, FIXTURE_PASSPHRASE).await.unwrap();
+        assert!(matches!(outcome, TallyOutcome::Computed(_)));
+
+        assert!(
+            voted
+                .store
+                .ballot_private_key(voted.session_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!contains(&main_db_bytes(&voted), &private));
+        // The public half stays for the record.
+        assert!(
+            voted
+                .store
+                .ballot_public_key(voted.session_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // A second request returns the stored result without any key.
+        let again = count(&voted, FIXTURE_PASSPHRASE).await.unwrap();
+        assert!(matches!(again, TallyOutcome::Existing(_)));
+    }
+
+    #[tokio::test]
+    async fn a_failed_count_keeps_the_private_ballot_key() {
+        let voted = closed_voted_session(&[Choice::Abstain]).await;
+        let before = voted
+            .store
+            .ballot_private_key(voted.session_id)
+            .await
+            .unwrap();
+        assert!(before.is_some());
+
+        let error = count(&voted, "wrong-invented-passphrase").await;
+        assert!(matches!(error, Err(TallyError::Key(KeyLoadError::Decrypt))));
+
+        let after = voted
+            .store
+            .ballot_private_key(voted.session_id)
+            .await
+            .unwrap();
+        assert_eq!(before, after);
+        assert!(count(&voted, FIXTURE_PASSPHRASE).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn every_session_gets_its_own_ballot_key() {
+        let voted = closed_voted_session(&[Choice::Abstain]).await;
+        let first = voted
+            .store
+            .ballot_public_key(voted.session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        voted
+            .store
+            .void_position(voted.position_id, "invented reason")
+            .await
+            .unwrap();
+        let second_session = voted
+            .store
+            .start_session(voted.position_id, SessionStage::One, 60)
+            .await
+            .unwrap()
+            .session_id;
+        let page = voted
+            .store
+            .ballot_page_info(second_session)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(page.ballot_public_key, first);
     }
 }

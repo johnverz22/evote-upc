@@ -221,18 +221,14 @@ fn key_passphrase() -> anyhow::Result<String> {
     Ok(passphrase)
 }
 
-/// Offline command that generates the X25519 election key pair and Ed25519
-/// signing key pair, encrypting private keys with a passphrase
+/// Offline command that generates the Ed25519 signing key pair, encrypting the
+/// private key with a passphrase
 /// (docs/software-plan.md section 9.1).
 fn keygen(output_dir: &std::path::Path) -> anyhow::Result<()> {
     let passphrase = key_passphrase()?;
 
     let summary = server::keys::generate_and_write_keys(output_dir, &passphrase)?;
     println!("Keys written to {}", output_dir.display());
-    println!(
-        "  Election public key fingerprint: {}",
-        summary.election_fingerprint
-    );
     println!(
         "  Signing public key fingerprint:  {}",
         summary.signing_fingerprint

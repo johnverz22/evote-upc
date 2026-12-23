@@ -46,7 +46,8 @@ Read the relevant sections before changing behavior. If the documents are unclea
 - Stage 1 win: `3 * N >= 2 * R` in integer arithmetic, with `R` fixed at election opening. `R` counts only roll voters in the position's scope who enrolled an active device; enrollment closes at open, and opening is refused with no enrolled voter or any enrollment pending approval.
 - Only one position session is open at a time. Deadlines use the server's monotonic clock.
 - Sensitive operator actions need a typed reason and an audit entry. Fresh TOTP is deferred (plan section 2): operators sign in with username and password only, and `require_reason` is the one place a step-up check would be added back.
-- Target (tasks T1.x): one ballot key per position session, made by the server, its private half deleted in the same transaction that saves the count. No signing keys, operator key import or passphrase. Never commit a key.
+- One ballot key per position session, made by the server, its private half deleted in the same transaction that saves the count. Never log or export it. Never commit a key.
+- Target (task T1.4): no signing keys, operator key import or passphrase.
 - The operator's receipt check says only whether a ballot was counted, never the choice, and logs nothing about it.
 - Use established crates for all cryptography. Write none by hand.
 - The system must work fully offline.

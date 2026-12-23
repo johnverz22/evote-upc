@@ -139,9 +139,8 @@ test.describe('Guided setup wizard journey J-05 @p0', () => {
     );
     await expect(operatorPage.locator('body')).toContainText('Ready to open');
 
-    // Keys auto-import from the server key dir when the
-    // launch page loads, so the forms are replaced by badges.
-    await expect(operatorPage.locator('body')).toContainText('Tally public key imported');
+    // The signing key auto-imports from the server key dir when the
+    // launch page loads, so the form is replaced by a badge.
     await expect(operatorPage.locator('body')).toContainText('Signing key imported');
 
     // Edit stage names and duration, save, reload mid-step

@@ -120,9 +120,8 @@ test.describe('Operator setup flows', () => {
     await operatorPage.getByRole('button', { name: 'Start enrollment' }).click();
     await operatorPage.goto(`${server.baseUrl}/operator/elections/${electionId}/setup/launch`);
 
-    // OP-16: Keys auto-import from the server key dir
-    // when the launch page loads, so the forms are replaced by badges.
-    await expect(operatorPage.locator('body')).toContainText('Tally public key imported');
+    // OP-16: The signing key auto-imports from the server key dir
+    // when the launch page loads, so the form is replaced by a badge.
     await expect(operatorPage.locator('body')).toContainText('Signing key imported');
 
     // Opening needs one enrolled phone (R counts enrolled voters), so one voter enrolls first.

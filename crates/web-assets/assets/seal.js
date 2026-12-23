@@ -1,4 +1,4 @@
-// Seals one ballot choice to the election public key in the browser
+// Seals one ballot choice to the session's ballot public key in the browser
 // (docs/software-plan.md section 8, docs/implementation-tasks.md M6 decisions 1 to 3).
 //
 // Needs nacl-fast.min.js (tweetnacl) and blake2b.js (blakejs) loaded first.

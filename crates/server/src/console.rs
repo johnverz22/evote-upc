@@ -221,7 +221,7 @@ fn session_panel(
                     @if !tallied {
                         form.inline-tally method="post" action=(format!("{base}/sessions/{}/tally", session.id)) {
                             div.field {
-                                label for="console-tally-passphrase" { "Tally key passphrase" }
+                                label for="console-tally-passphrase" { "Signing key passphrase" }
                                 input #console-tally-passphrase type="password" name="passphrase" required autocomplete="off" hx-preserve="true";
                             }
                             (ui::button("Count votes", ButtonKind::Primary))
@@ -639,10 +639,6 @@ pub(crate) mod tests {
             .await
             .unwrap();
         if open {
-            store
-                .import_election_public_key(election, &[7; 32])
-                .await
-                .unwrap();
             crate::test_fixtures::enroll_unenrolled(&store, election).await;
             store.open_election(election, "start").await.unwrap();
         }

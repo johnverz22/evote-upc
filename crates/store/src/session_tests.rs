@@ -84,10 +84,6 @@ async fn open_election(store: &Store) -> (i64, [i64; 3]) {
         )
         .await
         .unwrap();
-    store
-        .import_election_public_key(election, &[7; 32])
-        .await
-        .unwrap();
     crate::tests::enroll_voters(store, election, &["L-1"]).await;
     store.open_election(election, "start").await.unwrap();
     (election, positions)
@@ -681,10 +677,6 @@ mod submit {
                 .await
                 .unwrap();
         }
-        store
-            .import_election_public_key(election, &[7; 32])
-            .await
-            .unwrap();
         crate::tests::enroll_everyone(store, election).await;
         store.open_election(election, "start").await.unwrap();
         let ids: Vec<(i64,)> = sqlx::query_as("SELECT id FROM voters ORDER BY id")
@@ -2922,10 +2914,6 @@ async fn north_scoped_session(dir: &Path) -> (Store, i64) {
                 license_level: None,
             },
         )
-        .await
-        .unwrap();
-    store
-        .import_election_public_key(election, &[7; 32])
         .await
         .unwrap();
     // The voter's device exists before opening: enrollment closes at open.

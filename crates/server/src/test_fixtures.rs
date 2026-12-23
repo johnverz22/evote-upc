@@ -41,6 +41,12 @@ fn fixture_pub(name: &str) -> [u8; 32] {
     parse_public_key_hex(&std::fs::read_to_string(fixture_dir().join(name)).unwrap()).unwrap()
 }
 
+/// The public ballot key of one session, as its ballot page publishes it.
+pub(crate) async fn ballot_public_key(store: &Store, session_id: i64) -> PublicKey {
+    let bytes = store.ballot_public_key(session_id).await.unwrap().unwrap();
+    PublicKey::from_slice(&bytes).unwrap()
+}
+
 /// One invented roll voter, enrolled through the real routes.
 struct VoterSpec {
     voter: Voter,
@@ -91,9 +97,9 @@ async fn seed_fixture_store(voters: usize) -> (tempfile::TempDir, Store, i64, Ve
     (dir, store, eid, specs)
 }
 
-/// Opens the election with the fixture public keys and one national position
-/// with two outside nominees. Mirrors `open_with_position`, but seals to the
-/// fixture election key so the fixture passphrase can count the ballots.
+/// Opens the election with the fixture signing key and one national position
+/// with two outside nominees. Mirrors `open_with_position`, but imports a
+/// signing key the fixture passphrase can load for the count.
 async fn open_fixture_position(store: &Store, eid: i64) -> (i64, Vec<i64>) {
     let position = store
         .create_position(
@@ -118,10 +124,6 @@ async fn open_fixture_position(store: &Store, eid: i64) -> (i64, Vec<i64>) {
             .unwrap();
     }
     store.mark_position_ready(position).await.unwrap();
-    store
-        .import_election_public_key(eid, &fixture_pub("election.pub"))
-        .await
-        .unwrap();
     store
         .import_signing_public_key(eid, &fixture_pub("signing.pub"))
         .await
@@ -166,7 +168,7 @@ pub(crate) async fn enroll_unenrolled(store: &Store, election: i64) {
 }
 
 /// A closed, tallied-inputs session: `choices.len()` voters each submitted one
-/// real ballot sealed to the fixture election key, the session was closed and
+/// real ballot sealed to the session's ballot key, the session was closed and
 /// the final batch committed. Nothing is tallied or published yet.
 pub(crate) struct VotedSession {
     pub(crate) _dir: tempfile::TempDir,
@@ -269,7 +271,7 @@ async fn voted_session(choices: &[Choice], idle_voter: bool, close: bool) -> Vot
         .unwrap()
         .session_id;
 
-    let public = PublicKey::from(fixture_pub("election.pub"));
+    let public = ballot_public_key(&harness.store, session_id).await;
     let mut receipts = Vec::with_capacity(count);
     for (i, choice) in choices.iter().enumerate() {
         let spec = &specs[i];

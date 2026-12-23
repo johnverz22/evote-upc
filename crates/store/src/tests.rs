@@ -608,6 +608,8 @@ async fn main_db_has_every_planned_table() {
             "position_sessions",
             "positions",
             "sections",
+            "session_ballot_keys",
+            "session_private_keys",
             "settings",
             "tallies",
             "vacancies",
@@ -615,6 +617,28 @@ async fn main_db_has_every_planned_table() {
             "voters",
         ]
     );
+}
+
+#[tokio::test]
+async fn ballot_key_rows_are_write_once() {
+    let (dir, _store) = open_temp().await;
+    let mut conn = raw(dir.path(), MAIN_DB).await;
+    // Invented rows with no session behind them; only the triggers are on test.
+    for sql in [
+        "PRAGMA foreign_keys = OFF",
+        "INSERT INTO session_ballot_keys VALUES (1, zeroblob(32))",
+        "INSERT INTO session_private_keys VALUES (1, zeroblob(32))",
+    ] {
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+    }
+    for sql in [
+        "UPDATE session_ballot_keys SET public_key = randomblob(32)",
+        "DELETE FROM session_ballot_keys",
+        "UPDATE session_private_keys SET private_key = randomblob(32)",
+    ] {
+        let error = sqlx::query(sql).execute(&mut conn).await.unwrap_err();
+        assert!(error.to_string().contains("write-once"), "{sql}: {error}");
+    }
 }
 
 #[tokio::test]
@@ -1286,16 +1310,6 @@ async fn open_and_close_enforce_transitions_compute_r_and_freeze_roll() {
     ];
     store.commit_roll(eid, voters, false, false).await.unwrap();
 
-    // Open refused without an imported public key.
-    assert!(matches!(
-        store.open_election(eid, "No key").await,
-        Err(crate::StoreError::OpenRequirementsNotMet(_))
-    ));
-    store
-        .import_election_public_key(eid, &[7u8; 32])
-        .await
-        .unwrap();
-
     // Open refused while no voter has enrolled a device.
     assert!(matches!(
         store.open_election(eid, "Nobody enrolled").await,
@@ -1479,10 +1493,6 @@ async fn opening_is_refused_while_an_enrollment_waits_for_approval() {
         )
         .await
         .unwrap();
-    store
-        .import_election_public_key(eid, &[7u8; 32])
-        .await
-        .unwrap();
     let mut settings = store.admin_settings().await.unwrap();
     settings.approve_enrollments = true;
     store.update_admin_settings(settings).await.unwrap();
@@ -1590,10 +1600,6 @@ async fn corrections_queue_high_risk_decisions_and_post_opening_r_invariant() {
         license_level: None,
     }];
     store.commit_roll(eid, voters, false, false).await.unwrap();
-    store
-        .import_election_public_key(eid, &[9u8; 32])
-        .await
-        .unwrap();
     enroll_everyone(&store, eid).await;
     store.open_election(eid, "Open election").await.unwrap();
 
@@ -2397,7 +2403,6 @@ async fn launch_data_lists_what_is_missing_and_plans_the_sessions() {
         vec![
             MissingItem::NoPositions,
             MissingItem::EmptyRoll,
-            MissingItem::NoPublicKey,
             MissingItem::NoSigningKey,
         ]
     );
@@ -2416,7 +2421,6 @@ async fn launch_data_lists_what_is_missing_and_plans_the_sessions() {
         data.missing_items(false),
         vec![
             MissingItem::NoEnrolledVoters,
-            MissingItem::NoPublicKey,
             MissingItem::NoSigningKey,
             MissingItem::StartupChecksFailing,
         ]
@@ -2592,10 +2596,6 @@ async fn election_details_can_be_updated_in_draft_and_registration_with_scope_lo
     v.section = "Alpha".to_owned();
     store.add_roll_voter(eid, v).await.unwrap();
     enroll_everyone(&store, eid).await;
-    store
-        .import_election_public_key(eid, &[7u8; 32])
-        .await
-        .unwrap();
     store.open_election(eid, "open").await.unwrap();
     let err = store
         .update_election_details(

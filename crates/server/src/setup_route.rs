@@ -1150,7 +1150,7 @@ fn fix_url(id: i64, item: MissingItem) -> String {
         MissingItem::NoPositions => step_url(id, "positions"),
         MissingItem::EmptyRoll | MissingItem::NoEnrolledVoters => step_url(id, "voters"),
         MissingItem::PendingApprovals => format!("/operator/elections/{id}/enrollments"),
-        MissingItem::NoPublicKey | MissingItem::NoSigningKey => "#keys".to_owned(),
+        MissingItem::NoSigningKey => "#keys".to_owned(),
         MissingItem::StartupChecksFailing => "/operator/startup".to_owned(),
     }
 }
@@ -1160,13 +1160,6 @@ fn key_form(id: i64, route: &str, label: &str, name: &str, submit: &str) -> Mark
         form method="post" action={ "/operator/elections/" (id) "/" (route) } {
             input type="hidden" name="setup" value="launch";
             (ui::field(Field { label, name, required: true, ..Field::default() }))
-            @if route == "public-key" {
-                (ui::field(Field {
-                    label: "Fingerprint (optional)",
-                    name: "expected_fingerprint",
-                    ..Field::default()
-                }))
-            }
             (ui::button(submit, ButtonKind::Secondary))
         }
     }
@@ -1176,11 +1169,6 @@ fn keys_card(id: i64, data: &LaunchData) -> Markup {
     html! {
         div id="keys" {
             (ui::card(Some("Keys"), html! {
-                @if data.has_public_key {
-                    p { (ui::status_badge("Tally public key imported", Tone::Success)) }
-                } @else {
-                    (key_form(id, "public-key", "Election public key (64 hex)", "public_key_hex", "Import public key"))
-                }
                 @if data.has_signing_key {
                     p { (ui::status_badge("Signing key imported", Tone::Success)) }
                 } @else {

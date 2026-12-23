@@ -99,13 +99,7 @@ async fn publish_is_refused_when_reconciliation_fails() {
         let session_u64 = u64::try_from(voted.session_id).unwrap();
         let padding = [0xBB_u8; election_core::ballot::PADDING_LEN];
         let plaintext = election_core::ballot::encode(session_u64, Choice::Abstain, &padding);
-        let public = crypto_box::PublicKey::from(
-            crate::keys::parse_public_key_hex(
-                &std::fs::read_to_string(crate::test_fixtures::keys_dir().join("election.pub"))
-                    .unwrap(),
-            )
-            .unwrap(),
-        );
+        let public = crate::test_fixtures::ballot_public_key(&voted.store, voted.session_id).await;
         let sealed = public
             .seal(&mut crypto_box::aead::OsRng, &plaintext)
             .unwrap();

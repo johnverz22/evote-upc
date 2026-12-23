@@ -54,7 +54,6 @@ pub struct PrintFacts {
     pub stage_names: election_core::setup::StageNames,
     pub positions: Vec<PrintPosition>,
     pub audit_head_hash: String,
-    pub election_fingerprint: String,
     pub signing_fingerprint: String,
     pub binary_hash: String,
 }
@@ -138,7 +137,6 @@ pub fn render_print(facts: &PrintFacts) -> String {
             }
             footer.print-footer {
                 p { "Audit head: " code { (shown(&facts.audit_head_hash)) } }
-                p { "Election fingerprint: " code { (shown(&facts.election_fingerprint)) } }
                 p { "Signing fingerprint: " code { (shown(&facts.signing_fingerprint)) } }
                 p { "Binary hash: " code { (shown(&facts.binary_hash)) } }
             }
@@ -218,17 +216,10 @@ pub(crate) async fn print_page(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => return operator_error_response(error, &back),
     };
-    let election_key = match state.store.election_public_key(election_id).await {
-        Ok(key) => key,
-        Err(error) => return operator_error_response(error, &back),
-    };
     let signing_hex = match state.store.signing_public_key_hex(election_id).await {
         Ok(hex) => hex,
         Err(error) => return operator_error_response(error, &back),
     };
-    let election_fingerprint = election_key
-        .as_deref()
-        .map_or_else(String::new, election_core::audit::sha256_hex);
     let signing_fingerprint = signing_hex
         .and_then(|hex| hex::decode(hex).ok())
         .map_or_else(String::new, |bytes| {
@@ -243,7 +234,6 @@ pub(crate) async fn print_page(
         stage_names,
         positions: source.positions.iter().map(print_position).collect(),
         audit_head_hash: source.audit_head_hash,
-        election_fingerprint,
         signing_fingerprint,
         binary_hash: state.tally.binary_hash.clone(),
     };
@@ -295,25 +285,19 @@ mod tests {
                 r5_notes: vec![],
             }],
             audit_head_hash: "aa".repeat(32),
-            election_fingerprint: "bb".repeat(32),
             signing_fingerprint: "cc".repeat(32),
             binary_hash: "dd".repeat(32),
         }
     }
 
     #[test]
-    fn the_footer_holds_the_audit_head_both_fingerprints_and_the_binary_hash() {
+    fn the_footer_holds_the_audit_head_signing_fingerprint_and_binary_hash() {
         let html = render_print(&facts());
-        for value in [
-            &"aa".repeat(32),
-            &"bb".repeat(32),
-            &"cc".repeat(32),
-            &"dd".repeat(32),
-        ] {
+        for value in [&"aa".repeat(32), &"cc".repeat(32), &"dd".repeat(32)] {
             assert!(html.contains(value), "{value}");
         }
         assert!(html.contains("Audit head"));
-        assert!(html.contains("Election fingerprint"));
+        assert!(!html.contains("Election fingerprint"));
         assert!(html.contains("Signing fingerprint"));
         assert!(html.contains("Binary hash"));
     }
@@ -406,12 +390,11 @@ mod tests {
     #[test]
     fn missing_fingerprints_show_as_not_recorded() {
         let mut f = facts();
-        f.election_fingerprint.clear();
         f.signing_fingerprint.clear();
         f.binary_hash.clear();
         f.audit_head_hash.clear();
         let html = render_print(&f);
-        assert_eq!(html.matches("(not recorded)").count(), 4);
+        assert_eq!(html.matches("(not recorded)").count(), 3);
     }
 
     // ---- through the router -------------------------------------------------
@@ -457,15 +440,8 @@ mod tests {
             .unwrap();
         let body = String::from_utf8_lossy(&body);
 
-        // The two fingerprints come from the stored public keys; the binary
+        // The signing fingerprint comes from the stored public key; the binary
         // hash is the one TallyConfig carries.
-        let election_key = voted
-            .store
-            .election_public_key(voted.election)
-            .await
-            .unwrap()
-            .unwrap();
-        let election_fp = election_core::audit::sha256_hex(&election_key);
         let signing_hex = voted
             .store
             .signing_public_key_hex(voted.election)
@@ -473,7 +449,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let signing_fp = election_core::audit::sha256_hex(&hex::decode(signing_hex).unwrap());
-        for value in [election_fp, signing_fp, "b1".repeat(32)] {
+        for value in [signing_fp, "b1".repeat(32)] {
             assert!(body.contains(&value), "missing {value}");
         }
         // The position has no published tally yet.

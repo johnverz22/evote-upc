@@ -1036,16 +1036,17 @@ pub(crate) async fn vote_ballot_page(
         }
         Err(error) => return store_error_response(error, "/vote"),
     };
-    let info =
-        match state.store.ballot_page_info(current.position_id).await {
-            Ok(Some(info)) => info,
-            Ok(None) => return web::page(
+    let info = match state.store.ballot_page_info(current.id).await {
+        Ok(Some(info)) => info,
+        Ok(None) => {
+            return web::page(
                 "Ballot unavailable",
-                "<h1>Ballot unavailable</h1><p>The election key or position is unavailable.</p>",
+                "<h1>Ballot unavailable</h1><p>The ballot key or position is unavailable.</p>",
             )
-            .into_response(),
-            Err(error) => return store_error_response(error, "/vote"),
-        };
+            .into_response();
+        }
+        Err(error) => return store_error_response(error, "/vote"),
+    };
     let eligible = match state
         .store
         .voter_in_position_scope(current.position_id, voter_session.voter_id)
@@ -1090,7 +1091,7 @@ pub(crate) async fn vote_ballot_page(
         ));
     }
     choices.push_str("<label class=\"choice choice-abstain\"><input type=\"radio\" name=\"choice\" value=\"0\" data-name=\"Abstain\" required> <span class=\"choice-name\">Abstain (choose nobody)</span><span class=\"choice-selected\" aria-hidden=\"true\">&#x2713; Selected</span></label>");
-    let key = hex::encode(info.election_public_key);
+    let key = hex::encode(info.ballot_public_key);
     let body = format!(
         "<div id=\"ballot\" data-session=\"{}\" data-public-key=\"{key}\" data-csrf=\"{{{{csrf}}}}\">\
          <p class=\"eyebrow\">Ballot, {}</p><h1>{}</h1>{}<div id=\"ballot-content\">\
@@ -1419,10 +1420,6 @@ pub(crate) mod tests {
                 .unwrap();
         }
         store.mark_position_ready(alpha).await.unwrap();
-        store
-            .import_election_public_key(eid, &[7; 32])
-            .await
-            .unwrap();
         crate::test_fixtures::enroll_unenrolled(store, eid).await;
         store.open_election(eid, "start").await.unwrap();
         position

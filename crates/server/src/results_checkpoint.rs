@@ -6,7 +6,7 @@
 //! audit chain, evidence packages, printed page and receipt checks all
 //! verify. CP6 covers the three refusal variants.
 //!
-//! Everything is invented data sealed to the invented fixture keys in
+//! Everything is invented data sealed to each session's ballot key, signed with the invented fixture key in
 //! `tests/fixtures`.
 
 use std::collections::BTreeMap;
@@ -18,7 +18,7 @@ use axum::{
     http::{Request, StatusCode, header},
     response::Response,
 };
-use crypto_box::{PublicKey, aead::OsRng};
+use crypto_box::aead::OsRng;
 use election_core::ballot::{self, Choice, PADDING_LEN};
 use election_core::session::Stage;
 use roll::Voter;
@@ -31,7 +31,7 @@ use crate::keys::parse_public_key_hex;
 use crate::operator;
 use crate::submit_tests::Harness;
 use crate::tally::TallyConfig;
-use crate::test_fixtures::keys_dir;
+use crate::test_fixtures::{ballot_public_key, keys_dir};
 use crate::voter_web::tests::cookie_pair;
 
 const PASSPHRASE: &str = "test-invented-passphrase";
@@ -160,7 +160,7 @@ impl Election {
         let account = &self.voters[index];
         let voter = self.harness.unlock(&account.device, account.pin).await;
         let code = format!("{:032x}", self.code.fetch_add(1, Ordering::Relaxed) + 1);
-        let public = PublicKey::from(fixture_pub("election.pub"));
+        let public = ballot_public_key(&self.harness.store, session_id).await;
         let padding = [0xC0_u8; PADDING_LEN];
         let plaintext = ballot::encode(u64::try_from(session_id).unwrap(), choice, &padding);
         let sealed = public.seal(&mut OsRng, &plaintext).unwrap();
@@ -328,11 +328,10 @@ async fn election_with_keys() -> Election {
     let (mut harness, eid) = Harness::with_clocks((data, store, election), clocks).await;
     assert_eq!(eid, election);
 
-    // The key stick: the two fixture key files.
+    // The key stick: the fixture signing key.
     let key_dir = tempfile::tempdir().unwrap();
-    for name in ["election.key.age", "signing.key.age"] {
-        std::fs::copy(keys_dir().join(name), key_dir.path().join(name)).unwrap();
-    }
+    let name = "signing.key.age";
+    std::fs::copy(keys_dir().join(name), key_dir.path().join(name)).unwrap();
     harness.app = app_with_tally(
         harness.controller.clone(),
         TallyConfig {
@@ -398,11 +397,6 @@ async fn election_with_keys() -> Election {
     )
     .await;
 
-    harness
-        .store
-        .import_election_public_key(election, &fixture_pub("election.pub"))
-        .await
-        .unwrap();
     harness
         .store
         .import_signing_public_key(election, &fixture_pub("signing.pub"))
@@ -850,9 +844,7 @@ async fn cp4_receipts_print_evidence_and_the_audit_chain_all_verify() {
     for name in ["Nat One", "Sec Two", "Vac Two"] {
         assert!(printed.contains(name), "printed page lacks {name}");
     }
-    let election_fingerprint = election_core::audit::sha256_hex(&fixture_pub("election.pub"));
     let signing_fingerprint = election_core::audit::sha256_hex(&fixture_pub("signing.pub"));
-    assert!(printed.contains(&election_fingerprint), "{printed}");
     assert!(printed.contains(&signing_fingerprint), "{printed}");
     assert!(printed.contains(BINARY_HASH), "{printed}");
 
@@ -930,7 +922,7 @@ async fn cp6a_a_tampered_ballot_fails_r3_and_blocks_the_tally() {
             .connect()
             .await
             .unwrap();
-        let public = PublicKey::from(fixture_pub("election.pub"));
+        let public = ballot_public_key(&e.harness.store, session).await;
         let plaintext = ballot::encode(
             u64::try_from(session).unwrap(),
             Choice::Abstain,
@@ -1030,7 +1022,7 @@ async fn cp6b_an_out_of_scope_participant_blocks_publish_until_acknowledged() {
             .connect()
             .await
             .unwrap();
-        let public = PublicKey::from(fixture_pub("election.pub"));
+        let public = ballot_public_key(&e.harness.store, session).await;
         let plaintext = ballot::encode(
             u64::try_from(session).unwrap(),
             Choice::Abstain,

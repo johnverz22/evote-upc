@@ -382,10 +382,6 @@ mod tests {
     async fn setup(close: bool, sealed: bool, key_dir: Option<PathBuf>) -> Setup {
         let f = fixture(false).await;
         f.store
-            .import_election_public_key(f.election, &fixture_pub("election.pub"))
-            .await
-            .unwrap();
-        f.store
             .import_signing_public_key(f.election, &fixture_pub("signing.pub"))
             .await
             .unwrap();

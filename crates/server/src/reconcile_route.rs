@@ -388,10 +388,6 @@ mod tests {
     async fn closed_session() -> (Fixture, i64) {
         let f = fixture(false).await;
         f.store
-            .import_election_public_key(f.election, &fixture_pub("election.pub"))
-            .await
-            .unwrap();
-        f.store
             .import_signing_public_key(f.election, &fixture_pub("signing.pub"))
             .await
             .unwrap();

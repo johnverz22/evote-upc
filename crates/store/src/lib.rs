@@ -18,6 +18,7 @@ use sqlx::{
     ConnectOptions, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
+use zeroize::Zeroizing;
 
 pub use error::StoreError;
 use roll::{ReferenceData, Voter};
@@ -52,7 +53,6 @@ pub struct ElectionSummary {
     pub date: String,
     pub scope: String,
     pub status: String,
-    pub has_public_key: bool,
 }
 
 /// Counts behind the setup wizard's step completion for one election, read
@@ -278,7 +278,6 @@ pub struct LaunchData {
     pub enrolled_voters: u64,
     /// Devices waiting for operator approval.
     pub pending_approvals: u64,
-    pub has_public_key: bool,
     pub has_signing_key: bool,
     /// Positions in running order.
     pub positions: Vec<election_core::setup::PlanPosition>,
@@ -299,7 +298,6 @@ impl LaunchData {
             roll_voters: self.roll_voters,
             enrolled_voters: self.enrolled_voters,
             pending_approvals: self.pending_approvals,
-            has_public_key: self.has_public_key,
             has_signing_key: self.has_signing_key,
             startup_checks_ok,
         }
@@ -372,7 +370,7 @@ pub struct NomineeRecord {
 /// Public ballot metadata needed to seal a vote in the browser.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BallotPageInfo {
-    pub election_public_key: Vec<u8>,
+    pub ballot_public_key: Vec<u8>,
     pub position: PositionRecord,
     pub nominees: Vec<NomineeRecord>,
 }
@@ -578,11 +576,10 @@ impl Store {
             district: Option<String>,
             section: Option<String>,
             status: String,
-            has_public_key: i64,
         }
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT e.id, e.name, e.date, e.scope_kind, d.name AS district, s.name AS section,
-                    e.status, (e.public_key IS NOT NULL) AS has_public_key
+                    e.status
              FROM elections e
              LEFT JOIN districts d ON d.id = e.scope_district_id
              LEFT JOIN sections s ON s.id = e.scope_section_id
@@ -604,7 +601,6 @@ impl Store {
                     date: r.date,
                     scope,
                     status: r.status,
-                    has_public_key: r.has_public_key != 0,
                 }
             })
             .collect())
@@ -1158,7 +1154,6 @@ impl Store {
         .bind(election_id)
         .fetch_one(&self.main_read)
         .await?;
-        let has_public_key = self.election_public_key(election_id).await?.is_some();
         let has_signing_key = self.signing_public_key_hex(election_id).await?.is_some();
 
         type PositionRow = (i64, String, i64, String, Option<i64>, Option<i64>, i64, i64);
@@ -1222,7 +1217,6 @@ impl Store {
             roll_voters: count(roll_voters),
             enrolled_voters: count(enrolled_voters),
             pending_approvals: count(pending_approvals),
-            has_public_key,
             has_signing_key,
             positions,
             enrolled_attributes,
@@ -1342,17 +1336,23 @@ impl Store {
             .collect())
     }
 
-    /// Loads the public position details and nominees for a ballot page.
+    /// Loads the public position details, nominees and ballot key for the
+    /// ballot page of one session.
     pub async fn ballot_page_info(
         &self,
-        position_id: i64,
+        session_id: i64,
     ) -> Result<Option<BallotPageInfo>, StoreError> {
-        let election: Option<(i64,)> =
-            sqlx::query_as("SELECT election_id FROM positions WHERE id = ?")
-                .bind(position_id)
-                .fetch_optional(&self.main_read)
-                .await?;
-        let Some((election_id,)) = election else {
+        let row: Option<(i64, i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT p.election_id, p.id, k.public_key
+             FROM position_sessions s
+             JOIN positions p ON p.id = s.position_id
+             JOIN session_ballot_keys k ON k.position_session_id = s.id
+             WHERE s.id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        let Some((election_id, position_id, ballot_public_key)) = row else {
             return Ok(None);
         };
         let Some(position) = self
@@ -1363,18 +1363,9 @@ impl Store {
         else {
             return Ok(None);
         };
-        let key: Option<(Vec<u8>,)> = sqlx::query_as(
-            "SELECT public_key FROM elections WHERE id = ? AND public_key IS NOT NULL",
-        )
-        .bind(position.election_id)
-        .fetch_optional(&self.main_read)
-        .await?;
-        let Some((election_public_key,)) = key else {
-            return Ok(None);
-        };
         let nominees = self.nominees(position_id).await?;
         Ok(Some(BallotPageInfo {
-            election_public_key,
+            ballot_public_key,
             position,
             nominees,
         }))
@@ -1654,16 +1645,6 @@ impl Store {
             .await
     }
 
-    pub async fn import_election_public_key(
-        &self,
-        election_id: i64,
-        public_key: &[u8],
-    ) -> Result<String, StoreError> {
-        self.writer
-            .import_election_public_key(election_id, public_key)
-            .await
-    }
-
     /// Imports the Ed25519 signing public key (32 bytes) once per election,
     /// while the election is in draft, registration or open. A repeat of the
     /// same key is accepted; a different one is refused. Returns the SHA-256
@@ -1691,18 +1672,30 @@ impl Store {
             .await
     }
 
-    /// The imported election public key bytes, if any.
-    pub async fn election_public_key(
-        &self,
-        election_id: i64,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
+    /// The public half of a session's ballot key, if the session exists.
+    pub async fn ballot_public_key(&self, session_id: i64) -> Result<Option<Vec<u8>>, StoreError> {
         let row: Option<(Vec<u8>,)> = sqlx::query_as(
-            "SELECT public_key FROM elections WHERE id = ? AND public_key IS NOT NULL",
+            "SELECT public_key FROM session_ballot_keys WHERE position_session_id = ?",
         )
-        .bind(election_id)
+        .bind(session_id)
         .fetch_optional(&self.main_read)
         .await?;
         Ok(row.map(|(key,)| key))
+    }
+
+    /// The private half of a session's ballot key, for the count only. `None`
+    /// once the tally is saved. Never log, show or export it.
+    pub async fn ballot_private_key(
+        &self,
+        session_id: i64,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+        let row: Option<(Vec<u8>,)> = sqlx::query_as(
+            "SELECT private_key FROM session_private_keys WHERE position_session_id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        Ok(row.map(|(key,)| Zeroizing::new(key)))
     }
 
     /// The imported signing public key as 64 hex characters, if any.
@@ -2155,6 +2148,9 @@ fn options(path: &Path, foreign_keys: bool) -> SqliteConnectOptions {
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Full)
         .foreign_keys(foreign_keys)
+        // Deleted rows are overwritten with zeroes: a counted session's
+        // private ballot key must not linger in a free page.
+        .pragma("secure_delete", "ON")
         .disable_statement_logging()
 }
 

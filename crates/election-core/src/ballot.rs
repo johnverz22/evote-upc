@@ -1,6 +1,6 @@
 //! The plaintext of a ballot and the inclusion hash.
 //!
-//! The browser seals a fixed-size plaintext to the election public key
+//! The browser seals a fixed-size plaintext to the session's ballot public key
 //! (`docs/software-plan.md` section 8, M6 decisions 1 to 3). This module
 //! is the pure side of that format: it builds and reads the plaintext and
 //! computes the inclusion hash the server stores. It does no I/O and no

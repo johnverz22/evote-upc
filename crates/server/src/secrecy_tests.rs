@@ -210,8 +210,8 @@ pub(crate) struct Cast {
     pub(crate) sealed: Vec<u8>,
 }
 
-/// Seals a plaintext for `session` to the election key the tests import
-/// (`[7; 32]`), with an invented inclusion code.
+/// Seals a plaintext for `session` to an invented key (`[7; 32]`), with an
+/// invented inclusion code. The submit path never opens a ballot.
 pub(crate) fn cast(session: i64, choice: Choice, code_seed: u8) -> Cast {
     let padding = [code_seed ^ 0x3c; PADDING_LEN];
     let plaintext = ballot::encode(u64::try_from(session).unwrap(), choice, &padding).to_vec();

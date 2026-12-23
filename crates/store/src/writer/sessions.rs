@@ -1,11 +1,13 @@
 //! Position session transitions. Each command is one transaction with its
 //! state change and its audit entry.
 
+use crypto_box::SecretKey;
 use election_core::domain::{CivilDate, NomineeRules, Position as CorePosition, PositionId};
 use election_core::rules::{PositionAction, PositionState, VacancyError, create_vacancy};
 use election_core::session::{self, Stage};
 use sqlx::{Connection, SqliteConnection};
 use tokio::sync::oneshot;
+use zeroize::Zeroizing;
 
 use super::{Command, WriterHandle, append_audit_in_tx, map_send_error};
 use crate::{
@@ -322,6 +324,7 @@ async fn start(
     .bind(i64::from(seconds))
     .fetch_one(&mut *tx)
     .await?;
+    create_ballot_key(&mut tx, session_id).await?;
     append_audit_in_tx(
         &mut tx,
         "operator",
@@ -339,6 +342,28 @@ async fn start(
         stage,
         seconds,
     })
+}
+
+/// Makes the ballot key of one new session, inside the transaction that starts
+/// it, so no session exists without a key.
+async fn create_ballot_key(tx: &mut SqliteConnection, session_id: i64) -> Result<(), StoreError> {
+    let mut seed = Zeroizing::new([0_u8; 32]);
+    getrandom::fill(seed.as_mut_slice()).map_err(|_| StoreError::KeyGeneration)?;
+    let secret = SecretKey::from_bytes(*seed);
+    let private = Zeroizing::new(secret.to_bytes());
+    sqlx::query("INSERT INTO session_ballot_keys (position_session_id, public_key) VALUES (?, ?)")
+        .bind(session_id)
+        .bind(secret.public_key().as_bytes().as_slice())
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO session_private_keys (position_session_id, private_key) VALUES (?, ?)",
+    )
+    .bind(session_id)
+    .bind(private.as_slice())
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
 }
 
 async fn close(
@@ -566,7 +591,8 @@ async fn elect_unopposed(conn: &mut SqliteConnection, position_id: i64) -> Resul
 }
 
 /// Writes the tally, the signed evidence package and one counts-only audit
-/// entry in one transaction (M7.1). Write-once: a second tally of the same
+/// entry, and deletes the session's private ballot key, in one transaction
+/// (M7.1, T1.3). Write-once: a second tally of the same
 /// session is refused, and the triggers of migration 0007 enforce it again.
 async fn record_tally(
     conn: &mut SqliteConnection,
@@ -614,6 +640,11 @@ async fn record_tally(
         .bind(&tally.package)
         .execute(&mut *tx)
         .await?;
+    // The count is saved, so nothing needs to open these ballots again.
+    sqlx::query("DELETE FROM session_private_keys WHERE position_session_id = ?")
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
     append_audit_in_tx(
         &mut tx,
         "operator",
@@ -625,6 +656,9 @@ async fn record_tally(
     )
     .await?;
     tx.commit().await?;
+    // Older page images in the write-ahead log still hold the private key. The
+    // count is already saved, so a failed checkpoint must not report it as lost.
+    let _ = super::checkpoint_truncate(conn).await;
     Ok(())
 }
 

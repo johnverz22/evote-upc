@@ -179,18 +179,7 @@ export async function seedElection(
   expect([200, 302, 303]).toContain(regRes.status());
 
   // Step 6: Import keys + set stage names and duration
-  const pubKey = fs.readFileSync(path.join(server.keyDir, 'election.pub'), 'utf8').trim();
-  const fp = fs.readFileSync(path.join(server.keyDir, 'election.fingerprint'), 'utf8').trim();
   const sigKey = fs.readFileSync(path.join(server.keyDir, 'signing.pub'), 'utf8').trim();
-
-  const pkRes = await postForm(
-    operatorPage,
-    baseUrl,
-    `/operator/elections/${electionId}/public-key`,
-    csrf,
-    { public_key_hex: pubKey, expected_fingerprint: fp }
-  );
-  expect([200, 302, 303]).toContain(pkRes.status());
 
   const skRes = await postForm(
     operatorPage,
