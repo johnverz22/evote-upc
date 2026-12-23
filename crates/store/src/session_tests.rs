@@ -472,6 +472,40 @@ async fn voiding_flags_every_session_of_the_round_once() {
 }
 
 #[tokio::test]
+async fn voiding_destroys_the_private_ballot_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let (_, [first, _, _]) = open_election(&store).await;
+
+    let started = store.start_session(first, Stage::One, 60).await.unwrap();
+    assert!(
+        store
+            .ballot_private_key(started.session_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    store.void_position(first, "mistake").await.unwrap();
+
+    assert!(
+        store
+            .ballot_private_key(started.session_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // The public half stays for the record.
+    assert!(
+        store
+            .ballot_public_key(started.session_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
 async fn participation_is_recorded_once_and_a_retry_adds_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();

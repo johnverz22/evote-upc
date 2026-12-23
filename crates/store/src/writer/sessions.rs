@@ -462,6 +462,17 @@ async fn void(
     .bind(position_id)
     .fetch_one(&mut *tx)
     .await?;
+    // A voided round is never counted, so its ballots can never be opened
+    // again; the private halves go with the flag, before it hides them.
+    sqlx::query(
+        "DELETE FROM session_private_keys
+         WHERE position_session_id IN (
+             SELECT id FROM position_sessions
+             WHERE position_id = ? AND voided_at IS NULL)",
+    )
+    .bind(position_id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "UPDATE position_sessions
          SET voided_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), void_reason = ?
@@ -483,6 +494,9 @@ async fn void(
     )
     .await?;
     tx.commit().await?;
+    // Older page images in the write-ahead log still hold the private keys.
+    // The void is already saved, so a failed checkpoint must not report it.
+    let _ = super::checkpoint_truncate(conn).await;
     Ok(())
 }
 

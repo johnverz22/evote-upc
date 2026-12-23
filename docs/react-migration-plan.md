@@ -12,7 +12,7 @@ Replace the htmx/maud pages with a React app, keep the Rust server as a compiled
 
 | Topic | Decision | Status |
 | --- | --- | --- |
-| Ballot encryption | The phone still encrypts. The server makes one key per position session and destroys the private key once the count is saved | Confirmed; key destruction added by the plan |
+| Ballot encryption | The phone still encrypts. The server makes one key per position session and destroys the private key once the count is saved or the round is voided | Confirmed; key destruction added by the plan |
 | Signing | Removed. An unsigned evidence export keeps ballot hashes and the Merkle root | Confirmed |
 | Backups | Removed for now, including restore and the backup start-up check | Confirmed |
 | Participation stamp | Removed. Proving a voter took part is not needed | Confirmed |

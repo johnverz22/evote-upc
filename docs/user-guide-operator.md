@@ -41,7 +41,7 @@ Review or edit the optional, advisory nominee requirements for each position: **
 ### Step 6: Launch
 1. **Stage names and duration:** Customize **Stage 1 name** (default `Nomination`) and **Stage 2 name** (default `Election`, `1–40` characters) and set **Duration of each stage (seconds)** (`10–3600`). Click **Save**. Stage names lock once voting opens.
 2. **Session plan:** Review the running order and **Registered so far** (`R`) per position. `R` counts only voters in the position's scope who have an active enrolled device when voting opens.
-3. **Keys:** Import `signing.pub`. Ballot keys need no action: the server makes one when each position starts and deletes its private half once the count is saved.
+3. **Keys:** Import `signing.pub`. Ballot keys need no action: the server makes one when each position starts and deletes its private half once the count is saved or the round is voided.
 4. **Readiness:** Confirm the checklist is empty (each remaining item links directly to where it is fixed). Note that nominees are confirmed on the console before each position starts.
 5. Click **Open voting** once the checklist is clear. This closes enrollment, freezes `R` and the roll, and takes you to the **Console**.
 

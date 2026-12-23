@@ -36,7 +36,7 @@ No file, column, ordering, timestamp, log line, error or metric may let anyone l
 
 ## Keys
 
-- The server makes one ballot key per position session. Its private half is stored only in `main.db` and deleted in the transaction that saves the tally (`secure_delete`, then a WAL checkpoint). Never log or export it.
+- The server makes one ballot key per position session. Its private half is stored only in `main.db` and deleted in the transaction that saves the tally or voids the round (`secure_delete`, then a WAL checkpoint). Never log or export it.
 - Until task T1.4, the signing private key stays off the server. No key is ever committed; tests use throwaway keys.
 - Use established crates for all cryptography. Write none by hand.
 

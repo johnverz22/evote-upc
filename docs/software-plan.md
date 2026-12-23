@@ -10,7 +10,7 @@ These override the sections below until those are rewritten. Details: `react-mig
 | --- | --- |
 | 1, 10, 11 | React frontend and JSON API replace `htmx` pages. Frontend source may be readable; the Rust backend ships as a binary. Venue server is usually Windows x86-64 |
 | 2, 2.1 | Operator signs in with username and password, on the server laptop only by default. First account is created on a first-run screen. Typed reasons only for void, vacate and roll corrections; every action is still audited |
-| 8, 9.1 | One server-made ballot key per position session; private key deleted when the count is saved. No signing keys, key import or passphrases |
+| 8, 9.1 | One server-made ballot key per position session; private key deleted when the count is saved or the round is voided. No signing keys, key import or passphrases |
 | 8 | Receipt is the inclusion code only; no participation stamp. The operator verifies on the server laptop that a ballot was counted |
 | 12 (M7) | Backups and restore removed for now. Evidence export is unsigned |
 
@@ -39,7 +39,7 @@ One signed-in person holds all duties. The app compensates for the missing separ
 
 - **Second factor for sensitive actions: deferred.** TOTP and fresh-code step-up are not built. Operators sign in with username and password. Voiding a session, vacating a result, deciding a tie, disqualifying a top-three nominee, overriding nominee eligibility, acknowledging R4 flags require a typed reason and an audit entry. Routine actions such as opening, closing, extending or resuming sessions, corrections, enrollment approval, device revocation and counting are audited with fixed action wording.
 - **Everything is audited.** Sensitive decisions retain typed reasons; routine actions retain an audit entry without asking the operator to write a reason.
-- **Keys.** The server holds each position session's private ballot key only until its count is saved (section 9.1). The signing key stays on the operator's USB stick until migration task T1.4.
+- **Keys.** The server holds each position session's private ballot key only until its count is saved or its round is voided (section 9.1). The signing key stays on the operator's USB stick until migration task T1.4.
 - **No voter self-service.** Voters cannot revoke or re-enroll a phone. Only the operator can.
 
 ### 2.1 Operator account and session
@@ -243,7 +243,7 @@ One public state value with a version number (phase, position title, scope in wo
 - Participation and ballots live in two separate SQLite files that never reference each other. Ballot rows have a random ID, no timestamp and no voter reference. Participation rows carry no timestamp.
 - Writes go through one writer: the sealed ballot is appended to a durable spool, then the participation row and receipt are committed, and a batch writer moves ballots into the ballots file in shuffled order once at least 20 are waiting and always at close.
 - At close the ballot list is sorted by hash before decryption. Payloads that do not decrypt to a valid choice are counted as invalid.
-- The private ballot key of a session is read only to tally it, and deleted with the saved tally (section 9.1).
+- The private ballot key of a session is read only to tally it, and deleted with the saved tally or the void of its round (section 9.1).
 - **No live candidate counts.** During a session the console and the venue display show turnout only. Candidate counts first exist when the operator tallies after close and are released automatically after required checks and decisions. A live count would reveal each voter's choice to anyone who knows who just voted, and early counts could sway voters still in the queue; the shuffled batches of 20 or more exist to prevent the first. Decided 2026-12-06 (live-results issue, option B). An operator-only live view would use the ballot key during voting and is not adopted.
 - Triggers reject UPDATE and DELETE on participation, ballots and the audit log. The audit log is hash-chained, and every session produces a signed evidence package (sorted ballot hashes, Merkle root, counts, anonymous tally, `R`, the approved list, the audit slice, the signature).
 - Reconciliation at every close: participation count equals ballots committed and receipts issued, the spool is empty, the Merkle root and hash chain verify, and every participant is a roll voter inside the position's scope with an active device. R1-R3 failure blocks tallying; R4 flags block release until acknowledged with a reason.
@@ -277,7 +277,7 @@ SQLite, in `main.db` unless noted.
 
 ### 9.1 Keys
 
-**Ballot keys.** The server makes one X25519 key pair for each position session, inside the transaction that starts it. The ballot page publishes the public half. The private half is kept in `main.db` (`session_private_keys`) and deleted in the transaction that saves the tally, with `secure_delete` on and a WAL checkpoint after it. A count that fails keeps the key. After a saved count the ballots cannot be opened again, so there is no later recount from ballots.
+**Ballot keys.** The server makes one X25519 key pair for each position session, inside the transaction that starts it. The ballot page publishes the public half. The private half is kept in `main.db` (`session_private_keys`) and deleted in the transaction that saves the tally or voids the round, with `secure_delete` on and a WAL checkpoint after it. A count that fails keeps the key. After a saved count or a void the ballots cannot be opened again, so there is no later recount from ballots.
 
 **Signing key** (to be removed by task T1.4 of the migration plan). An offline operator command generates it and writes the private key encrypted to the operator's USB stick; the server imports only the public key.
 
