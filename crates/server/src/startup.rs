@@ -1,26 +1,22 @@
 //! The start-up checks that need a person, and the gate they put on session
 //! starts (`docs/implementation-tasks.md` M5, decisions 10 and 11).
 
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use axum::{
-    Extension, Form,
+    Extension,
     extract::State,
     http::StatusCode,
     response::{Html, IntoResponse, Redirect, Response},
 };
 use election_core::utc;
 use maud::html;
-use serde::Deserialize;
 use store::{StartupReport, Store, StoreError};
 
 use crate::clock::WallClock;
 use crate::controller::{ControllerError, SessionController};
 use crate::session::AuthenticatedOperator;
-use crate::{operator_error_response, operator_message_response, ui, web};
+use crate::{operator_error_response, operator_message_response, ui};
 
 const PAGE: &str = "/operator/startup";
 
@@ -31,8 +27,6 @@ pub enum GateRefusal {
     ClockBehind,
     #[error("the operator has not confirmed the clock since the server started")]
     ClockUnconfirmed,
-    #[error("backup media is missing")]
-    BackupMissing,
 }
 
 /// The checks as they stand at one moment.
@@ -44,8 +38,6 @@ pub struct StartupStatus {
     pub last_audit_at: Option<String>,
     pub clock_ok: bool,
     pub clock_confirmed: bool,
-    pub backup_present: bool,
-    pub backup_override: Option<String>,
 }
 
 impl StartupStatus {
@@ -56,8 +48,6 @@ impl StartupStatus {
             Some(GateRefusal::ClockBehind)
         } else if !self.clock_confirmed {
             Some(GateRefusal::ClockUnconfirmed)
-        } else if !self.backup_present && self.backup_override.is_none() {
-            Some(GateRefusal::BackupMissing)
         } else {
             None
         }
@@ -67,24 +57,17 @@ impl StartupStatus {
 #[derive(Default)]
 struct Answers {
     clock_confirmed: bool,
-    backup_override: Option<String>,
-    /// Set by a failed session backup, cleared by the next success (M7.7-D).
-    /// While set the backup directory counts as missing, so only the typed
-    /// override gets a session started.
-    backup_failed: bool,
 }
 
 /// Held in memory only, so every process start begins closed.
 pub(crate) struct StartupGate {
-    backup_dir: Option<PathBuf>,
     report: Option<StartupReport>,
     answers: Mutex<Answers>,
 }
 
 impl StartupGate {
-    pub(crate) fn new(backup_dir: Option<PathBuf>, report: Option<StartupReport>) -> Self {
+    pub(crate) fn new(report: Option<StartupReport>) -> Self {
         Self {
-            backup_dir,
             report,
             answers: Mutex::new(Answers::default()),
         }
@@ -97,29 +80,6 @@ impl StartupGate {
             .clock_confirmed = true;
     }
 
-    pub(crate) fn set_override(&self, reason: &str) {
-        self.answers
-            .lock()
-            .expect("gate lock poisoned")
-            .backup_override = Some(reason.to_owned());
-    }
-
-    /// A session backup failed: the directory no longer counts as present.
-    pub(crate) fn note_backup_failure(&self) {
-        self.answers
-            .lock()
-            .expect("gate lock poisoned")
-            .backup_failed = true;
-    }
-
-    /// A session backup succeeded: clear a previous failure.
-    pub(crate) fn note_backup_success(&self) {
-        self.answers
-            .lock()
-            .expect("gate lock poisoned")
-            .backup_failed = false;
-    }
-
     pub(crate) async fn status(
         &self,
         store: &Store,
@@ -129,34 +89,15 @@ impl StartupGate {
         let now_utc = utc::format_unix_ms(wall.unix_ms());
         // Both are fixed-width UTC text, so text order is time order.
         let clock_ok = last_audit_at.as_ref().is_none_or(|last| now_utc >= *last);
-        let writable = self.backup_dir.as_deref().is_some_and(is_writable_dir);
         let answers = self.answers.lock().expect("gate lock poisoned");
-        let backup_present = writable && !answers.backup_failed;
         Ok(StartupStatus {
             report: self.report,
             now_utc,
             last_audit_at,
             clock_ok,
             clock_confirmed: answers.clock_confirmed,
-            backup_present,
-            backup_override: answers.backup_override.clone(),
         })
     }
-}
-
-/// Whether a probe file can be written to and removed from `dir`.
-fn is_writable_dir(dir: &Path) -> bool {
-    let probe = dir.join(format!(".evote-probe-{}", web::new_token()));
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .and_then(|mut file| {
-            file.write_all(b"probe")?;
-            file.sync_all()
-        });
-    let removed = std::fs::remove_file(&probe);
-    written.is_ok() && removed.is_ok()
 }
 
 fn render(status: &StartupStatus) -> Html<String> {
@@ -172,11 +113,6 @@ fn render(status: &StartupStatus) -> Html<String> {
         (true, false) => "waiting for confirmation",
         (true, true) => "confirmed",
     };
-    let backup = match (status.backup_present, &status.backup_override) {
-        (true, _) => "present".to_owned(),
-        (false, Some(reason)) => format!("missing, overridden: {reason}"),
-        (false, None) => "missing".to_owned(),
-    };
     let (tone, gate) = status.blocker().map_or_else(
         || (ui::Tone::Success, "Sessions may start.".to_owned()),
         |refusal| (ui::Tone::Error, format!("Sessions are blocked: {refusal}.")),
@@ -188,7 +124,6 @@ fn render(status: &StartupStatus) -> Html<String> {
             ("Database integrity", html! { (integrity) }),
             ("Audit chain", html! { (chain) }),
             ("Clock", html! { (clock) }),
-            ("Backup media", html! { (backup) }),
             ("Server time (UTC)", html! { strong { (status.now_utc) } }),
             ("Last audit entry (UTC)", html! { (last_audit) }),
         ])))
@@ -196,14 +131,6 @@ fn render(status: &StartupStatus) -> Html<String> {
             form method="post" action={ (PAGE) "/confirm" } {
                 (ui::button("Time is correct", ui::ButtonKind::Primary))
             }
-        }
-        @if !status.backup_present && status.backup_override.is_none() {
-            (ui::reason_form(
-                &format!("{PAGE}/backup-override"),
-                "Reason to continue without backup media",
-                "Override",
-                ui::ButtonKind::Danger,
-            ))
         }
     };
     ui::operator_shell(
@@ -232,23 +159,6 @@ pub(crate) async fn confirm(
     Extension(operator): Extension<AuthenticatedOperator>,
 ) -> Response {
     respond(controller.confirm_clock(&operator.username).await)
-}
-
-#[derive(Deserialize)]
-pub(crate) struct OverrideForm {
-    reason: String,
-}
-
-pub(crate) async fn backup_override(
-    State(controller): State<SessionController>,
-    Extension(operator): Extension<AuthenticatedOperator>,
-    Form(form): Form<OverrideForm>,
-) -> Response {
-    respond(
-        controller
-            .override_backup(&operator.username, &form.reason)
-            .await,
-    )
 }
 
 #[cfg(test)]
@@ -284,7 +194,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn operator_confirms_the_clock_and_overrides_backup() {
+    async fn operator_confirms_the_clock() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).await.unwrap();
         let account = operator::NewOperator::generate("admin", "correct horse battery").unwrap();
@@ -337,7 +247,7 @@ mod tests {
             .unwrap();
         let body = String::from_utf8_lossy(&body);
         assert!(body.contains("Time is correct"));
-        assert!(body.contains("<dt>Backup media</dt><dd>missing</dd>"));
+        assert!(!body.contains("Backup"));
 
         let without_csrf = app
             .clone()
@@ -346,17 +256,26 @@ mod tests {
             .unwrap();
         assert_eq!(without_csrf.status(), StatusCode::FORBIDDEN);
 
-        for (path, body) in [
-            ("confirm", format!("csrf={token}")),
-            ("backup-override", format!("csrf={token}&reason=rehearsal")),
-        ] {
-            let response = app
-                .clone()
-                .oneshot(post(&format!("{PAGE}/{path}"), &cookies, body))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{path}");
-        }
+        let confirmed = app
+            .clone()
+            .oneshot(post(
+                &format!("{PAGE}/confirm"),
+                &cookies,
+                format!("csrf={token}"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(confirmed.status(), StatusCode::SEE_OTHER);
+        let removed = app
+            .clone()
+            .oneshot(post(
+                &format!("{PAGE}/backup-override"),
+                &cookies,
+                format!("csrf={token}&reason=rehearsal"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(removed.status(), StatusCode::NOT_FOUND);
         assert_eq!(controller.startup_status().await.unwrap().blocker(), None);
     }
 }

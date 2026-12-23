@@ -4238,34 +4238,28 @@ async fn import_election_public_key(
 pub(crate) enum WriteOnceKey {
     /// The Ed25519 signing public key, 64 hex characters.
     SigningPublicKey,
-    /// The `age` X25519 backup recipient, an `age1...` string.
-    BackupRecipient,
 }
 
 impl WriteOnceKey {
     fn setting(self, election_id: i64) -> String {
         match self {
             Self::SigningPublicKey => format!("signing_public_key_{election_id}"),
-            Self::BackupRecipient => format!("backup_recipient_{election_id}"),
         }
     }
 
     fn audit_action(self) -> &'static str {
         match self {
             Self::SigningPublicKey => "signing_public_key_imported",
-            Self::BackupRecipient => "backup_recipient_imported",
         }
     }
 
-    /// SHA-256 of the key's raw bytes (the signing key, as `server keygen`
-    /// prints it) or of the recipient string.
+    /// SHA-256 of the key's raw bytes, as `server keygen` prints it.
     fn fingerprint(self, value: &str) -> String {
         match self {
             Self::SigningPublicKey => match key_from_hex(value) {
                 Some(bytes) => audit::sha256_hex(&bytes),
                 None => audit::sha256_hex(value.as_bytes()),
             },
-            Self::BackupRecipient => audit::sha256_hex(value.as_bytes()),
         }
     }
 
@@ -4276,11 +4270,6 @@ impl WriteOnceKey {
                     && value
                         .bytes()
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            }
-            Self::BackupRecipient => {
-                value.len() <= 128
-                    && value.starts_with("age1")
-                    && value.bytes().all(|b| b.is_ascii_alphanumeric())
             }
         }
     }

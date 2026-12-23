@@ -1412,10 +1412,6 @@ pub(crate) mod tests {
     pub(crate) async fn start_running(controller: &SessionController, position: i64) -> i64 {
         controller.confirm_clock("admin").await.unwrap();
         controller
-            .override_backup("admin", "rehearsal")
-            .await
-            .unwrap();
-        controller
             .start(position, election_core::session::Stage::One, 3600)
             .await
             .unwrap()

@@ -21,8 +21,6 @@ pub const AGE_SCRYPT_WORK_FACTOR: u8 = 18;
 pub struct GeneratedKeySummary {
     pub election_fingerprint: String,
     pub signing_fingerprint: String,
-    /// SHA-256 of the `age1...` backup recipient string.
-    pub backup_fingerprint: String,
 }
 
 /// Encrypts `plaintext` with an `age` scrypt passphrase using
@@ -73,8 +71,6 @@ pub fn generate_and_write_keys(
         "signing.key.age",
         "signing.pub",
         "signing.fingerprint",
-        "backup.key.age",
-        "backup.recipient",
     ];
     for name in names {
         let path = output_dir.join(name);
@@ -88,61 +84,7 @@ pub fn generate_and_write_keys(
     let mut signing_seed = [0u8; 32];
     getrandom::fill(&mut signing_seed).context("failed to generate signing key randomness")?;
 
-    let mut summary = write_key_bundle(output_dir, passphrase, election_seed, signing_seed)?;
-    summary.backup_fingerprint = write_backup_key(output_dir, passphrase)?;
-    Ok(summary)
-}
-
-/// Writes the `age` X25519 backup key pair (M7 decision 6): the identity
-/// encrypted with the passphrase as `backup.key.age`, and the public
-/// recipient as `backup.recipient`. Backups are encrypted to the recipient;
-/// only the identity on the USB stick can open them. Refuses to overwrite.
-/// Returns the SHA-256 fingerprint of the recipient string.
-///
-/// # Errors
-///
-/// Fails when a backup file exists, the passphrase is too short, or a file
-/// cannot be written.
-pub fn write_backup_key(output_dir: &Path, passphrase: &str) -> anyhow::Result<String> {
-    use age::secrecy::ExposeSecret;
-
-    if passphrase.chars().count() < 12 {
-        bail!("passphrase must be at least 12 characters");
-    }
-    fs::create_dir_all(output_dir)
-        .with_context(|| format!("cannot create {}", output_dir.display()))?;
-    for name in ["backup.key.age", "backup.recipient"] {
-        let path = output_dir.join(name);
-        if path.exists() {
-            bail!("refusing to overwrite existing key file {}", path.display());
-        }
-    }
-
-    let identity = age::x25519::Identity::generate();
-    let recipient = identity.to_public().to_string();
-    let secret = identity.to_string();
-    let encrypted = encrypt_with_passphrase(secret.expose_secret().as_bytes(), passphrase)?;
-
-    fs::write(output_dir.join("backup.key.age"), encrypted)?;
-    fs::write(
-        output_dir.join("backup.recipient"),
-        format!("{recipient}\n"),
-    )?;
-    Ok(sha256_hex(recipient.as_bytes()))
-}
-
-/// Reads and checks a `backup.recipient` file's contents: one `age1...`
-/// X25519 recipient, parsed by the `age` crate.
-///
-/// # Errors
-///
-/// Fails when the text is not a valid recipient.
-pub fn parse_backup_recipient(raw: &str) -> anyhow::Result<String> {
-    let trimmed = raw.trim();
-    trimmed
-        .parse::<age::x25519::Recipient>()
-        .map_err(|error| anyhow::anyhow!("not a valid age recipient: {error}"))?;
-    Ok(trimmed.to_owned())
+    write_key_bundle(output_dir, passphrase, election_seed, signing_seed)
 }
 
 /// Public key file names `generate_and_write_keys` writes next to the
@@ -150,11 +92,9 @@ pub fn parse_backup_recipient(raw: &str) -> anyhow::Result<String> {
 pub const ELECTION_PUB_FILE: &str = "election.pub";
 /// See [`ELECTION_PUB_FILE`].
 pub const SIGNING_PUB_FILE: &str = "signing.pub";
-/// See [`ELECTION_PUB_FILE`].
-pub const BACKUP_RECIPIENT_FILE: &str = "backup.recipient";
 
 /// Imports the public key material in `key_dir` for `election_id` that is not
-/// already stored: `election.pub`, `signing.pub` and `backup.recipient`. Only
+/// already stored: `election.pub` and `signing.pub`. Only
 /// the public files are read; the encrypted private keys are never touched.
 /// A missing, unreadable or invalid file is skipped, so the manual import
 /// forms remain the fallback. Values already imported are left alone, so this
@@ -188,17 +128,6 @@ pub async fn auto_import_public_keys(
         && let Ok(key) = parse_public_key_hex(&raw)
     {
         let _ = store.import_signing_public_key(election_id, &key).await;
-    }
-    if store
-        .backup_recipient(election_id)
-        .await
-        .ok()
-        .flatten()
-        .is_none()
-        && let Ok(raw) = fs::read_to_string(dir.join(BACKUP_RECIPIENT_FILE))
-        && let Ok(recipient) = parse_backup_recipient(&raw)
-    {
-        let _ = store.import_backup_recipient(election_id, &recipient).await;
     }
 }
 
@@ -244,7 +173,6 @@ pub(crate) fn write_key_bundle(
     Ok(GeneratedKeySummary {
         election_fingerprint,
         signing_fingerprint,
-        backup_fingerprint: String::new(),
     })
 }
 
@@ -421,86 +349,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn backup_key_round_trip_and_checks() {
-        let dir = tempfile::tempdir().unwrap();
-        let passphrase = "invented-usb-passphrase";
-        let summary = generate_and_write_keys(dir.path(), passphrase).unwrap();
-        let recipient_text = fs::read_to_string(dir.path().join("backup.recipient")).unwrap();
-        assert_eq!(
-            sha256_hex(recipient_text.trim().as_bytes()),
-            summary.backup_fingerprint
-        );
-        assert_eq!(
-            parse_backup_recipient(&recipient_text).unwrap(),
-            recipient_text.trim()
-        );
-
-        let secret = decrypt_with_passphrase(
-            &fs::read(dir.path().join("backup.key.age")).unwrap(),
-            passphrase,
-        )
-        .unwrap();
-        let identity: age::x25519::Identity = std::str::from_utf8(&secret)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let recipient: age::x25519::Recipient = recipient_text.trim().parse().unwrap();
-        assert_eq!(identity.to_public().to_string(), recipient.to_string());
-
-        // A file encrypted to the recipient opens with the stored identity.
-        let encryptor =
-            age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
-                .unwrap();
-        let mut encrypted = Vec::new();
-        let mut writer = encryptor.wrap_output(&mut encrypted).unwrap();
-        writer.write_all(b"invented backup bytes").unwrap();
-        writer.finish().unwrap();
-        let decryptor = age::Decryptor::new(&encrypted[..]).unwrap();
-        let mut reader = decryptor
-            .decrypt(std::iter::once(&identity as &dyn age::Identity))
-            .unwrap();
-        let mut decrypted = Vec::new();
-        reader.read_to_end(&mut decrypted).unwrap();
-        assert_eq!(decrypted, b"invented backup bytes");
-
-        // The wrong passphrase does not open the identity file.
-        assert!(
-            decrypt_with_passphrase(
-                &fs::read(dir.path().join("backup.key.age")).unwrap(),
-                "wrong-passphrase"
-            )
-            .is_err()
-        );
-
-        // No overwrite, no short passphrase, no malformed recipient.
-        assert!(write_backup_key(dir.path(), passphrase).is_err());
-        let other = tempfile::tempdir().unwrap();
-        assert!(write_backup_key(other.path(), "short").is_err());
-        assert!(parse_backup_recipient("not-a-recipient").is_err());
-        assert!(parse_backup_recipient("").is_err());
-    }
-
-    #[test]
-    fn backup_key_can_be_added_to_an_existing_key_set() {
-        let dir = tempfile::tempdir().unwrap();
-        let (election_seed, signing_seed) = ([1_u8; 32], [2_u8; 32]);
-        write_key_bundle(
-            dir.path(),
-            "invented-usb-passphrase",
-            election_seed,
-            signing_seed,
-        )
-        .unwrap();
-        assert!(!dir.path().join("backup.recipient").exists());
-        let fingerprint = write_backup_key(dir.path(), "invented-usb-passphrase").unwrap();
-        let recipient = fs::read_to_string(dir.path().join("backup.recipient")).unwrap();
-        assert_eq!(sha256_hex(recipient.trim().as_bytes()), fingerprint);
-    }
-
     #[tokio::test]
-    async fn signing_key_and_backup_recipient_import_from_the_key_files() {
+    async fn signing_key_imports_from_the_key_files() {
         let usb_dir = tempfile::tempdir().unwrap();
         let data_dir = tempfile::tempdir().unwrap();
         let summary = generate_and_write_keys(usb_dir.path(), "invented-usb-passphrase").unwrap();
@@ -517,15 +367,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(signing_fp, summary.signing_fingerprint);
-
-        let recipient_text = fs::read_to_string(usb_dir.path().join("backup.recipient")).unwrap();
-        let recipient = parse_backup_recipient(&recipient_text).unwrap();
-        let backup_fp = store
-            .import_backup_recipient(eid, &recipient)
-            .await
-            .unwrap();
-        assert_eq!(backup_fp, summary.backup_fingerprint);
-        assert_eq!(store.backup_recipient(eid).await.unwrap(), Some(recipient));
     }
 
     #[tokio::test]
@@ -549,22 +390,13 @@ mod tests {
         auto_import_public_keys(&store, eid, Some(empty.path())).await;
         assert!(store.election_public_key(eid).await.unwrap().is_none());
 
-        // The generated key files import all three public values.
+        // The generated key files import both public values.
         auto_import_public_keys(&store, eid, Some(usb_dir.path())).await;
         assert!(store.elections().await.unwrap()[0].has_public_key);
         assert!(store.signing_public_key_hex(eid).await.unwrap().is_some());
-        assert!(store.backup_recipient(eid).await.unwrap().is_some());
 
         // A second run is a no-op and does not fail.
         auto_import_public_keys(&store, eid, Some(usb_dir.path())).await;
-        assert_eq!(
-            store.backup_recipient(eid).await.unwrap().as_deref(),
-            Some(
-                fs::read_to_string(usb_dir.path().join(BACKUP_RECIPIENT_FILE))
-                    .unwrap()
-                    .trim()
-            )
-        );
         assert_eq!(
             sha256_hex(&store.election_public_key(eid).await.unwrap().unwrap()),
             summary.election_fingerprint

@@ -396,10 +396,6 @@ async fn voting_checkpoint() {
     let (clocks, _manual) = Clocks::manual();
     let h = h.restart(clocks).await;
     h.controller.confirm_clock("admin").await.unwrap();
-    h.controller
-        .override_backup("admin", "rehearsal")
-        .await
-        .unwrap();
     h.controller.recover().await.unwrap();
     assert_eq!(h.store.participation_count(first).await.unwrap(), 2);
     assert_eq!(h.store.ballot_count(first).await.unwrap(), 2);

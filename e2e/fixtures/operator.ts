@@ -178,11 +178,10 @@ export async function seedElection(
   );
   expect([200, 302, 303]).toContain(regRes.status());
 
-  // Step 6: Import keys + backup recipient + set stage names and duration
+  // Step 6: Import keys + set stage names and duration
   const pubKey = fs.readFileSync(path.join(server.keyDir, 'election.pub'), 'utf8').trim();
   const fp = fs.readFileSync(path.join(server.keyDir, 'election.fingerprint'), 'utf8').trim();
   const sigKey = fs.readFileSync(path.join(server.keyDir, 'signing.pub'), 'utf8').trim();
-  const recipient = fs.readFileSync(path.join(server.keyDir, 'backup.recipient'), 'utf8').trim();
 
   const pkRes = await postForm(
     operatorPage,
@@ -201,15 +200,6 @@ export async function seedElection(
     { value: sigKey }
   );
   expect([200, 302, 303]).toContain(skRes.status());
-
-  const brRes = await postForm(
-    operatorPage,
-    baseUrl,
-    `/operator/elections/${electionId}/backup-recipient`,
-    csrf,
-    { value: recipient }
-  );
-  expect([200, 302, 303]).toContain(brRes.status());
 
   const launchRes = await postForm(
     operatorPage,

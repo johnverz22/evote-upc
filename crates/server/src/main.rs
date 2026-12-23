@@ -12,13 +12,6 @@ use store::Store;
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
-    if std::env::args().nth(1).as_deref() == Some("backup-keygen") {
-        let output_dir = std::env::args()
-            .nth(2)
-            .map(PathBuf::from)
-            .context("usage: server backup-keygen <output-dir>")?;
-        return backup_keygen(&output_dir);
-    }
     if std::env::args().nth(1).as_deref() == Some("keygen") {
         let output_dir = std::env::args()
             .nth(2)
@@ -26,15 +19,10 @@ async fn main() -> anyhow::Result<()> {
             .context("usage: server keygen <output-dir>")?;
         return keygen(&output_dir);
     }
-    if std::env::args().nth(1).as_deref() == Some("restore") {
-        let argv: Vec<String> = std::env::args().skip(1).collect();
-        return server::restore::command(&argv).await;
-    }
-
     let data_dir =
         PathBuf::from(std::env::var("EVOTE_DATA_DIR").unwrap_or_else(|_| "data".to_owned()));
     // Refuse to run on a damaged database or a tampered audit log. The error
-    // names the failed check; the operator then uses the cold spare.
+    // names the failed check.
     let (store, report) = Store::open_checked(&data_dir)
         .await
         .with_context(|| format!("cannot start from the databases in {}", data_dir.display()))?;
@@ -45,7 +33,7 @@ async fn main() -> anyhow::Result<()> {
         Some("operator-init") => return operator_init(&store).await,
         Some(other) => {
             anyhow::bail!(
-                "unknown command {other:?}; valid commands are operator-init, keygen, backup-keygen and restore"
+                "unknown command {other:?}; valid commands are operator-init and keygen"
             )
         }
     }
@@ -85,14 +73,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("cannot record the start-up checks in the audit log")?;
 
-    let backup_dir = std::env::var_os("EVOTE_BACKUP_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    let backup = backup_dir.map(|dir| server::controller::BackupConfig {
-        dir,
-        binary_hash: binary_hash.clone(),
-    });
-    let controller = SessionController::configured(store, Clocks::system(), backup, Some(report));
+    let controller = SessionController::configured(store, Clocks::system(), Some(report));
 
     // Recovery runs before the listener binds: a session that was running when
     // the process stopped is suspended, and nobody can reach it until then.
@@ -258,21 +239,5 @@ fn keygen(output_dir: &std::path::Path) -> anyhow::Result<()> {
         "  Signing public key fingerprint:  {}",
         summary.signing_fingerprint
     );
-    println!(
-        "  Backup recipient fingerprint:    {}",
-        summary.backup_fingerprint
-    );
-    Ok(())
-}
-
-/// Offline command that adds the `age` backup key pair to a key set that was
-/// generated before backups existed (M7 decision 6). Use the same passphrase
-/// as the other keys on the stick.
-fn backup_keygen(output_dir: &std::path::Path) -> anyhow::Result<()> {
-    let passphrase = key_passphrase()?;
-
-    let fingerprint = server::keys::write_backup_key(output_dir, &passphrase)?;
-    println!("Backup key written to {}", output_dir.display());
-    println!("  Backup recipient fingerprint:    {fingerprint}");
     Ok(())
 }

@@ -29,7 +29,7 @@ Project-authored skills (maintained here, derived from `AGENTS.md` and the plan,
 | Skill | Used for |
 | --- | --- |
 | `evote-ballot-secrecy` | Voter-to-ballot separation, receipts, append-only tables, logging rules. Pair with `/secrecy-review` |
-| `evote-sqlite-writer` | `store` crate: two SQLite files, single writer, spool, migrations, backups |
+| `evote-sqlite-writer` | `store` crate: two SQLite files, single writer, spool, migrations |
 | `evote-web-htmx` | `server` and `web-assets`: axum + htmx pages, SSE, device and PIN auth, embedded assets |
 
 Not installed on purpose: generic security and SQL migration skills target other stacks, and the available axum and htmx skills were rejected for licensing or Postgres/JSON-API assumptions. Use `/secrecy-review` for ballot-secrecy checks.

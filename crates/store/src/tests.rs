@@ -2404,7 +2404,6 @@ async fn launch_data_lists_what_is_missing_and_plans_the_sessions() {
             MissingItem::EmptyRoll,
             MissingItem::NoPublicKey,
             MissingItem::NoSigningKey,
-            MissingItem::NoBackupRecipient,
         ]
     );
 
@@ -2424,7 +2423,6 @@ async fn launch_data_lists_what_is_missing_and_plans_the_sessions() {
             MissingItem::NoEnrolledVoters,
             MissingItem::NoPublicKey,
             MissingItem::NoSigningKey,
-            MissingItem::NoBackupRecipient,
             MissingItem::StartupChecksFailing,
         ]
     );

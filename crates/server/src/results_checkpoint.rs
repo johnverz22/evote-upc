@@ -2,15 +2,14 @@
 //! invented election run end to end — a national position wins stage 1 at
 //! exactly `3N = 2R`, a section position goes through top-3 review with a
 //! third-place tie, stage 2 and a decided first-place tie, a third position
-//! is vacated and re-elected, every close reconciles and backs up, and the
-//! audit chain, evidence packages, printed page, receipt checks and the
-//! latest backup all verify. CP6 covers the three refusal variants.
+//! is vacated and re-elected, every close reconciles, and the
+//! audit chain, evidence packages, printed page and receipt checks all
+//! verify. CP6 covers the three refusal variants.
 //!
 //! Everything is invented data sealed to the invented fixture keys in
-//! `tests/fixtures`; the backup identity is generated per test.
+//! `tests/fixtures`.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::{
@@ -28,9 +27,8 @@ use tower::ServiceExt;
 
 use crate::app_with_tally;
 use crate::clock::Clocks;
-use crate::keys::{self, parse_public_key_hex};
+use crate::keys::parse_public_key_hex;
 use crate::operator;
-use crate::restore::{self, RestoreArgs};
 use crate::submit_tests::Harness;
 use crate::tally::TallyConfig;
 use crate::test_fixtures::keys_dir;
@@ -81,9 +79,7 @@ struct Election {
     /// `position_id -> nominee ids in id order`.
     nominees: BTreeMap<i64, Vec<i64>>,
     voters: Vec<VoterAccount>,
-    key_dir: tempfile::TempDir,
-    backup_dir: tempfile::TempDir,
-    backup_identity: age::x25519::Identity,
+    _key_dir: tempfile::TempDir,
     code: AtomicU64,
 }
 
@@ -186,7 +182,7 @@ impl Election {
     }
 
     /// Closes `session_id` and runs the tick: final batch, seal,
-    /// reconciliation and the encrypted backup.
+    /// reconciliation.
     async fn close(&self, session_id: i64) {
         self.harness.controller.close_now(session_id).await.unwrap();
         self.harness.controller.tick().await.unwrap();
@@ -282,25 +278,6 @@ impl Election {
         );
     }
 
-    /// The `.tar.age` files in the backup directory, oldest first.
-    fn backups(&self) -> Vec<PathBuf> {
-        let mut files: Vec<_> = std::fs::read_dir(self.backup_dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|e| e == "age"))
-            .collect();
-        files.sort_by_key(|path| {
-            std::fs::metadata(path)
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-        });
-        files
-    }
-
-    fn key_dir_path(&self) -> &Path {
-        self.key_dir.path()
-    }
-
     /// Audit entries, oldest first.
     async fn audit(&self) -> Vec<election_core::audit::AuditRecord> {
         self.store().audit_entries().await.unwrap()
@@ -327,8 +304,7 @@ struct Flow {
     national_receipt: (String, String),
 }
 
-/// CP0. Builds the election: invented keys (the fixture pair plus a fresh
-/// backup identity), a manual clock, a writable backup directory, twelve-free
+/// CP0. Builds the election: the invented fixture keys, a manual clock, a
 /// nine-voter roll — five in section Alpha, four in Beta — and three
 /// positions: one national, one section Alpha and one section Beta that will
 /// be vacated.
@@ -351,37 +327,14 @@ async fn election_with_keys() -> Election {
         store.add_roll_voter(election, voter_spec(i)).await.unwrap();
     }
 
-    let backup_dir = tempfile::tempdir().unwrap();
-    let backup_identity = age::x25519::Identity::generate();
     let (clocks, _manual) = Clocks::manual();
-    let (mut harness, eid) = Harness::with_clocks_and_backup(
-        (data, store, election),
-        clocks,
-        Some(crate::controller::BackupConfig {
-            dir: backup_dir.path().to_path_buf(),
-            binary_hash: BINARY_HASH.to_owned(),
-        }),
-    )
-    .await;
+    let (mut harness, eid) = Harness::with_clocks((data, store, election), clocks).await;
     assert_eq!(eid, election);
 
-    // The key stick: the two fixture key files plus a fresh backup identity
-    // whose public recipient the election imports.
+    // The key stick: the two fixture key files.
     let key_dir = tempfile::tempdir().unwrap();
     for name in ["election.key.age", "signing.key.age"] {
         std::fs::copy(keys_dir().join(name), key_dir.path().join(name)).unwrap();
-    }
-    {
-        use age::secrecy::ExposeSecret;
-        let secret = backup_identity.to_string();
-        let encrypted =
-            keys::encrypt_with_passphrase(secret.expose_secret().as_bytes(), PASSPHRASE).unwrap();
-        std::fs::write(key_dir.path().join("backup.key.age"), encrypted).unwrap();
-        std::fs::write(
-            key_dir.path().join("backup.recipient"),
-            format!("{}\n", backup_identity.to_public()),
-        )
-        .unwrap();
     }
     harness.app = app_with_tally(
         harness.controller.clone(),
@@ -458,11 +411,6 @@ async fn election_with_keys() -> Election {
         .import_signing_public_key(election, &fixture_pub("signing.pub"))
         .await
         .unwrap();
-    harness
-        .store
-        .import_backup_recipient(election, &backup_identity.to_public().to_string())
-        .await
-        .unwrap();
     // Enrol every roll voter once, before voting opens (enrollment closes at open
     // and `R` counts enrolled voters); devices persist across sessions.
     let mut voters = Vec::with_capacity(VOTERS);
@@ -514,9 +462,7 @@ async fn election_with_keys() -> Election {
         vacancy,
         nominees,
         voters,
-        key_dir,
-        backup_dir,
-        backup_identity,
+        _key_dir: key_dir,
         code: AtomicU64::new(0),
     }
 }
@@ -684,9 +630,9 @@ async fn get_operator(e: &Election, uri: &str) -> String {
 }
 
 // CP1. The national position wins stage 1 at exactly 3N = 2R, publishes,
-// shows on /results, and a backup file exists.
+// and shows on /results.
 #[tokio::test]
-async fn cp1_national_wins_stage_1_and_is_backed_up() {
+async fn cp1_national_wins_stage_1() {
     let e = election_with_keys().await;
     let n0 = e.nominees_of(e.national)[0];
     let session = e.open(e.national, Stage::One).await;
@@ -717,7 +663,6 @@ async fn cp1_national_wins_stage_1_and_is_backed_up() {
     let results = get_public(&e.harness.app, "/results").await;
     assert!(results.contains("Nat One"), "{results}");
     assert!(results.contains("Checkpoint national"), "{results}");
-    assert!(!e.backups().is_empty(), "no backup was written");
 }
 
 // CP2. The section position goes to top-3 review with a third-place tie;
@@ -970,7 +915,6 @@ async fn cp4_receipts_print_evidence_and_the_audit_chain_all_verify() {
         "top3_approved",
         "tie_decided",
         "position_vacated",
-        "backup_written",
     ] {
         assert!(actions.iter().any(|a| a == required), "no {required} entry");
     }
@@ -980,44 +924,6 @@ async fn cp4_receipts_print_evidence_and_the_audit_chain_all_verify() {
     assert!(first("result_published") < first("top3_approved"));
     assert!(first("top3_approved") < first("tie_decided"));
     assert!(first("tie_decided") < first("position_vacated"));
-}
-
-// CP5. The latest backup restores into an empty directory and passes R1 to
-// R3 there.
-#[tokio::test]
-async fn cp5_the_latest_backup_restores_and_reverifies() {
-    let e = election_with_keys().await;
-    let _flow = run_all(&e).await;
-
-    let backups = e.backups();
-    assert!(!backups.is_empty());
-    let latest = backups.last().unwrap().clone();
-    // The manifest names the session the backup saw.
-    let (manifest, _, _) = crate::backup::open_backup(&latest, &e.backup_identity).unwrap();
-
-    let data_dir = tempfile::tempdir().unwrap().path().join("restored");
-    restore::run_with_passphrase(
-        &RestoreArgs {
-            from: latest,
-            key_dir: e.key_dir_path().to_path_buf(),
-            data_dir: data_dir.clone(),
-        },
-        PASSPHRASE,
-    )
-    .await
-    .unwrap();
-
-    let (restored, _report) = Store::open_checked(&data_dir).await.unwrap();
-    let entries = restored.audit_entries().await.unwrap();
-    let head = entries.last().unwrap().hash.clone();
-    // The restored chain is the backup's chain plus the `restore` entry.
-    assert_eq!(entries.len() as u64, manifest.audit_entries + 1);
-    assert_ne!(head, manifest.audit_head_hash);
-    let report = restored
-        .reconciliation_report(manifest.session_id, SpoolState::EMPTY)
-        .await
-        .unwrap();
-    assert!(report.result.integrity_ok());
 }
 
 // CP6a. A tampered ballot fails R3 and blocks the tally.

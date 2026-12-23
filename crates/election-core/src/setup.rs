@@ -462,7 +462,6 @@ pub struct ReadinessInput {
     pub pending_approvals: u64,
     pub has_public_key: bool,
     pub has_signing_key: bool,
-    pub has_backup_recipient: bool,
     pub startup_checks_ok: bool,
 }
 
@@ -476,7 +475,6 @@ pub enum MissingItem {
     PendingApprovals,
     NoPublicKey,
     NoSigningKey,
-    NoBackupRecipient,
     StartupChecksFailing,
 }
 
@@ -491,7 +489,6 @@ impl MissingItem {
             Self::PendingApprovals => "pending_approvals",
             Self::NoPublicKey => "no_public_key",
             Self::NoSigningKey => "no_signing_key",
-            Self::NoBackupRecipient => "no_backup_recipient",
             Self::StartupChecksFailing => "startup_checks_failing",
         }
     }
@@ -506,7 +503,6 @@ impl MissingItem {
             Self::PendingApprovals => "Approve or revoke the enrollments that are waiting.",
             Self::NoPublicKey => "Import the tally public key.",
             Self::NoSigningKey => "Import the signing key.",
-            Self::NoBackupRecipient => "Set the backup recipient.",
             Self::StartupChecksFailing => "Fix the failing start-up checks.",
         }
     }
@@ -534,9 +530,6 @@ pub fn missing_items(input: &ReadinessInput) -> Vec<MissingItem> {
     }
     if !input.has_signing_key {
         missing.push(MissingItem::NoSigningKey);
-    }
-    if !input.has_backup_recipient {
-        missing.push(MissingItem::NoBackupRecipient);
     }
     if !input.startup_checks_ok {
         missing.push(MissingItem::StartupChecksFailing);
@@ -821,7 +814,6 @@ mod tests {
             pending_approvals: 0,
             has_public_key: true,
             has_signing_key: true,
-            has_backup_recipient: true,
             startup_checks_ok: true,
         }
     }
@@ -840,7 +832,6 @@ mod tests {
             pending_approvals: 0,
             has_public_key: false,
             has_signing_key: false,
-            has_backup_recipient: false,
             startup_checks_ok: false,
         };
         assert_eq!(
@@ -850,7 +841,6 @@ mod tests {
                 MissingItem::EmptyRoll,
                 MissingItem::NoPublicKey,
                 MissingItem::NoSigningKey,
-                MissingItem::NoBackupRecipient,
                 MissingItem::StartupChecksFailing,
             ]
         );
@@ -883,7 +873,6 @@ mod tests {
             MissingItem::PendingApprovals,
             MissingItem::NoPublicKey,
             MissingItem::NoSigningKey,
-            MissingItem::NoBackupRecipient,
             MissingItem::StartupChecksFailing,
         ];
         let codes: BTreeSet<&str> = all.iter().map(|item| item.as_str()).collect();

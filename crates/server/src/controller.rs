@@ -2,7 +2,6 @@
 //! database holds only what must survive a restart.
 
 use std::future::Future;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -316,19 +315,6 @@ struct Inner {
     /// Sessions that are closed but whose final batch has not finished (M6.6).
     /// Retried by every `tick`; the replay at the next start covers a crash.
     final_batches: Mutex<Vec<i64>>,
-    /// Where session backups go and which binary made them (M7.7). `None`
-    /// disables backups; the start-up gate already reports the missing
-    /// directory in that case.
-    backup: Option<BackupConfig>,
-}
-
-/// Backup settings held by the controller (M7.7-D).
-#[derive(Clone, Debug)]
-pub struct BackupConfig {
-    /// The directory backup files are written into.
-    pub dir: PathBuf,
-    /// `binary_hash` recorded in every manifest.
-    pub binary_hash: String,
 }
 
 /// Cheap to clone; all clones drive the same session.
@@ -339,19 +325,6 @@ pub struct SessionController {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().expect("controller lock poisoned")
-}
-
-/// The fixed reason word recorded for a failed backup (M7.7-D).
-fn backup_reason(error: &crate::backup::BackupError) -> &'static str {
-    use crate::backup::BackupError;
-    use store::StoreError;
-    match error {
-        BackupError::Store(StoreError::BackupRefused(word)) => word,
-        BackupError::Store(_) => "store",
-        BackupError::Io(_) => "io",
-        BackupError::Step(_) => "step",
-        BackupError::NoRecipient => "no_recipient",
-    }
 }
 
 /// Runs a transition in its own task, so that a dropped request cannot leave a
@@ -365,10 +338,10 @@ async fn detached<T: Send + 'static>(
 }
 
 impl SessionController {
-    /// A controller with a closed start-up gate and no backup directory.
+    /// A controller with a closed start-up gate.
     #[must_use]
     pub fn new(store: Store, clocks: Clocks) -> Self {
-        Self::configured(store, clocks, None, None)
+        Self::configured(store, clocks, None)
     }
 
     /// A controller as the running server builds it.
@@ -376,7 +349,6 @@ impl SessionController {
     pub fn configured(
         store: Store,
         clocks: Clocks,
-        backup: Option<BackupConfig>,
         report: Option<StartupReport>,
     ) -> Self {
         Self {
@@ -385,96 +357,15 @@ impl SessionController {
                 clocks,
                 state: Mutex::new(State::new()),
                 transitions: tokio::sync::Mutex::new(()),
-                gate: StartupGate::new(backup.as_ref().map(|c| c.dir.clone()), report),
+                gate: StartupGate::new(report),
                 watchdog: Mutex::new(Watchdog::default()),
                 final_batches: Mutex::new(Vec::new()),
-                backup,
             }),
         }
     }
 
     pub(crate) fn store(&self) -> &Store {
         &self.inner.store
-    }
-
-    /// True when no closed session still waits on its final batch (M7.7-B).
-    /// A backup snapshot is refused while this is false.
-    pub(crate) fn drained(&self) -> bool {
-        lock(&self.inner.final_batches).is_empty()
-    }
-
-    /// Runs one encrypted backup of `session_id`'s databases (M7.7-D).
-    ///
-    /// Exactly one audit entry is written: `backup_written` naming the file,
-    /// or `backup_failed` with a fixed reason word — never content. A failure
-    /// never propagates: it must not undo the close, publish or vacancy that
-    /// triggered the backup. With no backup directory configured this is a
-    /// no-op (the start-up gate's missing-media rule already covers it), and
-    /// a queued final batch skips the run rather than failing it.
-    pub(crate) async fn backup_now(&self, session_id: i64) {
-        let Some(config) = self.inner.backup.clone() else {
-            return;
-        };
-        if !self.drained() {
-            return;
-        }
-        let election_id = match self.inner.store.session_election_id(session_id).await {
-            Ok(Some(id)) => id,
-            Ok(None) => {
-                self.note_backup_failure(session_id, "unknown_session")
-                    .await;
-                return;
-            }
-            Err(_) => {
-                self.note_backup_failure(session_id, "store").await;
-                return;
-            }
-        };
-        match crate::backup::run(
-            &self.inner.store,
-            &config.dir,
-            election_id,
-            session_id,
-            &config.binary_hash,
-        )
-        .await
-        {
-            Ok(path) => {
-                let name = path
-                    .file_name()
-                    .map_or_else(|| "backup".to_owned(), |n| n.to_string_lossy().into_owned());
-                if self
-                    .inner
-                    .store
-                    .append_audit(
-                        "system",
-                        "backup_written",
-                        &format!("session={session_id}; file={name}"),
-                    )
-                    .await
-                    .is_ok()
-                {
-                    self.inner.gate.note_backup_success();
-                }
-            }
-            Err(error) => {
-                self.note_backup_failure(session_id, backup_reason(&error))
-                    .await;
-            }
-        }
-    }
-
-    async fn note_backup_failure(&self, session_id: i64, reason: &'static str) {
-        let _ = self
-            .inner
-            .store
-            .append_audit(
-                "system",
-                "backup_failed",
-                &format!("session={session_id}; reason={reason}"),
-            )
-            .await;
-        self.inner.gate.note_backup_failure();
     }
 
     fn now_ms(&self) -> u64 {
@@ -559,24 +450,6 @@ impl SessionController {
             .append_audit(actor, "clock_confirmed", &format!("utc={}", status.now_utc))
             .await?;
         self.inner.gate.set_confirmed();
-        Ok(())
-    }
-
-    /// Allows sessions without backup media until the next restart.
-    ///
-    /// # Errors
-    ///
-    /// A typed reason is required.
-    pub async fn override_backup(&self, actor: &str, reason: &str) -> Result<(), ControllerError> {
-        let reason = reason.trim();
-        if reason.is_empty() {
-            return Err(StoreError::ReasonRequired.into());
-        }
-        self.inner
-            .store
-            .append_audit(actor, "backup_override", &format!("reason={reason}"))
-            .await?;
-        self.inner.gate.set_override(reason);
         Ok(())
     }
 
@@ -945,11 +818,6 @@ impl SessionController {
                     return Err(error.into());
                 }
             }
-            // Every queued batch has landed: one encrypted backup per closed
-            // session (M7.7-D). A failure is audited, never propagated.
-            for session_id in &pending {
-                this.backup_now(*session_id).await;
-            }
             Ok(())
         })
         .await
@@ -1072,10 +940,6 @@ mod tests {
 
     async fn pass_gate(controller: &SessionController) {
         controller.confirm_clock("admin").await.unwrap();
-        controller
-            .override_backup("admin", "rehearsal")
-            .await
-            .unwrap();
     }
 
     #[tokio::test]
@@ -1158,20 +1022,7 @@ mod tests {
         let store = Store::open(dir.path()).await.unwrap();
         let [first, _] = two_positions(&store).await;
         let (clocks, manual) = Clocks::manual();
-        let media = tempfile::tempdir().unwrap();
-        let missing = media.path().join("not-there");
-        let backup = |dir: PathBuf| {
-            Some(BackupConfig {
-                dir,
-                binary_hash: "00".repeat(32),
-            })
-        };
-        let controller = SessionController::configured(
-            store.clone(),
-            clocks.clone(),
-            backup(missing.clone()),
-            None,
-        );
+        let controller = SessionController::new(store.clone(), clocks.clone());
 
         let refused = |result: Result<StartedSession, ControllerError>| match result {
             Err(ControllerError::Gate(refusal)) => refusal,
@@ -1182,14 +1033,6 @@ mod tests {
             GateRefusal::ClockUnconfirmed
         );
         controller.confirm_clock("admin").await.unwrap();
-        assert_eq!(
-            refused(controller.start(first, Stage::One, 60).await),
-            GateRefusal::BackupMissing
-        );
-        assert!(controller.override_backup("admin", "  ").await.is_err());
-
-        // The directory appearing is enough; no override is needed.
-        std::fs::create_dir(&missing).unwrap();
         assert_eq!(controller.startup_status().await.unwrap().blocker(), None);
 
         // A clock behind the audit log blocks even after confirmation.
@@ -1202,42 +1045,10 @@ mod tests {
         assert!(controller.confirm_clock("admin").await.is_err());
         manual.set_unix_ms(good);
 
-        let restarted = SessionController::configured(store, clocks, backup(missing), None);
+        let restarted = SessionController::new(store, clocks);
         assert_eq!(
             restarted.startup_status().await.unwrap().blocker(),
             Some(GateRefusal::ClockUnconfirmed)
-        );
-    }
-
-    #[tokio::test]
-    async fn a_file_is_not_backup_media_and_the_override_is_audited() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).await.unwrap();
-        let file = dir.path().join("plain-file");
-        std::fs::write(&file, "x").unwrap();
-        let (clocks, _) = Clocks::manual();
-        let controller = SessionController::configured(
-            store.clone(),
-            clocks,
-            Some(BackupConfig {
-                dir: file,
-                binary_hash: "00".repeat(32),
-            }),
-            None,
-        );
-        controller.confirm_clock("admin").await.unwrap();
-        assert_eq!(
-            controller.startup_status().await.unwrap().blocker(),
-            Some(GateRefusal::BackupMissing)
-        );
-        controller
-            .override_backup("admin", "rehearsal")
-            .await
-            .unwrap();
-        assert_eq!(controller.startup_status().await.unwrap().blocker(), None);
-        assert_eq!(
-            store.recent_audit(1).await.unwrap()[0].action,
-            "backup_override"
         );
     }
 

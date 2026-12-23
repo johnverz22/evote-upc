@@ -179,26 +179,13 @@ pub(crate) struct VotedSession {
     pub(crate) nominee_ids: Vec<i64>,
     /// `(inclusion code, receipt stamp)` of each submit, in submit order.
     pub(crate) receipts: Vec<(String, String)>,
-    /// The `age` identity that opens this fixture's backups, when the
-    /// session was built with a backup directory (M7.7-D tests).
-    pub(crate) backup_identity: Option<age::x25519::Identity>,
 }
 
 /// Builds a [`VotedSession`] with one real `POST /vote/submit` per choice.
 /// `Choice::Nominee` ids must come from the position's `nominee_ids`; the
 /// fixture position has exactly two nominees. Abstentions are `Choice::Abstain`.
 pub(crate) async fn closed_voted_session(choices: &[Choice]) -> VotedSession {
-    voted_session(choices, false, true, None).await
-}
-
-/// Like [`closed_voted_session`], but the controller writes an encrypted
-/// backup into `backup_dir` at every trigger (M7.7-D). The returned session
-/// carries the `age` identity that opens those backups.
-pub(crate) async fn closed_voted_session_backed(
-    choices: &[Choice],
-    backup_dir: &std::path::Path,
-) -> VotedSession {
-    voted_session(choices, false, true, Some(backup_dir)).await
+    voted_session(choices, false, true).await
 }
 
 /// Like [`closed_voted_session`], but one extra roll voter takes part without
@@ -206,34 +193,27 @@ pub(crate) async fn closed_voted_session_backed(
 /// written directly before the close, so reconciliation R1 to R3 pass and R4
 /// flags exactly that voter (`NoActiveDevice`). Used by the publish tests.
 pub(crate) async fn closed_voted_session_flagged(choices: &[Choice]) -> VotedSession {
-    voted_session(choices, true, true, None).await
+    voted_session(choices, true, true).await
 }
 
 /// Like [`closed_voted_session`], but the session is still open: votes are
 /// in, the close has not run. Used by the publish-refusal tests.
 pub(crate) async fn open_voted_session(choices: &[Choice]) -> VotedSession {
-    voted_session(choices, false, false, None).await
+    voted_session(choices, false, false).await
 }
 
 async fn voted_session(
     choices: &[Choice],
     idle_voter: bool,
     close: bool,
-    backup_dir: Option<&std::path::Path>,
 ) -> VotedSession {
     let count = choices.len();
     assert!(count <= MAX_VOTERS, "too many choices for the fixture");
     let voters = if idle_voter { count + 1 } else { count };
     assert!(voters <= MAX_VOTERS, "too many voters for the fixture");
     let (dir, store, eid, specs) = seed_fixture_store(voters).await;
-    let backup_identity = backup_dir.map(|_| age::x25519::Identity::generate());
-    let backup = backup_dir.map(|path| crate::controller::BackupConfig {
-        dir: path.to_path_buf(),
-        binary_hash: "b1".repeat(32),
-    });
     let (mut harness, eid) =
-        Harness::with_clocks_and_backup((dir, store, eid), crate::clock::Clocks::system(), backup)
-            .await;
+        Harness::with_clocks((dir, store, eid), crate::clock::Clocks::system()).await;
     // The tally route needs the fixture key stick; rebuild the router with it.
     harness.app = app_with_tally(
         harness.controller.clone(),
@@ -285,20 +265,7 @@ async fn voted_session(
         .await
         .unwrap();
     }
-    if let Some(identity) = &backup_identity {
-        harness
-            .store
-            .import_backup_recipient(eid, &identity.to_public().to_string())
-            .await
-            .unwrap();
-    }
-
     harness.controller.confirm_clock("admin").await.unwrap();
-    harness
-        .controller
-        .override_backup("admin", "rehearsal")
-        .await
-        .unwrap();
     let session_id = harness
         .controller
         .start(position_id, election_core::session::Stage::One, 3600)
@@ -401,7 +368,6 @@ async fn voted_session(
         session_id,
         nominee_ids,
         receipts,
-        backup_identity,
     }
 }
 

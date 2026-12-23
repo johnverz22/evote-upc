@@ -1830,7 +1830,7 @@ mod submit {
 }
 
 #[tokio::test]
-async fn signing_key_and_backup_recipient_are_imported_once() {
+async fn the_signing_key_is_imported_once() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     let (election, _) = open_election(&store).await;
@@ -1862,50 +1862,21 @@ async fn signing_key_and_backup_recipient_are_imported_once() {
         Some("09".repeat(32))
     );
 
-    let recipient = format!("age1{}", "q".repeat(58));
-    let recipient_fp = store
-        .import_backup_recipient(election, &recipient)
-        .await
-        .unwrap();
-    assert_eq!(
-        recipient_fp,
-        election_core::audit::sha256_hex(recipient.as_bytes())
-    );
-    assert_eq!(
-        store.backup_recipient(election).await.unwrap(),
-        Some(recipient.clone())
-    );
-    for bad in ["not-a-key", "age1abc!", ""] {
-        assert!(
-            matches!(
-                store.import_backup_recipient(election, bad).await,
-                Err(StoreError::InvalidReference(_))
-            ),
-            "{bad}"
-        );
-    }
     assert!(matches!(
         store.import_signing_public_key(9999, &key).await,
         Err(StoreError::ElectionState)
     ));
 
-    // One audit entry per key, holding the fingerprint and never the key.
+    // One audit entry, holding the fingerprint and never the key.
     let mut conn = raw(dir.path()).await;
-    for (action, fp) in [
-        ("signing_public_key_imported", &fingerprint),
-        ("backup_recipient_imported", &recipient_fp),
-    ] {
-        let details: Vec<(String,)> =
-            sqlx::query_as("SELECT detail FROM audit_log WHERE action = ?")
-                .bind(action)
-                .fetch_all(&mut conn)
-                .await
-                .unwrap();
-        assert_eq!(details.len(), 1, "{action}");
-        assert!(details[0].0.contains(fp.as_str()));
-        assert!(!details[0].0.contains(&"09".repeat(32)));
-        assert!(!details[0].0.contains(&recipient));
-    }
+    let details: Vec<(String,)> =
+        sqlx::query_as("SELECT detail FROM audit_log WHERE action = 'signing_public_key_imported'")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(details.len(), 1);
+    assert!(details[0].0.contains(fingerprint.as_str()));
+    assert!(!details[0].0.contains(&"09".repeat(32)));
     store.verify_audit_chain().await.unwrap();
 }
 
@@ -4595,96 +4566,4 @@ async fn the_print_facts_list_only_published_results() {
     // The audit head is the hash of the newest entry.
     let head = store.recent_audit(1).await.unwrap().pop().unwrap();
     assert_eq!(facts.audit_head_hash, head.hash);
-}
-
-#[tokio::test]
-async fn a_snapshot_copies_both_databases_and_refuses_open_work() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).await.unwrap();
-    let (_election, positions) = open_election(&store).await;
-
-    // An open session refuses the snapshot before anything is written.
-    let started = store
-        .start_session(positions[0], Stage::One, 60)
-        .await
-        .unwrap();
-    let snap = dir.path().join("snap");
-    let refused = store.snapshot_to(&snap).await.unwrap_err();
-    assert!(matches!(
-        refused,
-        StoreError::BackupRefused("unfinished_session")
-    ));
-    assert!(!snap.exists());
-
-    store
-        .close_session(started.session_id, CloseTrigger::Operator)
-        .await
-        .unwrap();
-
-    // A non-empty target is refused.
-    std::fs::create_dir_all(&snap).unwrap();
-    std::fs::write(snap.join("junk"), b"x").unwrap();
-    let refused = store.snapshot_to(&snap).await.unwrap_err();
-    assert!(matches!(
-        refused,
-        StoreError::BackupRefused("target_not_empty")
-    ));
-
-    let entries = store.audit_entries().await.unwrap();
-    let entries_before = entries.len();
-    let head_before = entries.last().unwrap().hash.clone();
-
-    // A fresh directory gets exactly the two database files.
-    let fresh = dir.path().join("fresh");
-    let files = store.snapshot_to(&fresh).await.unwrap();
-    assert_eq!(files.main_path, fresh.join(MAIN_DB));
-    assert_eq!(files.ballots_path, fresh.join(BALLOTS_DB));
-    let mut names: Vec<_> = std::fs::read_dir(&fresh)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    names.sort();
-    assert_eq!(
-        names,
-        vec![
-            std::ffi::OsStr::new(BALLOTS_DB).to_owned(),
-            std::ffi::OsStr::new(MAIN_DB).to_owned()
-        ]
-    );
-
-    // The copy passes integrity_check and carries the same audit head.
-    let mut conn = SqliteConnectOptions::new()
-        .filename(&files.main_path)
-        .read_only(true)
-        .connect()
-        .await
-        .unwrap();
-    let (integrity,): (String,) = sqlx::query_as("PRAGMA integrity_check")
-        .fetch_one(&mut conn)
-        .await
-        .unwrap();
-    assert_eq!(integrity, "ok");
-    let (audit_rows,): (i64,) = sqlx::query_as("SELECT count(*) FROM audit_log")
-        .fetch_one(&mut conn)
-        .await
-        .unwrap();
-    assert_eq!(audit_rows as usize, entries_before);
-    let (head,): (String,) = sqlx::query_as("SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1")
-        .fetch_one(&mut conn)
-        .await
-        .unwrap();
-    assert_eq!(head, head_before);
-
-    // ballots.db copies too.
-    let mut ballots = SqliteConnectOptions::new()
-        .filename(&files.ballots_path)
-        .read_only(true)
-        .connect()
-        .await
-        .unwrap();
-    let (integrity,): (String,) = sqlx::query_as("PRAGMA integrity_check")
-        .fetch_one(&mut ballots)
-        .await
-        .unwrap();
-    assert_eq!(integrity, "ok");
 }

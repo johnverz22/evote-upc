@@ -1150,9 +1150,7 @@ fn fix_url(id: i64, item: MissingItem) -> String {
         MissingItem::NoPositions => step_url(id, "positions"),
         MissingItem::EmptyRoll | MissingItem::NoEnrolledVoters => step_url(id, "voters"),
         MissingItem::PendingApprovals => format!("/operator/elections/{id}/enrollments"),
-        MissingItem::NoPublicKey | MissingItem::NoSigningKey | MissingItem::NoBackupRecipient => {
-            "#keys".to_owned()
-        }
+        MissingItem::NoPublicKey | MissingItem::NoSigningKey => "#keys".to_owned(),
         MissingItem::StartupChecksFailing => "/operator/startup".to_owned(),
     }
 }
@@ -1187,11 +1185,6 @@ fn keys_card(id: i64, data: &LaunchData) -> Markup {
                     p { (ui::status_badge("Signing key imported", Tone::Success)) }
                 } @else {
                     (key_form(id, "signing-key", "Signing public key, signing.pub (64 hex)", "value", "Import signing key"))
-                }
-                @if data.has_backup_recipient {
-                    p { (ui::status_badge("Backup recipient set", Tone::Success)) }
-                } @else {
-                    (key_form(id, "backup-recipient", "Backup recipient, backup.recipient (age1...)", "value", "Import backup recipient"))
                 }
             }))
         }

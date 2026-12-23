@@ -1,5 +1,4 @@
 import { test, expect } from '../../fixtures/test.js';
-import { DEFAULT_OPERATOR, EvoteServer } from '../../fixtures/server.js';
 import { generateRoll, rollToCsv, rollToXlsx } from '../../fixtures/roll.js';
 import { getCsrfToken } from '../../fixtures/operator.js';
 import { VoterPage } from '../../pages/voter.page.js';
@@ -28,42 +27,6 @@ test.describe('Operator setup flows', () => {
     // Audit log reflects settings changes
     await operatorPage.goto(`${server.baseUrl}/operator/audit`);
     await expect(operatorPage.locator('body')).toContainText(/chain/i);
-  });
-
-  test('OP-07: Missing backup media requires typed override and resets on restart', async ({
-    browser,
-  }) => {
-    const srv = await EvoteServer.create({ withBackupDir: false });
-    try {
-      const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-      const page = await ctx.newPage();
-      await page.goto(`${srv.baseUrl}/operator/login`);
-      await page.getByLabel('Username').fill(DEFAULT_OPERATOR.username);
-      await page.getByLabel('Password').fill(DEFAULT_OPERATOR.password);
-      await page.getByRole('button', { name: 'Sign in' }).click();
-      await page.waitForURL('**/operator/elections');
-
-      await page.goto(`${srv.baseUrl}/operator/startup`);
-      await expect(page.locator('body')).toContainText(/backup/i);
-
-      await page.locator('form[action="/operator/startup/backup-override"] input[name="reason"]').fill(
-        'Spare USB pending'
-      );
-      await page.locator('form[action="/operator/startup/backup-override"] button').click();
-      await expect(page.locator('body')).toContainText(/Spare USB pending/i);
-
-      // Restart clears in-memory override
-      await srv.restart();
-      await page.goto(`${srv.baseUrl}/operator/login`);
-      await page.getByLabel('Username').fill(DEFAULT_OPERATOR.username);
-      await page.getByLabel('Password').fill(DEFAULT_OPERATOR.password);
-      await page.getByRole('button', { name: 'Sign in' }).click();
-      await page.goto(`${srv.baseUrl}/operator/startup`);
-      await expect(page.locator('body')).not.toContainText(/Spare USB pending/i);
-      await ctx.close();
-    } finally {
-      await srv.dispose();
-    }
   });
 
   test('OP-10, OP-11, OP-13, OP-14, OP-15, OP-16, OP-17: Full UI election setup @p0', async ({
@@ -157,11 +120,10 @@ test.describe('Operator setup flows', () => {
     await operatorPage.getByRole('button', { name: 'Start enrollment' }).click();
     await operatorPage.goto(`${server.baseUrl}/operator/elections/${electionId}/setup/launch`);
 
-    // OP-16: Keys and backup recipient auto-import from the server key dir
+    // OP-16: Keys auto-import from the server key dir
     // when the launch page loads, so the forms are replaced by badges.
     await expect(operatorPage.locator('body')).toContainText('Tally public key imported');
     await expect(operatorPage.locator('body')).toContainText('Signing key imported');
-    await expect(operatorPage.locator('body')).toContainText('Backup recipient set');
 
     // Opening needs one enrolled phone (R counts enrolled voters), so one voter enrolls first.
     const phone = await createPhone();

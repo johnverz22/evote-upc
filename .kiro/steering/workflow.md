@@ -19,7 +19,7 @@ Add shared versions to `[workspace.dependencies]`. Explain any new dependency.
 ## Focused skills to load by domain
 
 - **Ballot secrecy, receipts, spool, audit log, tally, voting data in logs** → `evote-ballot-secrecy`
-- **SQLite, sqlx, migrations, writer task, WAL, spool, backups** → `evote-sqlite-writer`
+- **SQLite, sqlx, migrations, writer task, WAL, spool** → `evote-sqlite-writer`
 - **Axum, htmx, routes, templates, SSE, auth, embedded assets** → `evote-web-htmx`
 - **Rust implementation and tests** → `rust-engineer`, `rust-best-practices`, `rust-testing`
 - **Any milestone or cross-crate work** → `evote-project`

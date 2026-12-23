@@ -1,6 +1,6 @@
 ---
 name: evote-sqlite-writer
-description: SQLite, sqlx, migrations, the single writer task, and the durable spool for evote-upc. Use when working in crates/store, adding or changing a migration, writing a query, changing the writer channel, group commit, spool, backups, or WAL settings. Triggers on sqlx, SQLite, WAL, migration, writer task, spool, group commit, 503 Retry-After, main.db, ballots.db.
+description: SQLite, sqlx, migrations, the single writer task, and the durable spool for evote-upc. Use when working in crates/store, adding or changing a migration, writing a query, changing the writer channel, group commit, spool, or WAL settings. Triggers on sqlx, SQLite, WAL, migration, writer task, spool, group commit, 503 Retry-After, main.db, ballots.db.
 ---
 
 # SQLite and the single writer (evote-upc)
@@ -42,7 +42,3 @@ Source: `docs/software-plan.md` sections 8 to 10, `docs/design-specification.md`
 - Use in-memory or temp-dir databases created per test. Never touch a real `data/` directory.
 - Cover: trigger rejection, idempotent submit, kill-and-replay of the spool, channel full yields 503 path, and no cross-reference between the two files.
 - Fault tests from the spec: kill mid-submit, kill the batch writer, full disk, power cut during write.
-
-## Backups
-
-- Back up with a WAL-safe method (checkpoint, then `VACUUM INTO` or the SQLite backup API). Never copy a live WAL database file by hand. Backups must still contain no voter-to-ballot link.

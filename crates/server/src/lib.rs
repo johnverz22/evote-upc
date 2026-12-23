@@ -19,9 +19,6 @@ use store::{ElectionScope, PositionInput, Store, StoreError};
 mod actions;
 pub mod approve;
 mod audit_route;
-mod backup;
-#[cfg(test)]
-mod backup_tests;
 pub mod clock;
 pub mod console;
 pub mod controller;
@@ -39,7 +36,6 @@ mod publish;
 mod publish_tests;
 mod receipt_check;
 mod reconcile_route;
-pub mod restore;
 pub mod results;
 #[cfg(test)]
 mod results_checkpoint;
@@ -230,10 +226,6 @@ fn router(state: AppState) -> Router {
         .route("/operator/startup", get(startup::page))
         .route("/operator/startup/confirm", post(startup::confirm))
         .route(
-            "/operator/startup/backup-override",
-            post(startup::backup_override),
-        )
-        .route(
             "/operator/elections",
             get(election_page).post(create_election),
         )
@@ -330,10 +322,6 @@ fn router(state: AppState) -> Router {
         .route(
             "/operator/elections/{id}/signing-key",
             post(import_signing_key),
-        )
-        .route(
-            "/operator/elections/{id}/backup-recipient",
-            post(import_backup_recipient),
         )
         .route(
             "/operator/elections/{id}/corrections",
@@ -1061,26 +1049,6 @@ async fn import_signing_key(
     match store.import_signing_public_key(id, &key_bytes).await {
         Ok(fingerprint) => key_imported_page(
             "Signing public key",
-            &fingerprint,
-            &key_back(id, form.setup.as_deref()),
-        ),
-        Err(error) => operator_error_response(error, &key_back(id, form.setup.as_deref())),
-    }
-}
-
-/// Imports `backup.recipient` once per election (M7 decision 6).
-async fn import_backup_recipient(
-    State(store): State<Store>,
-    Path(id): Path<i64>,
-    Form(form): Form<ImportOnceKeyForm>,
-) -> Response {
-    let recipient = match keys::parse_backup_recipient(form.value.trim()) {
-        Ok(r) => r,
-        Err(error) => return bad_key_response(&error, &key_back(id, form.setup.as_deref())),
-    };
-    match store.import_backup_recipient(id, &recipient).await {
-        Ok(fingerprint) => key_imported_page(
-            "Backup recipient",
             &fingerprint,
             &key_back(id, form.setup.as_deref()),
         ),

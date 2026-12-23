@@ -22,7 +22,7 @@ cargo run -p server          # http://127.0.0.1:8080/health (data in ./data, ove
 ./scripts/fuzz-roll.sh                                    # fuzz CSV and Excel import parsers
 ```
 
-Set `EVOTE_BACKUP_DIR` to a directory on the backup media. Without it, sessions stay blocked until the operator records an override on `/operator/startup`.
+There are no backups for now (migration plan). A failed laptop or disk loses the election; between positions, stop the server and copy the data folder.
 
 Excel files use `calamine` for reading and `rust_xlsxwriter` for templates and export; the Axum reception forms use `serde` form decoding. Versions are shared through `[workspace.dependencies]`.
 

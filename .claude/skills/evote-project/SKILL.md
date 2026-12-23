@@ -60,7 +60,7 @@ The named volumes cache downloaded tools and build output between runs without p
 ## Focused skills
 
 - Ballots, participation, receipts, spool, audit log, tally, or voting data in logs: load `evote-ballot-secrecy`.
-- SQLite, sqlx, migrations, writer task, WAL, spool, or backups: load `evote-sqlite-writer`.
+- SQLite, sqlx, migrations, writer task, WAL, or spool: load `evote-sqlite-writer`.
 - Axum, htmx, routes, templates, SSE, auth, or embedded assets: load `evote-web-htmx`.
 - Rust implementation and tests: use the relevant Rust skills, while following this repository's milestone and check requirements.
 

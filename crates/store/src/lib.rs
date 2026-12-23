@@ -11,7 +11,7 @@ mod sessions;
 mod spool;
 mod writer;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use election_core::audit::{self, AuditRecord};
 use sqlx::{
@@ -282,7 +282,6 @@ pub struct LaunchData {
     pub pending_approvals: u64,
     pub has_public_key: bool,
     pub has_signing_key: bool,
-    pub has_backup_recipient: bool,
     /// Positions in running order.
     pub positions: Vec<election_core::setup::PlanPosition>,
     /// Voters with an active device, with the attributes scope matching needs.
@@ -304,7 +303,6 @@ impl LaunchData {
             pending_approvals: self.pending_approvals,
             has_public_key: self.has_public_key,
             has_signing_key: self.has_signing_key,
-            has_backup_recipient: self.has_backup_recipient,
             startup_checks_ok,
         }
     }
@@ -407,19 +405,9 @@ pub(crate) type StoredVoter = (
 /// Handle to the databases. Cheap to clone.
 #[derive(Clone)]
 pub struct Store {
-    data_dir: PathBuf,
     main_read: SqlitePool,
     ballots_read: SqlitePool,
     writer: WriterHandle,
-}
-
-/// The two database files a snapshot wrote (M7.7-B).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SnapshotFiles {
-    /// `dir/main.db`
-    pub main_path: PathBuf,
-    /// `dir/ballots.db`
-    pub ballots_path: PathBuf,
 }
 
 impl Store {
@@ -487,83 +475,10 @@ impl Store {
             .await?;
 
         Ok(Self {
-            data_dir: data_dir.to_path_buf(),
             main_read,
             ballots_read,
             writer: WriterHandle::spawn(main_conn, ballots_conn, spool, shuffle_seed),
         })
-    }
-
-    /// Writes consistent copies of both databases into `dir` with
-    /// `VACUUM INTO` (M7.7-B). `dir` must be empty or not exist; the result
-    /// holds exactly `main.db` and `ballots.db`, never a `-wal` or `-shm`.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::BackupRefused`] with `unfinished_session` while a
-    /// session is open or suspended, or `target_not_empty` when `dir` holds
-    /// anything; otherwise a database or filesystem error.
-    pub async fn snapshot_to(&self, dir: &Path) -> Result<SnapshotFiles, StoreError> {
-        if self.unfinished_session().await?.is_some() {
-            return Err(StoreError::BackupRefused("unfinished_session"));
-        }
-        if dir.exists() {
-            if std::fs::read_dir(dir)?.next().is_some() {
-                return Err(StoreError::BackupRefused("target_not_empty"));
-            }
-        } else {
-            std::fs::create_dir_all(dir)?;
-        }
-        let main_path = dir.join(MAIN_DB);
-        let ballots_path = dir.join(BALLOTS_DB);
-        self.vacuum_into(MAIN_DB, true, &self.main_read, &main_path)
-            .await?;
-        self.vacuum_into(BALLOTS_DB, false, &self.ballots_read, &ballots_path)
-            .await?;
-        for side in ["-wal", "-shm"] {
-            for path in [&main_path, &ballots_path] {
-                let mut sidecar = path.clone().into_os_string();
-                sidecar.push(side);
-                if Path::new(&sidecar).exists() {
-                    return Err(StoreError::BackupRefused("sidecar_file"));
-                }
-            }
-        }
-        Ok(SnapshotFiles {
-            main_path,
-            ballots_path,
-        })
-    }
-
-    /// `VACUUM INTO` one database. Tries the read pool first — the command
-    /// does not modify the source — and falls back to a short-lived
-    /// connection with the same options when the pool refuses it.
-    async fn vacuum_into(
-        &self,
-        name: &str,
-        foreign_keys: bool,
-        pool: &SqlitePool,
-        target: &Path,
-    ) -> Result<(), StoreError> {
-        let target_text = target.to_string_lossy().into_owned();
-        let mut conn = pool.acquire().await?;
-        if sqlx::query("VACUUM INTO ?")
-            .bind(&target_text)
-            .execute(&mut *conn)
-            .await
-            .is_ok()
-        {
-            return Ok(());
-        }
-        drop(conn);
-        let mut dedicated = options(&self.data_dir.join(name), foreign_keys)
-            .connect()
-            .await?;
-        sqlx::query("VACUUM INTO ?")
-            .bind(&target_text)
-            .execute(&mut dedicated)
-            .await?;
-        Ok(())
     }
 
     /// Appends an entry to the audit log and returns it as stored.
@@ -1247,7 +1162,6 @@ impl Store {
         .await?;
         let has_public_key = self.election_public_key(election_id).await?.is_some();
         let has_signing_key = self.signing_public_key_hex(election_id).await?.is_some();
-        let has_backup_recipient = self.backup_recipient(election_id).await?.is_some();
 
         type PositionRow = (i64, String, i64, String, Option<i64>, Option<i64>, i64, i64);
         let position_rows: Vec<PositionRow> = sqlx::query_as(
@@ -1312,7 +1226,6 @@ impl Store {
             pending_approvals: count(pending_approvals),
             has_public_key,
             has_signing_key,
-            has_backup_recipient,
             positions,
             enrolled_attributes,
             geography,
@@ -1780,19 +1693,6 @@ impl Store {
             .await
     }
 
-    /// Imports the `age` backup recipient (`age1...`) once per election, with
-    /// the same rules as [`Store::import_signing_public_key`]. Returns the
-    /// SHA-256 fingerprint of the recipient string.
-    pub async fn import_backup_recipient(
-        &self,
-        election_id: i64,
-        recipient: &str,
-    ) -> Result<String, StoreError> {
-        self.writer
-            .import_write_once_key(election_id, WriteOnceKey::BackupRecipient, recipient)
-            .await
-    }
-
     /// The imported election public key bytes, if any.
     pub async fn election_public_key(
         &self,
@@ -1813,12 +1713,6 @@ impl Store {
         election_id: i64,
     ) -> Result<Option<String>, StoreError> {
         self.write_once_setting(&format!("signing_public_key_{election_id}"))
-            .await
-    }
-
-    /// The imported backup recipient (`age1...`), if any.
-    pub async fn backup_recipient(&self, election_id: i64) -> Result<Option<String>, StoreError> {
-        self.write_once_setting(&format!("backup_recipient_{election_id}"))
             .await
     }
 

@@ -205,8 +205,8 @@ pub async fn publish(store: &Store, session_id: i64, reason: &str) -> Result<(),
     }
 }
 
-/// Releases a counted result and performs the same cache refresh and backup
-/// used by the explicit recovery action.
+/// Releases a counted result and refreshes the public state, as the explicit
+/// recovery action does.
 pub(crate) async fn release(
     state: &AppState,
     session_id: i64,
@@ -216,7 +216,6 @@ pub(crate) async fn release(
     if let Err(error) = state.controller.refresh_result().await {
         tracing::warn!(%error, "released result, but public state could not be refreshed");
     }
-    state.controller.backup_now(session_id).await;
     Ok(())
 }
 

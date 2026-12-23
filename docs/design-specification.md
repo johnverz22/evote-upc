@@ -8,7 +8,7 @@ Dec 3, 2026 · @laura
 
 A portable election system for a temporary venue: voters use their own phones over venue Wi-Fi, and one local server runs the application and its database. The internet is never required. The event has no fixed length and draws 50 to 1,000 voters.
 
-The spec covers the voting process, stage rules, data model, and the controls for authentication, duplicate prevention, ballot secrecy, record integrity, backup and reconciliation. It also covers the network and load design.
+The spec covers the voting process, stage rules, data model, and the controls for authentication, duplicate prevention, ballot secrecy, record integrity and reconciliation. It also covers the network and load design.
 
 **Fixed decisions**
 
@@ -38,7 +38,7 @@ One person, the Operator, holds every duty: setup, the roll, session control, ap
 
 | Role | Count | Can | Cannot |
 | --- | --- | --- | --- |
-| Operator | 1 | Set up the election, positions and nominees; keep the license levels; load and edit the roll before opening from an Excel workbook or the reception form; approve voter corrections; open the election; start, close, extend and void sessions; approve the top 3; break ties; vacate a position; review and print released results; run the server, network and backups | See choices before the tally (ballots are sealed); edit records after close; change the roll after opening except through approved corrections |
+| Operator | 1 | Set up the election, positions and nominees; keep the license levels; load and edit the roll before opening from an Excel workbook or the reception form; approve voter corrections; open the election; start, close, extend and void sessions; approve the top 3; break ties; vacate a position; review and print released results; run the server and network | See choices before the tally (ballots are sealed); edit records after close; change the roll after opening except through approved corrections |
 | Voter | Many | Match the roll, confirm or correct their record, set a PIN, vote in open sessions for positions in their scope, get a receipt, check inclusion | See other votes or results before publication; revoke or re-enroll their own phone |
 | Observer | 0 or more, usually none | Read-only audit view | Change anything |
 
@@ -144,7 +144,7 @@ A voter's login is the enrolled phone's device credential plus a PIN. Only the s
 - **Approve enrollments (optional).** When this setting is on, a new credential stays inactive until the Operator approves it. It is off by default.
 - **Weak spot.** Anyone who knows another voter's license number and birthdate could enroll first. The Operator sees an enrollment list (time, device label, status) and can revoke any entry.
 - **Cookie loss.** Private browsing, cleared site data or a browser switch loses the credential. The remedy is for the Operator to revoke the old device and let the voter enroll again. Voters are told to use one normal browser.
-- **Operator account.** One account with a strong password, usable only from designated devices or the admin network segment. Fresh TOTP is deferred. Typed reasons are required only when votes are discarded, results are vacated, tie or eligibility decisions are overridden, R4 flags are acknowledged, or backup media is bypassed. Routine actions are audited with fixed wording.
+- **Operator account.** One account with a strong password, usable only from designated devices or the admin network segment. Fresh TOTP is deferred. Typed reasons are required only when votes are discarded, results are vacated, tie or eligibility decisions are overridden, or R4 flags are acknowledged. Routine actions are audited with fixed wording.
 
 ## 7. Duplicate prevention
 
@@ -174,7 +174,7 @@ The system never stores a link between a voter and their ballot, and nothing sto
 Every session ends with a signed evidence package, and the audit log is hash-chained, so a changed or missing record shows up at the next check.
 
 - **Append-only.** SQLite has no per-table roles, so triggers reject UPDATE and DELETE on participation, ballots and the audit log, and the application never issues them. Voiding a session is a new record, not an edit.
-- **Hash-chained audit log.** Every administrative and system event (sign-in, role action, session open and close, approval, tie decision, backup, restore, tally) is stored with the hash of the previous entry. The Operator signs checkpoints.
+- **Hash-chained audit log.** Every administrative and system event (sign-in, role action, session open and close, approval, tie decision, tally) is stored with the hash of the previous entry. The Operator signs checkpoints.
 - **Evidence package per session**, generated at close:
   - sorted ballot hashes and their Merkle root,
   - participation, ballot, spool and receipt counts,
@@ -186,16 +186,15 @@ Every session ends with a signed evidence package, and the audit log is hash-cha
 - **Independent verifier (optional add-on).** A small standalone program that recomputes the Merkle root, checks the hash chain and signatures, and recounts the tally on a separate computer with no network. It shares only the evidence file format with the server and should be written separately from it. The first release does not depend on it.
 - **Time.** Session deadlines run on the server's monotonic clock, so a wall-clock change cannot shorten or extend a session. At each start the Operator confirms the wall-clock time. It must not be earlier than the last audit entry, or no session can open. A clock jump while running is logged.
 
-## 10. Backups, recovery and reconciliation
+## 10. Recovery and reconciliation
 
-The server keeps one copy of the data, backs it up at every session close, and checks its own counts before any tally is released.
+The server keeps one copy of the data and checks its own counts before any tally is released.
 
-**Backups and the cold spare**
+**Recovery**
 
-- **Backup.** At every session close the system writes an encrypted snapshot of both database files and the audit log to removable media, encrypted to the Operator's backup key. Restore is tested before the event.
-- **Cold spare.** A second identical machine holds the application and OS image but runs no replication. If the server fails, the Operator restores the latest backup on the spare, starts it, passes checks R1 to R3 below, and the event continues.
+- **No backups for now.** A failed server or disk loses the election. Between positions, the Operator may stop the server and copy the data folder.
 - **Interrupted session.** If the server stops while a session is open, it replays the spool on restart and marks the session suspended. The Operator resumes it with a new deadline (logged) or voids and re-runs it. A receipt is issued only after the spool entry and participation row are durable, so no receipted ballot is lost.
-- **Power.** The server runs only while the reception or a session is active, so re-enrollment is available only while it is on. A small UPS carries the server, router and hub AP, and the Operator follows a safe start and stop procedure. Each start checks database integrity, verifies the audit chain, confirms the clock and confirms that backup media is present. Device credentials survive restarts.
+- **Power.** The server runs only while the reception or a session is active, so re-enrollment is available only while it is on. A small UPS carries the server, router and hub AP, and the Operator follows a safe start and stop procedure. Each start checks database integrity, verifies the audit chain, and confirms the clock. Device credentials survive restarts.
 
 **Reconciliation (automatic at every close, blocking)**
 
@@ -238,7 +237,7 @@ The stack is one Rust binary over SQLite on a small server, serving server-rende
 
 | Layer | Choice |
 | --- | --- |
-| Server | Small x86 box, Ubuntu Server LTS, NVMe SSD, UPS. A second identical box is the cold spare |
+| Server | Small x86 box, Ubuntu Server LTS, NVMe SSD, UPS |
 | Database | SQLite in WAL mode with `synchronous=FULL`, in two files (`main.db`, `ballots.db`). All writes go through one writer task; reads run concurrently |
 | Backend | Rust: `axum` on `tokio`, `sqlx` with SQLite |
 | Voter UI | Server-rendered (`askama` or `maud`) with `htmx`, mobile-first, tiny JavaScript. A vendored sealing library. All assets are local, with no CDNs or external fonts. Works on older phones |
@@ -264,7 +263,6 @@ The stack is one Rust binary over SQLite on a small server, serving server-rende
 | Signatures | `ed25519-dalek` |
 | Hashes | `sha2` or `blake3` |
 | PIN hashing | `argon2` |
-| Backup encryption | `age` |
 | Rate limiting, timeouts, compression | `tower-http`, `tower-governor` |
 | Tests | `proptest` for rules (2/3 boundaries, ties), `cargo-fuzz` for parsers |
 | Supply chain | `cargo-deny`, `cargo-audit` |
@@ -306,7 +304,6 @@ The hall is covered by one wired hub AP at the control table and wireless nodes,
 flowchart TD
     subgraph Control table on UPS
         P[Primary server] --- SW[Switch]
-        C[Cold spare] --- SW
         RT[Router: DHCP and DNS] --- SW
         H[Hub AP] --- SW
     end
@@ -325,7 +322,7 @@ Nodes link only to the hub, never to each other, so there are no daisy chains.
 
 **Topology**
 
-- **Control table.** The primary server, cold spare, router and hub AP join one small switch with short patch cables. The router, switch, hub AP and primary server sit on the UPS.
+- **Control table.** The primary server, router and hub AP join one small switch with short patch cables. The router, switch, hub AP and primary server sit on the UPS.
 - **Nodes.** A node needs only power, so place nodes near wall outlets or on powered stands. Nodes are not on the UPS, and a power loss at a node drops its phones, which reconnect to the nearest AP. Use separate circuits where possible.
 - **Backhaul.** Each node reaches the hub in one hop over a radio that phones never use. A backhaul that shares the phones' radio would halve airtime on every hop.
 - **AP selection.** Tri-band (or 6 GHz) with a dedicated backhaul radio, Wi-Fi 6 or newer, and a real associated-client limit confirmed in rehearsal, not the vendor's maximum. Check the maximum node count before buying, since many consumer mesh systems limit it and 1,000 voters may exceed one system. Enterprise APs with a wireless uplink and a power-only injector at the outlet are the alternative.
@@ -381,7 +378,7 @@ The main controls are sealed ballots, a device-plus-PIN login, append-only recor
 - **Access.** The database files are readable only by the application's OS user. Management is reachable only from admin devices.
 - **Web.** Strict CSP, CSRF protection, and HttpOnly, SameSite=Strict cookies (Secure when HTTPS is on). No third-party scripts; the sealing library is vendored.
 - **Login.** Trivial PINs are rejected, five wrong tries lock the device, and the voting session ends after submit.
-- **Hygiene.** Secrets and keys stay out of the repository. Backups are encrypted. Unused services and default accounts are disabled.
+- **Hygiene.** Secrets and keys stay out of the repository. Unused services and default accounts are disabled.
 - **Threat model.** A written threat model is kept with the spec and covers a rogue voter, code sharing, an insider, device loss, power loss and Wi-Fi eavesdropping.
 - **Code protection.** The release binary is stripped, built with source paths removed, and carries its templates and assets inside. No key or secret is stored in it. The app records its own binary hash in the audit log at start. A native binary can still be disassembled, so this raises effort rather than preventing it.
 
@@ -399,7 +396,7 @@ The main controls are sealed ballots, a device-plus-PIN login, append-only recor
 - **Results:** publication, the venue display page and printing.
 - **Receipts and verification list:** the published ballot list for inclusion checks.
 - **Audit log viewer and evidence export.**
-- **Dashboard:** network and load figures, and backup status.
+- **Dashboard:** network and load figures.
 
 ## 18. Non-functional targets
 
@@ -418,14 +415,14 @@ Acceptance rests on rule tests, fault and secrecy tests, and a rehearsal with re
 - **Stage rules.** Unit tests for the 2/3 boundary with abstainers and non-voters in the base, scope filtering, zero votes, ties, fewer than 3 nominees, unopposed nominees, void and re-run, and vacancy chains.
 - **Duplicates.** Concurrent submits from the same voter, retries with the same code, and a second submit with a different code.
 - **Faults.** Kill the server mid-submit, kill the batch writer, fill the disk, jump the clock, and cut power during a write.
-- **Secrecy.** Inspect both database files, the write-ahead logs, the spool, the logs and the backups for any voter-to-ballot link.
+- **Secrecy.** Inspect both database files, the write-ahead logs, the spool and the logs for any voter-to-ballot link.
 - **Tampering.** A changed ballot, a removed ballot and an edited audit log must each fail check R3.
 - **Connectivity.** Mixed devices (iOS, Android, older browsers) stay on the Wi-Fi with no captive portal, and the camera QR opens the voting URL in the normal browser, over HTTP and over HTTPS.
 - **Enrollment.** Roll match failures and rate limits, a stale record whose correction waits for approval, PIN lockout, re-enrollment refused while a live device exists until the operator revokes it, a credential from another election being refused, and cookie lifetime on iOS (a real device or a clock-shifted test).
 - **Load.** A burst of 1,000 simulated clients with jitter, SSE reconnects, 503 and Retry-After handling, and voters dropping out mid-ballot.
 - **Radio.** A venue RF survey, wireless backhaul stability over a full voting day, and a rehearsal with 30 to 50 real phones alongside the server load test. Repeat at a smaller real event first.
 - **Restart.** Power-cycle the server between sessions and confirm the start checks pass.
-- **Rehearsal election.** A mock position, a restore from backup on the cold spare, and a printed result sheet.
+- **Rehearsal election.** A mock position and a printed result sheet.
 - **Roll import.** A 1,000-row Excel file imports atomically, bad rows show their reasons, and a frozen roll rejects edits.
 
 ## 20. Build plan
@@ -439,7 +436,7 @@ The software build order, with a test checkpoint per milestone, is in the separa
 5. Cheap-session work: cached assets, SSE updates and jitter.
 6. Tally, reconciliation, evidence package and printed results.
 7. Operator screens, the venue display and the operator dashboard.
-8. Network build (hub AP and wireless nodes), cold spare, backups, load tests and rehearsals.
+8. Network build (hub AP and wireless nodes), load tests and rehearsals.
 9. HTTPS switch (Caddy, Secure cookie flag, service worker) once a domain is available.
 10. Optional: the independent verifier.
 
@@ -450,7 +447,7 @@ The software build order, with a test checkpoint per milestone, is in the separa
 - [ ] Venue survey: outlet locations against planned AP positions, other Wi-Fi in the hall and who coordinates channels.
 - [ ] Choose the AP model: confirm its maximum node count, its dedicated backhaul radio, and its real client limit in rehearsal.
 - [ ] Rehearsal with real phones, including the iOS cookie test and the connectivity probes.
-- [ ] Restore a backup on the cold spare and print a sample result sheet.
+- [ ] Print a sample result sheet.
 - [ ] Prepare the reception: the roll file or form entries, and the people who help voters enroll phones at the busiest time.
 - [ ] Decide the server-on hours, since the reception and re-enrollment run only while the server is on.
 - [ ] If HTTPS is wanted: get a domain or free subdomain and a certificate inside the 90-day window.

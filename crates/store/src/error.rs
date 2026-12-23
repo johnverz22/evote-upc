@@ -109,7 +109,4 @@ pub enum StoreError {
     /// Stage names are display labels fixed once voting opens.
     #[error("stage names are locked once voting has opened")]
     StageNamesLocked,
-    /// A backup snapshot was refused before it started (M7.7-B).
-    #[error("backup refused: {0}")]
-    BackupRefused(&'static str),
 }

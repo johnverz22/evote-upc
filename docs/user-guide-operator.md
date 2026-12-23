@@ -7,7 +7,6 @@ This guide covers setting up an election, enrolling voters, running live voting 
 1. Open `/operator/login` and sign in with your operator username and password.
 2. Go to **Start-up checks** (`/operator/startup`) in the top bar:
    - Verify the displayed UTC time and click **Time is correct** (required once after every server start).
-   - Confirm backup media is ready (or enter a typed override reason if running without `EVOTE_BACKUP_DIR`).
 3. Optional global configuration:
    - **Settings** (`/operator/settings`): set default Stage 1 and Stage 2 durations (`10–3600` seconds), **Voter address** (the URL encoded in the enrollment QR code), and **Require operator approval for enrollments**.
    - **Audit log** (`/operator/audit`): inspect the hash-chained audit trail and download `chain.json`.
@@ -42,7 +41,7 @@ Review or edit the optional, advisory nominee requirements for each position: **
 ### Step 6: Launch
 1. **Stage names and duration:** Customize **Stage 1 name** (default `Nomination`) and **Stage 2 name** (default `Election`, `1–40` characters) and set **Duration of each stage (seconds)** (`10–3600`). Click **Save**. Stage names lock once voting opens.
 2. **Session plan:** Review the running order and **Registered so far** (`R`) per position. `R` counts only voters in the position's scope who have an active enrolled device when voting opens.
-3. **Keys:** Import `election.pub` (with optional `election.fingerprint`), `signing.pub`, and `backup.recipient`.
+3. **Keys:** Import `election.pub` (with optional `election.fingerprint`) and `signing.pub`.
 4. **Readiness:** Confirm the checklist is empty (each remaining item links directly to where it is fixed). Note that nominees are confirmed on the console before each position starts.
 5. Click **Open voting** once the checklist is clear. This closes enrollment, freezes `R` and the roll, and takes you to the **Console**.
 

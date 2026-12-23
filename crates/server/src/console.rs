@@ -718,10 +718,6 @@ pub(crate) mod tests {
         /// Passes the start-up gate for a rehearsal.
         pub(crate) async fn pass_gate(&self) {
             self.controller.confirm_clock("admin").await.unwrap();
-            self.controller
-                .override_backup("admin", "rehearsal")
-                .await
-                .unwrap();
         }
     }
 
@@ -803,11 +799,6 @@ pub(crate) mod tests {
         assert!(body.contains("Registered voters:") && !body.contains(">R</th>"));
 
         fixture.controller.confirm_clock("admin").await.unwrap();
-        fixture
-            .controller
-            .override_backup("admin", "rehearsal")
-            .await
-            .unwrap();
         fixture
             .controller
             .start(fixture.positions[0], election_core::session::Stage::One, 90)

@@ -139,11 +139,10 @@ test.describe('Guided setup wizard journey J-05 @p0', () => {
     );
     await expect(operatorPage.locator('body')).toContainText('Ready to open');
 
-    // Keys and backup recipient auto-import from the server key dir when the
+    // Keys auto-import from the server key dir when the
     // launch page loads, so the forms are replaced by badges.
     await expect(operatorPage.locator('body')).toContainText('Tally public key imported');
     await expect(operatorPage.locator('body')).toContainText('Signing key imported');
-    await expect(operatorPage.locator('body')).toContainText('Backup recipient set');
 
     // Edit stage names and duration, save, reload mid-step
     await operatorPage.locator('input[name="stage1_name"]').fill('First Ballot');

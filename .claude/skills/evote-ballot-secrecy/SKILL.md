@@ -1,6 +1,6 @@
 ---
 name: evote-ballot-secrecy
-description: Ballot secrecy, receipt, and append-only rules for evote-upc. Use when writing or reviewing anything that touches ballots, participation, receipts, the spool, the audit log, tallies, logging, tracing, error messages, backups, or tests that create voting data. Triggers on ballots.db, participation, inclusion code, receipt, spool, audit_log, tally, reconciliation, secrecy.
+description: Ballot secrecy, receipt, and append-only rules for evote-upc. Use when writing or reviewing anything that touches ballots, participation, receipts, the spool, the audit log, tallies, logging, tracing, error messages, or tests that create voting data. Triggers on ballots.db, participation, inclusion code, receipt, spool, audit_log, tally, reconciliation, secrecy.
 ---
 
 # Ballot secrecy and integrity (evote-upc)
@@ -9,7 +9,7 @@ Source of truth: `AGENTS.md` invariants, `docs/software-plan.md` sections 8 and 
 
 ## The one rule
 
-No file, column, ordering, timestamp, log line, error, metric or backup may let anyone link a voter to a ballot.
+No file, column, ordering, timestamp, log line, error or metric may let anyone link a voter to a ballot.
 
 ## Schema rules
 
@@ -50,6 +50,6 @@ No file, column, ordering, timestamp, log line, error, metric or backup may let 
 3. Receipt issued before spool and participation are durable?
 4. Mutable path to an append-only table?
 5. Secrets, keys, databases or personal data in the diff?
-6. Does a new test inspect the WAL, spool, logs and backups for a voter-to-ballot link?
+6. Does a new test inspect the WAL, spool and logs for a voter-to-ballot link?
 
 Use `/secrecy-review` for a full pass.

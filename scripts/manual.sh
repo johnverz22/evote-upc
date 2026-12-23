@@ -11,7 +11,7 @@
 # both cached, so repeat runs are fast. Set EVOTE_MANUAL_SKIP_BUILD=1 to skip.
 #
 # Overrides (all optional):
-#   EVOTE_MANUAL_DIR    host dir for data/keys/backup   (default /tmp/evote-manual)
+#   EVOTE_MANUAL_DIR    host dir for data/keys          (default /tmp/evote-manual)
 #   EVOTE_MANUAL_PORT   host port                       (default 8080)
 #   EVOTE_MANUAL_BIND   host bind address               (default 127.0.0.1;
 #                       use 0.0.0.0 so phones on Wi-Fi can reach it)
@@ -52,9 +52,8 @@ exec docker run --rm \
   -v "${DATA_ROOT}:/tmp/evote-manual" \
   -e EVOTE_DATA_DIR=/tmp/evote-manual/data \
   -e EVOTE_KEY_DIR=/tmp/evote-manual/keys \
-  -e EVOTE_BACKUP_DIR=/tmp/evote-manual/backup \
   -e EVOTE_OPERATOR_USERNAME="${EVOTE_OPERATOR_USERNAME:-op_test}" \
   -e EVOTE_OPERATOR_PASSWORD="${EVOTE_OPERATOR_PASSWORD:-test-operator-password-123}" \
   -e EVOTE_KEY_PASSPHRASE="${EVOTE_KEY_PASSPHRASE:-test-key-passphrase-1234}" \
   "$IMAGE" \
-  sh -c 'set -e; mkdir -p /tmp/evote-manual/data /tmp/evote-manual/keys /tmp/evote-manual/backup; if [ ! -f /tmp/evote-manual/.bootstrapped ]; then /workspace/target/release/server operator-init && { [ -f /tmp/evote-manual/keys/election.pub ] || /workspace/target/release/server keygen /tmp/evote-manual/keys; } && touch /tmp/evote-manual/.bootstrapped || exit 1; fi; socat TCP-LISTEN:8080,bind=0.0.0.0,fork,reuseaddr TCP:127.0.0.1:18080 & EVOTE_ADDR=127.0.0.1:18080 exec /workspace/target/release/server'
+  sh -c 'set -e; mkdir -p /tmp/evote-manual/data /tmp/evote-manual/keys; if [ ! -f /tmp/evote-manual/.bootstrapped ]; then /workspace/target/release/server operator-init && { [ -f /tmp/evote-manual/keys/election.pub ] || /workspace/target/release/server keygen /tmp/evote-manual/keys; } && touch /tmp/evote-manual/.bootstrapped || exit 1; fi; socat TCP-LISTEN:8080,bind=0.0.0.0,fork,reuseaddr TCP:127.0.0.1:18080 & EVOTE_ADDR=127.0.0.1:18080 exec /workspace/target/release/server'

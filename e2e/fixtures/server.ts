@@ -14,7 +14,6 @@ export const DEFAULT_OPERATOR = {
 export const DEFAULT_KEY_PASSPHRASE = 'test-key-passphrase-1234';
 
 export interface ServerInstanceOptions {
-  withBackupDir?: boolean;
   withKeyDir?: boolean;
   autoInitOperator?: boolean;
   autoKeygen?: boolean;
@@ -42,7 +41,6 @@ export class EvoteServer {
   readonly rootDir: string;
   readonly dataDir: string;
   readonly keyDir: string;
-  readonly backupDir: string;
   readonly port: number;
   readonly baseUrl: string;
 
@@ -61,7 +59,6 @@ export class EvoteServer {
     this.rootDir = rootDir;
     this.dataDir = path.join(rootDir, 'data');
     this.keyDir = path.join(rootDir, 'keys');
-    this.backupDir = path.join(rootDir, 'backup');
     this.port = port;
     this.baseUrl = `http://127.0.0.1:${port}`;
     this.opts = opts;
@@ -72,14 +69,11 @@ export class EvoteServer {
     const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evote-e2e-'));
     const dataDir = path.join(rootDir, 'data');
     const keyDir = path.join(rootDir, 'keys');
-    const backupDir = path.join(rootDir, 'backup');
     fs.mkdirSync(dataDir, { recursive: true });
     fs.mkdirSync(keyDir, { recursive: true });
-    fs.mkdirSync(backupDir, { recursive: true });
 
     const port = await getFreePort();
     const srv = new EvoteServer(binaryPath, rootDir, port, {
-      withBackupDir: true,
       withKeyDir: true,
       autoInitOperator: true,
       autoKeygen: true,
@@ -120,11 +114,8 @@ export class EvoteServer {
     if (this.opts.withKeyDir !== false) {
       env.EVOTE_KEY_DIR = this.keyDir;
     }
-    if (this.opts.withBackupDir !== false) {
-      env.EVOTE_BACKUP_DIR = this.backupDir;
-    }
 
-    const mountDirs = [this.dataDir, this.keyDir, this.backupDir];
+    const mountDirs = [this.dataDir, this.keyDir];
     const isDocker = isElfOnDarwin(this.binaryPath);
     this.containerName = isDocker
       ? `evote-e2e-${this.port}-${Date.now()}`
