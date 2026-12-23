@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Page } from '@playwright/test';
 import { test, expect } from '../../fixtures/test.js';
-import { DEFAULT_KEY_PASSPHRASE, DEFAULT_OPERATOR, EvoteServer } from '../../fixtures/server.js';
+import { DEFAULT_OPERATOR, EvoteServer } from '../../fixtures/server.js';
 import { getCsrfToken, openElectionNow, seedElection } from '../../fixtures/operator.js';
 import { VoterPage } from '../../pages/voter.page.js';
 
@@ -184,7 +184,6 @@ test.describe('Screenshot tour of every page', () => {
       `${base}/operator/elections/${electionId}/sessions/${sessionId}/tally`
     );
     await shot(op, 'operator-tally');
-    await op.locator('input[name="passphrase"]').fill(DEFAULT_KEY_PASSPHRASE);
     await op.getByRole('button', { name: 'Count the ballots' }).click();
 
     await op.goto(`${base}/operator/audit`);

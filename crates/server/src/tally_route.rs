@@ -2,30 +2,21 @@
 //! decisions 2 and 3).
 //!
 //! `GET` shows the stored tally of a closed session (unpublished counts, for
-//! the operator only) or the passphrase form; `POST` runs
-//! [`crate::tally::run_tally`]. Both answer only a loopback peer: the app is
-//! plain HTTP until M8.6, and a key passphrase must not cross the LAN in the
-//! clear, so the operator uses a browser on the server machine. A request
-//! with no peer address is refused too (fail closed).
-//!
-//! The handler holds the passphrase only in a `Zeroizing` string, passes it to
-//! `run_tally` and shows nothing but the fixed text of a [`TallyError`]. No
-//! log line, audit entry, cookie or response carries it.
+//! the operator only) or the count button; `POST` runs
+//! [`crate::tally::run_tally`]. Both answer only a loopback peer, so opening
+//! ballots stays on the server machine. A request with no peer address is
+//! refused too (fail closed).
 
 use std::net::SocketAddr;
 
 use axum::{
-    Form,
     extract::{ConnectInfo, FromRequestParts, Path, State},
-    http::{StatusCode, header, request::Parts},
+    http::{StatusCode, request::Parts},
     response::{IntoResponse, Redirect, Response},
 };
 use election_core::reconcile::{R1, R2, R3};
 use maud::html;
-use serde::Deserialize;
-use zeroize::Zeroizing;
 
-use crate::keys::KeyLoadError;
 use crate::results::PublicResult;
 use crate::tally::{TallyError, TallyOutcome, run_tally};
 use crate::{AppState, operator_error_response, operator_message_response, ui};
@@ -57,7 +48,7 @@ where
                 (ui::alert(
                     ui::Tone::Error,
                     "Opening the ballots is only possible from a browser on the server machine \
-                     itself, because the passphrase must not cross the network.",
+                     itself.",
                 ))
             };
             Err((
@@ -181,34 +172,12 @@ pub(crate) async fn tally_page(
             }
             p { (ui::link_button("Back to the console", &back)) }
         }
-    } else if state.tally.key_dir.is_none() {
-        html! {
-            (ui::alert(
-                ui::Tone::Warn,
-                "The server was started without EVOTE_KEY_DIR, so no key stick is mounted. \
-                 Restart it with the stick's directory to count.",
-            ))
-            p { (ui::link_button("Back to the console", &back)) }
-        }
     } else {
         ui::card(
             Some("Count the ballots"),
             html! {
-                p {
-                    "Open the ballots of this closed session and count them. Insert the key \
-                     stick, then type its passphrase. The key stays in memory only for the count \
-                     and is dropped at once. Five wrong passphrases lock this form for fifteen \
-                     minutes."
-                }
+                p { "Open the ballots of this closed session and count them." }
                 form method="post" action=(tally_href(election_id, session_id)) {
-                    (ui::field(ui::Field {
-                        label: "Key passphrase",
-                        name: "passphrase",
-                        kind: "password",
-                        autocomplete: Some("off"),
-                        required: true,
-                        ..ui::Field::default()
-                    }))
                     div.actions {
                         (ui::link_button("Cancel", &back))
                         " "
@@ -224,40 +193,13 @@ pub(crate) async fn tally_page(
     ui::operator_shell(shell, body).into_response()
 }
 
-/// The passphrase form. No `Debug`, so it cannot be printed by accident.
-#[derive(Deserialize)]
-pub(crate) struct TallyForm {
-    passphrase: String,
-}
-
 /// `POST .../sessions/{session_id}/tally`.
 pub(crate) async fn tally_submit(
     _peer: LoopbackPeer,
     State(state): State<AppState>,
     Path((election_id, session_id)): Path<(i64, i64)>,
-    Form(form): Form<TallyForm>,
 ) -> Response {
-    let passphrase = Zeroizing::new(form.passphrase);
-    let back = tally_href(election_id, session_id);
-    if passphrase.is_empty() {
-        return refusal(StatusCode::BAD_REQUEST, "Type the key passphrase.", &back);
-    }
-    let Some(key_dir) = state.tally.key_dir.clone() else {
-        return refusal(
-            StatusCode::CONFLICT,
-            "The server was started without EVOTE_KEY_DIR, so no key stick is mounted.",
-            &back,
-        );
-    };
-    let result = run_tally(
-        &state.store,
-        &state.key_limiter,
-        key_dir,
-        passphrase,
-        session_id,
-        state.tally.binary_hash.clone(),
-    )
-    .await;
+    let result = run_tally(&state.store, session_id, state.tally.binary_hash.clone()).await;
     match result {
         Ok(TallyOutcome::Computed(tally) | TallyOutcome::Existing(tally)) => {
             if !tally.published {
@@ -302,21 +244,13 @@ fn refusal(status: StatusCode, message: &str, back: &str) -> Response {
 }
 
 /// One clear reason for a refused tally. The text is the fixed `Display` of
-/// the error, which never carries a passphrase, a key or a ballot.
+/// the error, which never carries a key or a ballot.
 fn error_response(error: TallyError, election_id: i64, session_id: i64) -> Response {
     let back = tally_href(election_id, session_id);
     let message = error.to_string();
     match error {
         TallyError::Store(store_error) => {
             operator_error_response(store_error, &console_href(election_id))
-        }
-        TallyError::Locked(wait) => {
-            let mut response = refusal(StatusCode::TOO_MANY_REQUESTS, &message, &back);
-            let seconds = wait.as_secs().saturating_add(1);
-            if let Ok(value) = seconds.to_string().parse() {
-                response.headers_mut().insert(header::RETRY_AFTER, value);
-            }
-            response
         }
         TallyError::NotReconciled(result) => {
             let detail = format!(
@@ -327,7 +261,6 @@ fn error_response(error: TallyError, election_id: i64, session_id: i64) -> Respo
             );
             refusal(StatusCode::CONFLICT, &detail, &console_href(election_id))
         }
-        TallyError::Key(KeyLoadError::Decrypt) => refusal(StatusCode::FORBIDDEN, &message, &back),
         TallyError::TaskFailed => refusal(StatusCode::INTERNAL_SERVER_ERROR, &message, &back),
         _ => refusal(StatusCode::CONFLICT, &message, &back),
     }
@@ -336,7 +269,6 @@ fn error_response(error: TallyError, election_id: i64, session_id: i64) -> Respo
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
-    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use axum::{
@@ -350,26 +282,14 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::console::tests::{Fixture, fixture};
-    use crate::keys::parse_public_key_hex;
     use crate::tally::TallyConfig;
-
-    const PASSPHRASE: &str = "test-invented-passphrase";
-    const WRONG: &str = "wrong-invented-passphrase";
-
-    fn key_dir() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
-    }
-
-    fn fixture_pub(name: &str) -> [u8; 32] {
-        parse_public_key_hex(&std::fs::read_to_string(key_dir().join(name)).unwrap()).unwrap()
-    }
 
     fn peer(address: [u8; 4]) -> ConnectInfo<SocketAddr> {
         ConnectInfo(SocketAddr::from((address, 50_000)))
     }
 
-    /// A closed (and, unless `sealed` is false, sealed) session whose election
-    /// uses the fixture key pair, served by a router that knows the key stick.
+    /// A closed (and, unless `sealed` is false, sealed) session served by the
+    /// router.
     struct Setup {
         f: Fixture,
         app: Router,
@@ -379,12 +299,8 @@ mod tests {
         uri: String,
     }
 
-    async fn setup(close: bool, sealed: bool, key_dir: Option<PathBuf>) -> Setup {
+    async fn setup(close: bool, sealed: bool) -> Setup {
         let f = fixture(false).await;
-        f.store
-            .import_signing_public_key(f.election, &fixture_pub("signing.pub"))
-            .await
-            .unwrap();
         crate::test_fixtures::enroll_unenrolled(&f.store, f.election).await;
         f.store.open_election(f.election, "start").await.unwrap();
         f.pass_gate().await;
@@ -404,7 +320,6 @@ mod tests {
 
         let mut state = crate::AppState::new(f.controller.clone());
         state.tally = Arc::new(TallyConfig {
-            key_dir,
             binary_hash: "b1".repeat(32),
         });
         let app = crate::router(state);
@@ -485,7 +400,6 @@ mod tests {
         async fn post_from(
             &self,
             from: Option<ConnectInfo<SocketAddr>>,
-            passphrase: &str,
         ) -> (StatusCode, Option<String>, Option<String>, String) {
             let mut builder = Request::post(&self.uri)
                 .header(header::COOKIE, &self.cookies)
@@ -493,15 +407,12 @@ mod tests {
             if let Some(from) = from {
                 builder = builder.extension(from);
             }
-            let body = format!("csrf={}&passphrase={passphrase}", self.csrf);
+            let body = format!("csrf={}", self.csrf);
             self.send(builder.body(Body::from(body)).unwrap()).await
         }
 
-        async fn post(
-            &self,
-            passphrase: &str,
-        ) -> (StatusCode, Option<String>, Option<String>, String) {
-            self.post_from(Some(peer([127, 0, 0, 1])), passphrase).await
+        async fn post(&self) -> (StatusCode, Option<String>, Option<String>, String) {
+            self.post_from(Some(peer([127, 0, 0, 1]))).await
         }
 
         async fn get_from(&self, from: Option<ConnectInfo<SocketAddr>>) -> (StatusCode, String) {
@@ -526,23 +437,8 @@ mod tests {
         }
     }
 
-    fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                files_under(&path, out);
-            } else {
-                out.push(path);
-            }
-        }
-    }
-
-    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-        haystack.windows(needle.len()).any(|w| w == needle)
-    }
-
     /// X0.3: real ballots submitted through the router are counted by the
-    /// tally route with the fixture passphrase.
+    /// tally route.
     #[tokio::test]
     async fn a_tally_through_the_route_counts_real_ballots() {
         use election_core::ballot::Choice;
@@ -562,7 +458,7 @@ mod tests {
             .extension(peer([127, 0, 0, 1]))
             .header(header::COOKIE, &cookies)
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from(format!("csrf={csrf}&passphrase={PASSPHRASE}")))
+            .body(Body::from(format!("csrf={csrf}")))
             .unwrap();
         let response = voted.app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
@@ -592,27 +488,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_peer_that_is_not_loopback_is_refused_and_nothing_changes() {
-        let s = setup(true, true, Some(key_dir())).await;
+        let s = setup(true, true).await;
         for address in [Some([192, 168, 1, 20]), None] {
-            let (status, _, _, body) = s.post_from(address.map(peer), PASSPHRASE).await;
+            let (status, ..) = s.post_from(address.map(peer)).await;
             assert_eq!(status, StatusCode::FORBIDDEN);
-            assert!(!body.contains(PASSPHRASE));
             let (status, _) = s.get_from(address.map(peer)).await;
             assert_eq!(status, StatusCode::FORBIDDEN);
         }
         assert!(s.f.store.stored_tally(s.session).await.unwrap().is_none());
-        assert!(s.audit("key_load_failed").await.is_empty());
         assert!(s.audit("tally_computed").await.is_empty());
         // The same request from the machine itself is accepted, and stops
         // at auto-release because there are no votes to rank.
-        let (status, ..) = s.post(PASSPHRASE).await;
+        let (status, ..) = s.post().await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(s.f.store.stored_tally(s.session).await.unwrap().is_some());
     }
 
     #[tokio::test]
     async fn the_operator_session_is_still_needed() {
-        let s = setup(true, true, Some(key_dir())).await;
+        let s = setup(true, true).await;
         let request = Request::get(&s.uri)
             .extension(peer([127, 0, 0, 1]))
             .body(Body::empty())
@@ -623,12 +517,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_no_vote_tally_stops_for_void_and_repeat_needs_no_passphrase() {
-        let s = setup(true, true, Some(key_dir())).await;
+    async fn a_no_vote_tally_stops_for_void_and_a_repeat_counts_nothing_again() {
+        let s = setup(true, true).await;
         let (_, form) = s.get_from(Some(peer([127, 0, 0, 1]))).await;
-        assert!(form.contains("name=\"passphrase\"") && form.contains("type=\"password\""));
+        assert!(form.contains("Count the ballots") && !form.contains("passphrase"));
 
-        let (status, _, _, body) = s.post(PASSPHRASE).await;
+        let (status, _, _, body) = s.post().await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(body.contains("No votes to rank. Void and run again."));
         let stored = s.f.store.stored_tally(s.session).await.unwrap().unwrap();
@@ -637,62 +531,25 @@ mod tests {
         assert_eq!(s.audit("tally_computed").await.len(), 1);
 
         let (_, page) = s.get_from(Some(peer([127, 0, 0, 1]))).await;
-        assert!(page.contains("has been tallied") && !page.contains("name=passphrase"));
+        assert!(page.contains("has been tallied"));
 
-        // A repeat, even with a wrong passphrase, returns the stored result:
-        // no passphrase is used, no failure is counted or audited.
-        let (status, ..) = s.post(WRONG).await;
+        // A repeat returns the stored result.
+        let (status, ..) = s.post().await;
         assert_eq!(status, StatusCode::CONFLICT);
-        assert!(s.audit("key_load_failed").await.is_empty());
         assert_eq!(s.audit("tally_computed").await.len(), 1);
     }
 
     #[tokio::test]
-    async fn a_wrong_passphrase_changes_nothing_but_one_counts_only_audit_entry() {
-        let s = setup(true, true, Some(key_dir())).await;
-        let before = s.f.store.audit_entries().await.unwrap().len();
-        let (status, _, _, body) = s.post(WRONG).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(!body.contains(WRONG));
-        assert!(s.f.store.stored_tally(s.session).await.unwrap().is_none());
-        assert_eq!(
-            s.audit("key_load_failed").await,
-            vec![format!(
-                "purpose=tally; session={}; reason=bad_passphrase",
-                s.session
-            )]
-        );
-        // One reconciliation run and one refusal entry were added, no more.
-        let after = s.f.store.audit_entries().await.unwrap().len();
-        assert_eq!(after, before + 2);
-        assert!(s.audit("tally_computed").await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn five_wrong_passphrases_lock_the_form_even_for_the_right_one() {
-        let s = setup(true, true, Some(key_dir())).await;
-        for _ in 0..5 {
-            assert_eq!(s.post(WRONG).await.0, StatusCode::FORBIDDEN);
-        }
-        let (status, _, retry, _) = s.post(PASSPHRASE).await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert!(retry.is_some_and(|value| value.parse::<u64>().is_ok()));
-        assert!(s.f.store.stored_tally(s.session).await.unwrap().is_none());
-        assert_eq!(s.audit("key_load_failed").await.len(), 5);
-    }
-
-    #[tokio::test]
-    async fn a_session_that_is_not_ready_is_refused_before_the_passphrase_is_used() {
+    async fn a_session_that_is_not_ready_is_refused_and_no_ballot_is_opened() {
         // Still open.
-        let open = setup(false, false, Some(key_dir())).await;
-        let (status, _, _, body) = open.post(PASSPHRASE).await;
+        let open = setup(false, false).await;
+        let (status, _, _, body) = open.post().await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(body.contains("not closed"));
-        assert!(open.audit("key_load_failed").await.is_empty());
 
         // Closed, then an extra ballot appears outside the app: R3 fails, so
         // no ballot is opened.
-        let unsealed = setup(true, true, Some(key_dir())).await;
+        let unsealed = setup(true, true).await;
         let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(unsealed.f._dir.path().join(store::BALLOTS_DB))
             .connect()
@@ -709,7 +566,7 @@ mod tests {
         .await
         .unwrap();
         let runs_before = unsealed.audit("reconciliation").await.len();
-        let (status, _, _, body) = unsealed.post(PASSPHRASE).await;
+        let (status, _, _, body) = unsealed.post().await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(body.contains("R3 FAIL"), "{body}");
         assert!(
@@ -721,59 +578,9 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(unsealed.audit("key_load_failed").await.is_empty());
         assert_eq!(
             unsealed.audit("reconciliation").await.len(),
             runs_before + 1
         );
-        // The refusal did not count against the passphrase limiter.
-        for _ in 0..4 {
-            assert_eq!(unsealed.post(PASSPHRASE).await.0, StatusCode::CONFLICT);
-        }
-    }
-
-    #[tokio::test]
-    async fn a_server_without_a_key_dir_says_so_and_changes_nothing() {
-        let s = setup(true, true, None).await;
-        let (status, _, _, body) = s.post(PASSPHRASE).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert!(body.contains("EVOTE_KEY_DIR"));
-        let (status, page) = s.get_from(Some(peer([127, 0, 0, 1]))).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(page.contains("EVOTE_KEY_DIR") && !page.contains("name=passphrase"));
-        assert!(s.audit("key_load_failed").await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn neither_passphrase_appears_in_any_response_audit_entry_or_database_file() {
-        let s = setup(true, true, Some(key_dir())).await;
-        let mut seen = Vec::new();
-        let (_, _, _, body) = s.post(WRONG).await;
-        seen.push(body);
-        let (_, location, _, body) = s.post(PASSPHRASE).await;
-        seen.push(body);
-        seen.extend(location);
-        let (_, page) = s.get_from(Some(peer([127, 0, 0, 1]))).await;
-        seen.push(page);
-        for entry in s.f.store.audit_entries().await.unwrap() {
-            seen.push(format!("{} {} {}", entry.actor, entry.action, entry.detail));
-        }
-        for text in &seen {
-            assert!(!text.contains(PASSPHRASE) && !text.contains(WRONG));
-        }
-        // The data directory (both databases, their write-ahead logs, the
-        // spool) never saw either passphrase.
-        let mut files = Vec::new();
-        files_under(s.f._dir.path(), &mut files);
-        assert!(!files.is_empty());
-        for file in files {
-            let bytes = std::fs::read(&file).unwrap();
-            assert!(
-                !contains(&bytes, PASSPHRASE.as_bytes()),
-                "{}",
-                file.display()
-            );
-            assert!(!contains(&bytes, WRONG.as_bytes()), "{}", file.display());
-        }
     }
 }

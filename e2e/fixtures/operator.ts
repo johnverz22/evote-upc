@@ -1,5 +1,3 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { expect, Page } from '@playwright/test';
 import { EvoteServer } from './server.js';
 import { generateRoll, rollToXlsx, TestVoter } from './roll.js';
@@ -178,18 +176,7 @@ export async function seedElection(
   );
   expect([200, 302, 303]).toContain(regRes.status());
 
-  // Step 6: Import keys + set stage names and duration
-  const sigKey = fs.readFileSync(path.join(server.keyDir, 'signing.pub'), 'utf8').trim();
-
-  const skRes = await postForm(
-    operatorPage,
-    baseUrl,
-    `/operator/elections/${electionId}/signing-key`,
-    csrf,
-    { value: sigKey }
-  );
-  expect([200, 302, 303]).toContain(skRes.status());
-
+  // Step 6: Set stage names and duration
   const launchRes = await postForm(
     operatorPage,
     baseUrl,

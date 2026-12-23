@@ -604,7 +604,7 @@ async fn elect_unopposed(conn: &mut SqliteConnection, position_id: i64) -> Resul
     Ok(nominee_id)
 }
 
-/// Writes the tally, the signed evidence package and one counts-only audit
+/// Writes the tally, the evidence package and one counts-only audit
 /// entry, and deletes the session's private ballot key, in one transaction
 /// (M7.1, T1.3). Write-once: a second tally of the same
 /// session is refused, and the triggers of migration 0007 enforce it again.
@@ -639,14 +639,13 @@ async fn record_tally(
         ));
     }
     sqlx::query(
-        "INSERT INTO tallies (position_session_id, counts, invalid_count, merkle_root, signature)
-         VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO tallies (position_session_id, counts, invalid_count, merkle_root)
+         VALUES (?, ?, ?, ?)",
     )
     .bind(session_id)
     .bind(&tally.counts_json)
     .bind(i64::try_from(tally.invalid).unwrap_or(i64::MAX))
     .bind(&tally.merkle_root)
-    .bind(&tally.signature)
     .execute(&mut *tx)
     .await?;
     sqlx::query("INSERT INTO evidence_packages (position_session_id, package) VALUES (?, ?)")
@@ -773,7 +772,7 @@ async fn publish_session(
     Ok(())
 }
 
-/// Stores the signed top-3 approval and moves the position to `s2_ready`, in
+/// Stores the top-3 approval and moves the position to `s2_ready`, in
 /// one transaction with one audit entry (M7.4). The rules that chose the list
 /// ran in `election-core`; this checks the session, the published tally, the
 /// position state and that every listed nominee belongs to the position.
@@ -857,14 +856,13 @@ async fn approve_top3(
             .join(",")
     );
     sqlx::query(
-        "INSERT INTO approvals (position_session_id, approved_list, tie_decisions, reasons, signature)
-         VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO approvals (position_session_id, approved_list, tie_decisions, reasons)
+         VALUES (?, ?, ?, ?)",
     )
     .bind(session_id)
     .bind(&list)
     .bind(approval.tie_break_reason.as_deref())
-    .bind(&approval.signed_json)
-    .bind(&approval.signature)
+    .bind(&approval.record_json)
     .execute(&mut *tx)
     .await?;
     let mut detail = format!(
@@ -882,7 +880,7 @@ async fn approve_top3(
     Ok(())
 }
 
-/// Stores the signed first-place tie decision of a stage 2 session in one
+/// Stores the first-place tie decision of a stage 2 session in one
 /// transaction with one audit entry (M7.4). The rule that picked the winner ran
 /// in `election-core`; this checks the session, the tally, the position state
 /// and that every name is an approved candidate of the position.
@@ -941,7 +939,7 @@ async fn decide_tie(
     .await?;
     let Some((approved_list,)) = approved else {
         return Err(StoreError::InvalidReference(
-            "the position has no signed top-3 approval".into(),
+            "the position has no top-3 approval".into(),
         ));
     };
     let approved_ids = crate::sessions::parse_id_list(&approved_list)?;
@@ -958,14 +956,13 @@ async fn decide_tie(
         return Err(StoreError::PositionState);
     }
     sqlx::query(
-        "INSERT INTO approvals (position_session_id, approved_list, tie_decisions, reasons, signature)
-         VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO approvals (position_session_id, approved_list, tie_decisions, reasons)
+         VALUES (?, ?, ?, ?)",
     )
     .bind(session_id)
     .bind(&approved_list)
     .bind(format!("winner={}; reason={reason}", decision.winner))
-    .bind(&decision.signed_json)
-    .bind(&decision.signature)
+    .bind(&decision.record_json)
     .execute(&mut *tx)
     .await?;
     let tied = decision

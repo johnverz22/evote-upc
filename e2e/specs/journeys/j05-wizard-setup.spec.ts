@@ -1,5 +1,4 @@
 import { test, expect } from '../../fixtures/test.js';
-import { DEFAULT_KEY_PASSPHRASE } from '../../fixtures/server.js';
 import { rollToXlsx, generateRoll } from '../../fixtures/roll.js';
 import { VoterPage } from '../../pages/voter.page.js';
 
@@ -139,10 +138,6 @@ test.describe('Guided setup wizard journey J-05 @p0', () => {
     );
     await expect(operatorPage.locator('body')).toContainText('Ready to open');
 
-    // The signing key auto-imports from the server key dir when the
-    // launch page loads, so the form is replaced by a badge.
-    await expect(operatorPage.locator('body')).toContainText('Signing key imported');
-
     // Edit stage names and duration, save, reload mid-step
     await operatorPage.locator('input[name="stage1_name"]').fill('First Ballot');
     await operatorPage.locator('input[name="stage2_name"]').fill('Runoff');
@@ -199,7 +194,6 @@ test.describe('Guided setup wizard journey J-05 @p0', () => {
     await operatorPage.goto(
       `${server.baseUrl}/operator/elections/${electionId}/sessions/${sessionId}/tally`
     );
-    await operatorPage.locator('input[name="passphrase"]').fill(DEFAULT_KEY_PASSPHRASE);
     await operatorPage.getByRole('button', { name: 'Count the ballots' }).click();
 
     // Auto-release publishes immediately on tally (1 of 1 = 100% >= 2/3 -> Elected in Stage 1).

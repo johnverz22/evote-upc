@@ -11,7 +11,7 @@ use crate::test_fixtures::{
     VotedSession, closed_voted_session, closed_voted_session_flagged, open_voted_session,
 };
 
-/// Tallies through the loopback route with the fixture passphrase.
+/// Tallies through the loopback route.
 async fn tally(voted: &VotedSession) -> StatusCode {
     let (cookies, csrf) = voted.operator_login().await;
     let response = voted
@@ -28,9 +28,7 @@ async fn tally(voted: &VotedSession) -> StatusCode {
             ))))
             .header(header::COOKIE, &cookies)
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from(format!(
-                "csrf={csrf}&passphrase=test-invented-passphrase"
-            )))
+            .body(Body::from(format!("csrf={csrf}")))
             .unwrap(),
         )
         .await

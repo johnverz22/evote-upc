@@ -27,7 +27,7 @@ These rules must never be broken. Check them before every commit.
 
 ## Keys and cryptography
 
-- The tally private key and signing key never live on the server or in this repository.
+- No ballot key is ever committed. There is no signing key.
 - Use established crates for all cryptography. Write none by hand.
 
 ## Offline requirement

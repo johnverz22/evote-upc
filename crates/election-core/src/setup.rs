@@ -460,7 +460,6 @@ pub struct ReadinessInput {
     pub enrolled_voters: u64,
     /// Devices waiting for operator approval. They do not count as registered.
     pub pending_approvals: u64,
-    pub has_signing_key: bool,
     pub startup_checks_ok: bool,
 }
 
@@ -472,7 +471,6 @@ pub enum MissingItem {
     EmptyRoll,
     NoEnrolledVoters,
     PendingApprovals,
-    NoSigningKey,
     StartupChecksFailing,
 }
 
@@ -485,7 +483,6 @@ impl MissingItem {
             Self::EmptyRoll => "empty_roll",
             Self::NoEnrolledVoters => "no_enrolled_voters",
             Self::PendingApprovals => "pending_approvals",
-            Self::NoSigningKey => "no_signing_key",
             Self::StartupChecksFailing => "startup_checks_failing",
         }
     }
@@ -498,7 +495,6 @@ impl MissingItem {
             Self::EmptyRoll => "Add voters to the roll.",
             Self::NoEnrolledVoters => "At least one voter must enroll a phone.",
             Self::PendingApprovals => "Approve or revoke the enrollments that are waiting.",
-            Self::NoSigningKey => "Import the signing key.",
             Self::StartupChecksFailing => "Fix the failing start-up checks.",
         }
     }
@@ -520,9 +516,6 @@ pub fn missing_items(input: &ReadinessInput) -> Vec<MissingItem> {
     }
     if input.pending_approvals > 0 {
         missing.push(MissingItem::PendingApprovals);
-    }
-    if !input.has_signing_key {
-        missing.push(MissingItem::NoSigningKey);
     }
     if !input.startup_checks_ok {
         missing.push(MissingItem::StartupChecksFailing);
@@ -805,7 +798,6 @@ mod tests {
             roll_voters: 100,
             enrolled_voters: 80,
             pending_approvals: 0,
-            has_signing_key: true,
             startup_checks_ok: true,
         }
     }
@@ -822,7 +814,6 @@ mod tests {
             roll_voters: 0,
             enrolled_voters: 0,
             pending_approvals: 0,
-            has_signing_key: false,
             startup_checks_ok: false,
         };
         assert_eq!(
@@ -830,7 +821,6 @@ mod tests {
             [
                 MissingItem::NoPositions,
                 MissingItem::EmptyRoll,
-                MissingItem::NoSigningKey,
                 MissingItem::StartupChecksFailing,
             ]
         );
@@ -861,7 +851,6 @@ mod tests {
             MissingItem::EmptyRoll,
             MissingItem::NoEnrolledVoters,
             MissingItem::PendingApprovals,
-            MissingItem::NoSigningKey,
             MissingItem::StartupChecksFailing,
         ];
         let codes: BTreeSet<&str> = all.iter().map(|item| item.as_str()).collect();

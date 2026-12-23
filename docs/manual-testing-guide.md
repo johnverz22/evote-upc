@@ -46,12 +46,11 @@ From the repo root, run:
 ./scripts/manual.sh
 ```
 
-That is the whole setup — no directories to create, no passwords to invent, no prompts. Before serving, the script rebuilds `target/release/server` and the `evote-e2e-runtime` Docker image; both steps are cached, so repeat runs only pay for what changed. On the **first** run the script creates `data/` and `keys/` under `/tmp/evote-manual`, creates the operator account and key set with throwaway credentials, then serves on `http://127.0.0.1:8080`. Later runs skip setup (a `.bootstrapped` marker) and just serve, so **restarting is the same command**. `Ctrl-C` stops it. To force a fresh bootstrap (which resets the operator credentials to the dummy values), delete `/tmp/evote-manual/.bootstrapped`.
+That is the whole setup — no directories to create, no passwords to invent, no prompts. Before serving, the script rebuilds `target/release/server` and the `evote-e2e-runtime` Docker image; both steps are cached, so repeat runs only pay for what changed. On the **first** run the script creates `data/` under `/tmp/evote-manual`, creates the operator account with throwaway credentials, then serves on `http://127.0.0.1:8080`. Later runs skip setup (a `.bootstrapped` marker) and just serve, so **restarting is the same command**. `Ctrl-C` stops it. To force a fresh bootstrap (which resets the operator credentials to the dummy values), delete `/tmp/evote-manual/.bootstrapped`.
 
 **Dummy credentials** (safe to reuse; they are invented test values, never real ones):
 
 - Operator login: `op_test` / `test-operator-password-123`
-- Key passphrase for `/tally`: `test-key-passphrase-1234` (never stored)
 
 Optional overrides:
 
@@ -66,14 +65,13 @@ EVOTE_MANUAL_SKIP_BUILD=1 ./scripts/manual.sh    # skip release build + image ch
 What the script does:
 
 - Rebuilds the release binary (`build-release.sh` via the Rust container) and builds the `evote-e2e-runtime` image only if the tag is missing — both cached.
-- `mkdir -p` creates `data/` and `keys/` inside the container. Docker auto-creates the host dir for the `-v` mount — no host-side `mkdir` needed.
-- On first run (or after deleting `.bootstrapped`): `operator-init` creates the operator account — **re-running it overwrites the username/password** (audited as `operator_reset`) — and `keygen` writes `election.pub`, `election.fingerprint`, `signing.pub`, `signing.fingerprint`, and encrypted `.key.age` files into `keys/`, but refuses to overwrite existing key files. Both read `EVOTE_OPERATOR_*` / `EVOTE_KEY_PASSPHRASE` instead of prompting; without those variables they still prompt interactively.
-- `socat` forwards published port `8080` to the server on `127.0.0.1:18080` inside the container. Because the server always sees a loopback peer, the `/tally` passphrase entry is accepted (the tally route refuses non-loopback peers by design).
+- `mkdir -p` creates `data/` inside the container. Docker auto-creates the host dir for the `-v` mount — no host-side `mkdir` needed.
+- On first run (or after deleting `.bootstrapped`): `operator-init` creates the operator account — **re-running it overwrites the username/password** (audited as `operator_reset`). It reads `EVOTE_OPERATOR_*` instead of prompting; without those variables it prompts interactively.
+- `socat` forwards published port `8080` to the server on `127.0.0.1:18080` inside the container. Because the server always sees a loopback peer, counting on `/tally` is accepted (the tally route refuses non-loopback peers by design).
 
 Environment variables used:
 
 - `EVOTE_DATA_DIR` — SQLite databases (`main.db`, `ballots.db`).
-- `EVOTE_KEY_DIR` — public keys and encrypted private keys; required for `/tally`.
 
 Verify it is up:
 
@@ -104,7 +102,6 @@ Use a normal Chrome window (not Incognito) for the operator.
    - **Step 5 — Enrollment:** Click **Start enrollment** to display the universal QR code and voter URL. Voters enroll on their phones now (see Section 5). Only enrolled voters with an active device count toward `R` (the registered-voter base for Stage 1's two-thirds rule). Click **Continue** when ready.
    - **Step 6 — Launch:**
      - Optionally edit **Stage 1 name** (default `Nomination`), **Stage 2 name** (default `Election`), and **Duration of each stage** (`10–3600` s), then click **Save**.
-     - The signing key imports automatically: because `EVOTE_KEY_DIR` points at `/tmp/evote-manual/keys`, the server reads `signing.pub` itself — no pasting needed. The paste form remains as a fallback if the directory is not mounted.
      - Verify the **Readiness** checklist is clear (every item links to where it is fixed; nominees are confirmed on the console before each position starts). While any item is missing, **Open voting** stays disabled and the page says "Complete every readiness item above before opening voting."
      - Click **Open voting** once the checklist is clear (this closes enrollment, freezes `R` and the roll, and opens the **Console**).
 
@@ -134,7 +131,7 @@ Each voter needs their **own cookie jar** — the voter session cookie is `HttpO
 3. **Verify secrecy on console:** while a session runs, the console shows **turnout only** — never candidate counts while voting is open. The session panel shows the position title, stage, a live countdown, and "N of R registered voters have taken part" with a progress bar.
 4. **Close session:** Click **Close now** (or let the timer expire).
 5. **Reconciliation:** Open the session's **Reconciliation** page and click **Run again** — expect `r1=pass; r2=pass; r3=pass; r4=pass`.
-6. **Tally:** Open the session's **Tally** page, enter a wrong passphrase first to verify refusal, then enter the `keygen` passphrase and click **Count the ballots**.
+6. **Tally:** Open the session's **Tally** page and click **Count the ballots**.
 7. **Publish:** Enter a typed reason and click **Publish**.
 8. **Verify public views & audit:**
    - `/display` (venue projector screen): shows the published winner.
@@ -171,8 +168,7 @@ Optional environment variables:
 
 - **`/health` does not answer / connection refused:** `./scripts/manual.sh` is not running or exited — check its terminal output.
 - **`docker: command not found` / image missing:** install Docker Desktop or OrbStack. If `evote-e2e-runtime` is missing, run `docker build --target e2e-runtime -t evote-e2e-runtime:latest .`; `evote-rust-tools` is rebuilt automatically by `./scripts/in-rust-container.sh`.
-- **First run skipped setup / no operator login works:** `/tmp/evote-manual/.bootstrapped` already exists from an earlier run — the script intentionally skips `operator-init` and `keygen`. For a clean slate, `Ctrl-C` the script, `rm -rf /tmp/evote-manual` (or your `EVOTE_MANUAL_DIR`), and run it again.
-- **`/tally` rejects the passphrase:** it is the `EVOTE_KEY_PASSPHRASE` value (default `test-key-passphrase-1234`) used by `keygen` on the first run and is never stored — if lost or changed, start over with a clean slate.
+- **First run skipped setup / no operator login works:** `/tmp/evote-manual/.bootstrapped` already exists from an earlier run — the script intentionally skips `operator-init`. For a clean slate, `Ctrl-C` the script, `rm -rf /tmp/evote-manual` (or your `EVOTE_MANUAL_DIR`), and run it again.
 - **"Too many attempts" on `/enroll`:** license/birthdate matching is rate-limited; wait and retry.
 - **Voter appears logged out / wrong voter:** each voter needs a separate profile or Incognito window; cookies do not cross profiles.
 - **Ballot submit returns 503:** the server is busy; the browser retries automatically after `Retry-After`. Normal under load, not data loss.

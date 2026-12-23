@@ -2400,11 +2400,7 @@ async fn launch_data_lists_what_is_missing_and_plans_the_sessions() {
     assert!(empty.positions.is_empty());
     assert_eq!(
         empty.missing_items(true),
-        vec![
-            MissingItem::NoPositions,
-            MissingItem::EmptyRoll,
-            MissingItem::NoSigningKey,
-        ]
+        vec![MissingItem::NoPositions, MissingItem::EmptyRoll,]
     );
 
     store
@@ -2421,7 +2417,6 @@ async fn launch_data_lists_what_is_missing_and_plans_the_sessions() {
         data.missing_items(false),
         vec![
             MissingItem::NoEnrolledVoters,
-            MissingItem::NoSigningKey,
             MissingItem::StartupChecksFailing,
         ]
     );
@@ -2838,12 +2833,18 @@ async fn migration_0012_drops_the_stamp_and_keeps_participation_append_only() {
     .fetch_all(&mut conn)
     .await
     .unwrap();
-    assert_eq!(keys, [("signing_public_key_1".to_owned(),)]);
+    assert!(keys.is_empty(), "{keys:?}");
+    for table in ["tallies", "approvals"] {
+        let columns: Vec<(String,)> =
+            sqlx::query_as(&format!("SELECT name FROM pragma_table_info('{table}')"))
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        assert!(columns.iter().all(|(name,)| name != "signature"), "{table}");
+    }
     for sql in [
         "UPDATE participation SET voter_id = 2",
         "DELETE FROM participation",
-        "UPDATE settings SET value = 'x' WHERE key = 'signing_public_key_1'",
-        "DELETE FROM settings WHERE key = 'signing_public_key_1'",
     ] {
         assert!(conn.execute(sql).await.is_err(), "{sql}");
     }

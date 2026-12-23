@@ -362,7 +362,6 @@ pub(crate) async fn note(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
 
     use axum::{
         body::Body,
@@ -373,24 +372,12 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::console::tests::{Fixture, fetch, fixture};
-    use crate::keys::parse_public_key_hex;
-
-    fn fixture_pub(name: &str) -> [u8; 32] {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures")
-            .join(name);
-        parse_public_key_hex(&std::fs::read_to_string(path).unwrap()).unwrap()
-    }
 
     /// An open election with the first position's session closed. The close
     /// sequence has sealed it and run R1 to R4 once (M7.2); nobody voted, so
     /// all four pass.
     async fn closed_session() -> (Fixture, i64) {
         let f = fixture(false).await;
-        f.store
-            .import_signing_public_key(f.election, &fixture_pub("signing.pub"))
-            .await
-            .unwrap();
         crate::test_fixtures::enroll_unenrolled(&f.store, f.election).await;
         f.store.open_election(f.election, "start").await.unwrap();
         f.pass_gate().await;

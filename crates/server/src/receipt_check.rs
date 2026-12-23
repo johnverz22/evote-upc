@@ -272,9 +272,7 @@ mod tests {
                 ))))
                 .header(header::COOKIE, &cookies)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!(
-                    "csrf={csrf}&passphrase=test-invented-passphrase"
-                )))
+                .body(Body::from(format!("csrf={csrf}")))
                 .unwrap(),
             )
             .await

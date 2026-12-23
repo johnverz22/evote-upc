@@ -1,10 +1,11 @@
 //! Evidence package types, shared with the optional verifier.
 //!
 //! `docs/software-plan.md` section 8 and `docs/implementation-tasks.md` M7
-//! decisions 5, 7, 11 and 17. This crate is data only: it holds the types, the
-//! canonical encoding, the bytes that are signed and a shape check. It does no
-//! hashing and no signing, and it depends on no other workspace crate, so the
-//! verifier can depend on it alone and recompute everything independently.
+//! decisions 5, 11 and 17, as changed by `docs/react-migration-plan.md`:
+//! nothing is signed. This crate is data only: it holds the types, the
+//! canonical encoding and a shape check. It does no hashing, and it depends on
+//! no other workspace crate, so the verifier can depend on it alone and
+//! recompute everything independently.
 //!
 //! # Encoding
 //!
@@ -13,14 +14,6 @@
 //! key and payload is lowercase hex. The output is therefore byte-identical
 //! for equal values. **Changing a field, its order or its type is a format
 //! change and needs a new [`FORMAT_VERSION`].**
-//!
-//! # What is signed
-//!
-//! The Ed25519 signature covers [`EvidenceBody::signing_bytes`]:
-//! `"evote/evidence/v1\0"` followed by the canonical JSON of the body. A top-3
-//! approval is signed the same way over [`ApprovalBody::signing_bytes`] with
-//! the tag `"evote/approval/v1\0"`, and a stage 2 first-place tie decision over
-//! [`TieDecisionBody::signing_bytes`] with the tag `"evote/tie-decision/v1\0"`.
 //!
 //! # Merkle rule (the verifier recomputes `merkle_root` with this)
 //!
@@ -41,23 +34,14 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// The one format version this crate writes and reads.
-pub const FORMAT_VERSION: u32 = 1;
-
-/// Domain tag of the evidence signature.
-pub const EVIDENCE_DOMAIN: &[u8] = b"evote/evidence/v1\0";
-/// Domain tag of the top-3 approval signature.
-pub const APPROVAL_DOMAIN: &[u8] = b"evote/approval/v1\0";
-
-/// Domain tag of the stage 2 first-place tie decision signature.
-pub const TIE_DECISION_DOMAIN: &[u8] = b"evote/tie-decision/v1\0";
+/// The one format version this crate writes and reads. Version 2 is the
+/// unsigned package.
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Hex length of a SHA-256 digest.
 pub const HASH_HEX_LEN: usize = 64;
 /// Hex length of a sealed payload (304 bytes).
 pub const SEALED_HEX_LEN: usize = 608;
-/// Hex length of an Ed25519 signature (64 bytes).
-pub const SIGNATURE_HEX_LEN: usize = 128;
 
 /// One candidate or nominee on the ballot of a stage.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -118,9 +102,9 @@ pub struct AuditSlice {
     pub head_hash: String,
 }
 
-/// Everything the signature covers.
+/// The evidence package of one tallied session.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct EvidenceBody {
+pub struct Evidence {
     pub format_version: u32,
     pub election_id: u64,
     pub election_name: String,
@@ -143,15 +127,6 @@ pub struct EvidenceBody {
     pub binary_hash: String,
     /// SHA-256 of the session's ballot public key.
     pub election_key_fingerprint: String,
-    pub signing_key_fingerprint: String,
-}
-
-/// A signed evidence package.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Evidence {
-    pub body: EvidenceBody,
-    /// Ed25519 signature over [`EvidenceBody::signing_bytes`], lowercase hex.
-    pub signature: String,
 }
 
 /// A nominee removed at top-3 review.
@@ -163,7 +138,7 @@ pub struct Disqualification {
 
 /// What the operator approved at top-3 review.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ApprovalBody {
+pub struct Approval {
     pub format_version: u32,
     pub position_id: u64,
     /// The stage 1 session whose tally the review used.
@@ -177,7 +152,7 @@ pub struct ApprovalBody {
 
 /// What the operator decided when stage 2 ended in a tie for first place.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct TieDecisionBody {
+pub struct TieDecision {
     pub format_version: u32,
     pub position_id: u64,
     /// The stage 2 session whose tally was tied.
@@ -190,29 +165,13 @@ pub struct TieDecisionBody {
     pub reason: String,
 }
 
-/// A signed stage 2 tie decision.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct SignedTieDecision {
-    pub body: TieDecisionBody,
-    /// Ed25519 signature over [`TieDecisionBody::signing_bytes`], lowercase hex.
-    pub signature: String,
-}
-
-/// A signed top-3 approval.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct SignedApproval {
-    pub body: ApprovalBody,
-    /// Ed25519 signature over [`ApprovalBody::signing_bytes`], lowercase hex.
-    pub signature: String,
-}
-
 /// Why a package failed the shape check.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ShapeError {
     UnsupportedVersion(u32),
     BadStage(u8),
-    /// A field that must be a hash, key fingerprint or signature is not
-    /// lowercase hex of the right length. Names the field.
+    /// A field that must be a hash or key fingerprint is not lowercase hex
+    /// of the right length. Names the field.
     BadHex(&'static str),
     /// Ballots are not strictly ascending by inclusion hash, or one repeats.
     BallotsNotSorted,
@@ -250,24 +209,10 @@ fn is_lower_hex(text: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn signing_bytes_of<T: Serialize>(domain: &[u8], body: &T) -> Vec<u8> {
-    let mut out = domain.to_vec();
-    // Serializing plain data structs with string-keyed or integer-keyed
-    // BTreeMaps cannot fail.
-    out.extend(serde_json::to_vec(body).expect("evidence types always serialize"));
-    out
-}
-
-impl EvidenceBody {
-    /// The exact bytes the Ed25519 signature covers.
-    #[must_use]
-    pub fn signing_bytes(&self) -> Vec<u8> {
-        signing_bytes_of(EVIDENCE_DOMAIN, self)
-    }
-
+impl Evidence {
     /// Checks structure only: version, stage, hex lengths, ordering and that
-    /// the counts agree with each other. It recomputes no hash and checks no
-    /// signature; the verifier and the server do that.
+    /// the counts agree with each other. It recomputes no hash; the verifier
+    /// and the server do that.
     ///
     /// # Errors
     ///
@@ -284,7 +229,6 @@ impl EvidenceBody {
             ("merkle_root", &self.merkle_root),
             ("binary_hash", &self.binary_hash),
             ("election_key_fingerprint", &self.election_key_fingerprint),
-            ("signing_key_fingerprint", &self.signing_key_fingerprint),
         ] {
             if !is_lower_hex(value, HASH_HEX_LEN) {
                 return Err(ShapeError::BadHex(name));
@@ -335,21 +279,6 @@ impl EvidenceBody {
         }
         Ok(())
     }
-}
-
-impl Evidence {
-    /// Shape check of the body plus the signature's hex form.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first problem found.
-    pub fn check_shape(&self) -> Result<(), ShapeError> {
-        self.body.check_shape()?;
-        if !is_lower_hex(&self.signature, SIGNATURE_HEX_LEN) {
-            return Err(ShapeError::BadHex("signature"));
-        }
-        Ok(())
-    }
 
     /// Canonical JSON of the whole package, for export.
     #[must_use]
@@ -364,22 +293,6 @@ impl Evidence {
     /// Returns the parse error when the bytes are not a package.
     pub fn from_json(bytes: &[u8]) -> Result<Self, serde_json::Error> {
         serde_json::from_slice(bytes)
-    }
-}
-
-impl TieDecisionBody {
-    /// The exact bytes the Ed25519 signature covers.
-    #[must_use]
-    pub fn signing_bytes(&self) -> Vec<u8> {
-        signing_bytes_of(TIE_DECISION_DOMAIN, self)
-    }
-}
-
-impl ApprovalBody {
-    /// The exact bytes the Ed25519 signature covers.
-    #[must_use]
-    pub fn signing_bytes(&self) -> Vec<u8> {
-        signing_bytes_of(APPROVAL_DOMAIN, self)
     }
 }
 
@@ -400,9 +313,9 @@ mod tests {
         }
     }
 
-    fn sample() -> EvidenceBody {
+    fn sample() -> Evidence {
         let last_hash = hex_of('e', HASH_HEX_LEN);
-        EvidenceBody {
+        Evidence {
             format_version: FORMAT_VERSION,
             election_id: 1,
             election_name: "Invented Election".to_owned(),
@@ -451,128 +364,21 @@ mod tests {
             },
             binary_hash: hex_of('3', HASH_HEX_LEN),
             election_key_fingerprint: hex_of('4', HASH_HEX_LEN),
-            signing_key_fingerprint: hex_of('5', HASH_HEX_LEN),
-        }
-    }
-
-    type Edit = Box<dyn Fn(&mut EvidenceBody)>;
-
-    fn edit(change: impl Fn(&mut EvidenceBody) + 'static) -> Edit {
-        Box::new(change)
-    }
-
-    fn signed(body: EvidenceBody) -> Evidence {
-        Evidence {
-            body,
-            signature: hex_of('b', SIGNATURE_HEX_LEN),
         }
     }
 
     #[test]
     fn sample_passes_the_shape_check() {
         assert_eq!(sample().check_shape(), Ok(()));
-        assert_eq!(signed(sample()).check_shape(), Ok(()));
     }
 
     #[test]
     fn encoding_is_identical_across_runs_and_round_trips() {
-        let package = signed(sample());
-        assert_eq!(package.to_json(), signed(sample()).to_json());
-        assert_eq!(package.body.signing_bytes(), sample().signing_bytes());
+        let package = sample();
+        assert_eq!(package.to_json(), sample().to_json());
         let parsed = Evidence::from_json(&package.to_json()).expect("parses");
         assert_eq!(parsed, package);
         assert_eq!(parsed.to_json(), package.to_json());
-    }
-
-    #[test]
-    fn signing_bytes_carry_the_domain_tag_and_the_body_json() {
-        let body = sample();
-        let bytes = body.signing_bytes();
-        assert!(bytes.starts_with(EVIDENCE_DOMAIN));
-        assert_eq!(
-            &bytes[EVIDENCE_DOMAIN.len()..],
-            serde_json::to_vec(&body).expect("serializes").as_slice()
-        );
-    }
-
-    #[test]
-    fn changing_any_single_field_changes_the_signing_bytes() {
-        let base = sample().signing_bytes();
-        let edits: Vec<(&str, Edit)> = vec![
-            ("format_version", edit(|b| b.format_version += 1)),
-            ("election_id", edit(|b| b.election_id += 1)),
-            ("election_name", edit(|b| b.election_name.push('x'))),
-            ("position_id", edit(|b| b.position_id += 1)),
-            ("position_title", edit(|b| b.position_title.push('x'))),
-            ("position_session_id", edit(|b| b.position_session_id += 1)),
-            ("stage", edit(|b| b.stage = 2)),
-            ("roll_hash", edit(|b| b.roll_hash = hex_of('9', 64))),
-            ("registered_count", edit(|b| b.registered_count += 1)),
-            ("candidates", edit(|b| b.candidates[0].nominee_id += 1)),
-            (
-                "candidate name",
-                edit(|b| b.candidates[0].display_name.push('x')),
-            ),
-            (
-                "counts.participation",
-                edit(|b| b.counts.participation += 1),
-            ),
-            ("counts.ballots", edit(|b| b.counts.ballots += 1)),
-            ("counts.spool", edit(|b| b.counts.spool += 1)),
-            ("counts.receipts", edit(|b| b.counts.receipts += 1)),
-            (
-                "tally.votes",
-                edit(|b| *b.tally.votes.get_mut(&7).unwrap() += 1),
-            ),
-            ("tally.abstain", edit(|b| b.tally.abstain += 1)),
-            ("tally.invalid", edit(|b| b.tally.invalid += 1)),
-            (
-                "tally.invalid_reasons",
-                edit(|b| {
-                    b.tally.invalid_reasons.insert("other".to_owned(), 0);
-                }),
-            ),
-            ("merkle_root", edit(|b| b.merkle_root = hex_of('9', 64))),
-            (
-                "ballot hash",
-                edit(|b| b.ballots[0].inclusion_hash = hex_of('0', 64)),
-            ),
-            (
-                "ballot payload",
-                edit(|b| b.ballots[0].sealed_payload = hex_of('c', 608)),
-            ),
-            ("ballot removed", edit(|b| drop(b.ballots.pop()))),
-            (
-                "audit.first_prev_hash",
-                edit(|b| b.audit.first_prev_hash = hex_of('9', 64)),
-            ),
-            (
-                "audit entry detail",
-                edit(|b| b.audit.entries[0].detail.push('x')),
-            ),
-            (
-                "audit.head_hash",
-                edit(|b| b.audit.head_hash = hex_of('9', 64)),
-            ),
-            ("binary_hash", edit(|b| b.binary_hash = hex_of('9', 64))),
-            (
-                "election_key_fingerprint",
-                edit(|b| b.election_key_fingerprint = hex_of('9', 64)),
-            ),
-            (
-                "signing_key_fingerprint",
-                edit(|b| b.signing_key_fingerprint = hex_of('9', 64)),
-            ),
-        ];
-        for (name, edit) in &edits {
-            let mut body = sample();
-            edit(&mut body);
-            assert_ne!(
-                body.signing_bytes(),
-                base,
-                "editing {name} must change the bytes"
-            );
-        }
     }
 
     #[test]
@@ -623,10 +429,6 @@ mod tests {
         let mut body = sample();
         body.audit.entries.clear();
         assert_eq!(body.check_shape(), Err(ShapeError::BadAuditSlice));
-
-        let mut package = signed(sample());
-        package.signature.push('0');
-        assert_eq!(package.check_shape(), Err(ShapeError::BadHex("signature")));
     }
 
     fn collect_keys(
@@ -657,7 +459,7 @@ mod tests {
     /// against the secrecy rule.
     #[test]
     fn field_names_are_an_exact_allow_list() {
-        let json = serde_json::to_value(signed(sample())).expect("serializes");
+        let json = serde_json::to_value(sample()).expect("serializes");
         let mut keys = BTreeSet::new();
         // The children of `votes` and `invalid_reasons` are data keys
         // (nominee ids, reason names), not field names.
@@ -670,7 +472,6 @@ mod tests {
             "audit",
             "ballots",
             "binary_hash",
-            "body",
             "candidates",
             "counts",
             "detail",
@@ -698,8 +499,6 @@ mod tests {
             "registered_count",
             "roll_hash",
             "sealed_payload",
-            "signature",
-            "signing_key_fingerprint",
             "spool",
             "stage",
             "tally",
@@ -723,69 +522,38 @@ mod tests {
     }
 
     #[test]
-    fn approval_signing_uses_its_own_domain() {
-        let body = ApprovalBody {
+    fn approval_and_tie_records_round_trip_without_a_signature() {
+        let ana = Candidate {
+            nominee_id: 7,
+            display_name: "Ana Invented".to_owned(),
+        };
+        let approval = Approval {
             format_version: FORMAT_VERSION,
             position_id: 4,
             position_session_id: 9,
-            approved: vec![Candidate {
-                nominee_id: 7,
-                display_name: "Ana Invented".to_owned(),
-            }],
+            approved: vec![ana.clone()],
             disqualifications: vec![Disqualification {
                 nominee_id: 8,
                 reason: "ineligible".to_owned(),
             }],
             tie_break_reason: None,
         };
-        let bytes = body.signing_bytes();
-        assert!(bytes.starts_with(APPROVAL_DOMAIN));
-        assert!(!bytes.starts_with(EVIDENCE_DOMAIN));
-        let mut changed = body.clone();
-        changed.tie_break_reason = Some("coin toss".to_owned());
-        assert_ne!(changed.signing_bytes(), bytes);
-        let signed = SignedApproval {
-            body,
-            signature: hex_of('c', SIGNATURE_HEX_LEN),
-        };
-        let json = serde_json::to_vec(&signed).expect("serializes");
-        let back: SignedApproval = serde_json::from_slice(&json).expect("parses");
-        assert_eq!(back, signed);
-    }
-    #[test]
-    fn tie_decision_signing_uses_its_own_domain() {
-        let ana = Candidate {
-            nominee_id: 7,
-            display_name: "Ana Invented".to_owned(),
-        };
-        let ben = Candidate {
-            nominee_id: 8,
-            display_name: "Ben Invented".to_owned(),
-        };
-        let body = TieDecisionBody {
+        let json = serde_json::to_string(&approval).expect("serializes");
+        assert!(!json.contains("signature"));
+        let back: Approval = serde_json::from_str(&json).expect("parses");
+        assert_eq!(back, approval);
+
+        let decision = TieDecision {
             format_version: FORMAT_VERSION,
             position_id: 4,
             position_session_id: 12,
-            tied: vec![ana.clone(), ben.clone()],
+            tied: vec![ana.clone()],
             winner: ana,
             reason: "drew lots in front of the board".to_owned(),
         };
-        let bytes = body.signing_bytes();
-        assert!(bytes.starts_with(TIE_DECISION_DOMAIN));
-        assert!(!bytes.starts_with(APPROVAL_DOMAIN));
-        assert!(!bytes.starts_with(EVIDENCE_DOMAIN));
-        let mut other_winner = body.clone();
-        other_winner.winner = ben;
-        assert_ne!(other_winner.signing_bytes(), bytes);
-        let mut other_reason = body.clone();
-        other_reason.reason.push('x');
-        assert_ne!(other_reason.signing_bytes(), bytes);
-        let signed = SignedTieDecision {
-            body,
-            signature: hex_of('d', SIGNATURE_HEX_LEN),
-        };
-        let json = serde_json::to_vec(&signed).expect("serializes");
-        let back: SignedTieDecision = serde_json::from_slice(&json).expect("parses");
-        assert_eq!(back, signed);
+        let json = serde_json::to_string(&decision).expect("serializes");
+        assert!(!json.contains("signature"));
+        let back: TieDecision = serde_json::from_str(&json).expect("parses");
+        assert_eq!(back, decision);
     }
 }

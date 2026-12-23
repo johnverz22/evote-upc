@@ -33,13 +33,6 @@ ignore = true
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
-# Known duplicates that come from `age` (older base64 and thiserror 1.x) next to
-# the newer versions used by sqlx and our own crates. Remove when `age` catches up.
-skip = [
-    { crate = "base64@0.21.7", reason = "pulled in by age; sqlx uses 0.22" },
-    { crate = "thiserror@1.0.69", reason = "pulled in by age's i18n crates" },
-    { crate = "thiserror-impl@1.0.69", reason = "pulled in by age's i18n crates" },
-]
 
 [sources]
 unknown-registry = "deny"

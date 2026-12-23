@@ -208,12 +208,6 @@ enum Command {
         reason: String,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
-    ImportWriteOnceKey {
-        election_id: i64,
-        kind: WriteOnceKey,
-        value: String,
-        reply: oneshot::Sender<Result<String, StoreError>>,
-    },
     EnrollDevice {
         election_id: i64,
         voter_id: i64,
@@ -718,23 +712,6 @@ impl WriterHandle {
         })
         .await
     }
-    pub(crate) async fn import_write_once_key(
-        &self,
-        election_id: i64,
-        kind: WriteOnceKey,
-        value: &str,
-    ) -> Result<String, StoreError> {
-        let (reply, response) = oneshot::channel();
-        self.tx
-            .try_send(Command::ImportWriteOnceKey {
-                election_id,
-                kind,
-                value: value.to_owned(),
-                reply,
-            })
-            .map_err(map_send_error)?;
-        response.await.map_err(|_| StoreError::WriterStopped)?
-    }
     async fn reference_command(
         &self,
         command: impl FnOnce(oneshot::Sender<Result<(), StoreError>>) -> Command,
@@ -1099,15 +1076,6 @@ async fn run(mut conn: SqliteConnection, mut side: BallotSide, mut rx: mpsc::Rec
                 reply,
             } => {
                 let result = decide_correction(&mut conn, correction_id, approve, &reason).await;
-                let _ = reply.send(result);
-            }
-            Command::ImportWriteOnceKey {
-                election_id,
-                kind,
-                value,
-                reply,
-            } => {
-                let result = import_write_once_key(&mut conn, election_id, kind, &value).await;
                 let _ = reply.send(result);
             }
             Command::EnrollDevice {
@@ -2772,17 +2740,6 @@ async fn open_election(
     Ok(hash)
 }
 
-fn key_from_hex(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64 {
-        return None;
-    }
-    let mut key = [0_u8; 32];
-    for (slot, pair) in key.iter_mut().zip(text.as_bytes().chunks(2)) {
-        *slot = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(key)
-}
-
 type SubmitReply = oneshot::Sender<Result<SubmitOutcome, StoreError>>;
 
 /// The ballot side of the writer: the `ballots.db` write connection and the
@@ -4082,101 +4039,6 @@ async fn decide_correction(
     }
     tx.commit().await?;
     Ok(())
-}
-
-/// A key kept in `settings` that, once imported, never changes (migration 0007).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum WriteOnceKey {
-    /// The Ed25519 signing public key, 64 hex characters.
-    SigningPublicKey,
-}
-
-impl WriteOnceKey {
-    fn setting(self, election_id: i64) -> String {
-        match self {
-            Self::SigningPublicKey => format!("signing_public_key_{election_id}"),
-        }
-    }
-
-    fn audit_action(self) -> &'static str {
-        match self {
-            Self::SigningPublicKey => "signing_public_key_imported",
-        }
-    }
-
-    /// SHA-256 of the key's raw bytes, as `server keygen` prints it.
-    fn fingerprint(self, value: &str) -> String {
-        match self {
-            Self::SigningPublicKey => match key_from_hex(value) {
-                Some(bytes) => audit::sha256_hex(&bytes),
-                None => audit::sha256_hex(value.as_bytes()),
-            },
-        }
-    }
-
-    fn well_formed(self, value: &str) -> bool {
-        match self {
-            Self::SigningPublicKey => {
-                value.len() == 64
-                    && value
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            }
-        }
-    }
-}
-
-/// Stores a public key once. Repeating the same value is accepted and changes
-/// nothing; a different value is refused. Allowed while the election is in
-/// `draft`, `registration` or `open`. Returns the SHA-256 fingerprint of the
-/// stored value, which is also what the audit entry records (never the value).
-async fn import_write_once_key(
-    conn: &mut SqliteConnection,
-    election_id: i64,
-    kind: WriteOnceKey,
-    value: &str,
-) -> Result<String, StoreError> {
-    if !kind.well_formed(value) {
-        return Err(StoreError::InvalidReference(
-            "the key is not in the expected form".into(),
-        ));
-    }
-    let mut tx = conn.begin().await?;
-    let status: Option<(String,)> = sqlx::query_as("SELECT status FROM elections WHERE id = ?")
-        .bind(election_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if !matches!(
-        status.as_ref().map(|r| r.0.as_str()),
-        Some("draft" | "registration" | "open")
-    ) {
-        return Err(StoreError::ElectionState);
-    }
-    let setting = kind.setting(election_id);
-    let existing: Option<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = ?")
-        .bind(&setting)
-        .fetch_optional(&mut *tx)
-        .await?;
-    let fingerprint = kind.fingerprint(value);
-    match existing {
-        Some((current,)) if current == value => return Ok(fingerprint),
-        Some(_) => return Err(StoreError::KeyAlreadyImported),
-        None => {}
-    }
-    sqlx::query("INSERT INTO settings (key, value) VALUES (?, ?)")
-        .bind(&setting)
-        .bind(value)
-        .execute(&mut *tx)
-        .await?;
-    append_audit_in_tx(
-        &mut tx,
-        "operator",
-        kind.audit_action(),
-        &format!("election_id={election_id}; fingerprint={fingerprint}"),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(fingerprint)
 }
 
 async fn enroll_device(

@@ -1150,32 +1150,7 @@ fn fix_url(id: i64, item: MissingItem) -> String {
         MissingItem::NoPositions => step_url(id, "positions"),
         MissingItem::EmptyRoll | MissingItem::NoEnrolledVoters => step_url(id, "voters"),
         MissingItem::PendingApprovals => format!("/operator/elections/{id}/enrollments"),
-        MissingItem::NoSigningKey => "#keys".to_owned(),
         MissingItem::StartupChecksFailing => "/operator/startup".to_owned(),
-    }
-}
-
-fn key_form(id: i64, route: &str, label: &str, name: &str, submit: &str) -> Markup {
-    html! {
-        form method="post" action={ "/operator/elections/" (id) "/" (route) } {
-            input type="hidden" name="setup" value="launch";
-            (ui::field(Field { label, name, required: true, ..Field::default() }))
-            (ui::button(submit, ButtonKind::Secondary))
-        }
-    }
-}
-
-fn keys_card(id: i64, data: &LaunchData) -> Markup {
-    html! {
-        div id="keys" {
-            (ui::card(Some("Keys"), html! {
-                @if data.has_signing_key {
-                    p { (ui::status_badge("Signing key imported", Tone::Success)) }
-                } @else {
-                    (key_form(id, "signing-key", "Signing public key, signing.pub (64 hex)", "value", "Import signing key"))
-                }
-            }))
-        }
     }
 }
 
@@ -1220,7 +1195,6 @@ pub(crate) async fn launch_plan_partial(
 }
 
 pub(crate) async fn launch_page(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
-    crate::keys::auto_import_public_keys(&state.store, id, state.tally.key_dir.as_deref()).await;
     let setup = match Setup::load(&state, id).await {
         Ok(setup) => setup,
         Err(response) => return response,
@@ -1300,7 +1274,6 @@ pub(crate) async fn launch_page(State(state): State<AppState>, Path(id): Path<i6
                 (session_plan_table(id, data, default_seconds))
             }
         }))
-        (keys_card(id, data))
         div.step-actions {
             a.btn.btn-secondary href=(step_url(id, "voters")) { "Back" }
             @if missing.is_empty() {

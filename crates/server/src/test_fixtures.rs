@@ -3,8 +3,8 @@
 //! the router, so tally, publish, receipt-check and print tests exercise the
 //! whole path instead of stored rows.
 //!
-//! Everything here is invented data sealed to the invented fixture election
-//! key in `tests/fixtures`. No real voter, key or ballot exists.
+//! Everything here is invented data sealed to each session's ballot key. No
+//! real voter, key or ballot exists.
 
 use axum::{
     Router,
@@ -19,7 +19,6 @@ use store::{ElectionScope, PositionInput, Store};
 use tower::ServiceExt;
 
 use crate::app_with_tally;
-use crate::keys::parse_public_key_hex;
 use crate::operator;
 use crate::submit_tests::Harness;
 use crate::tally::TallyConfig;
@@ -32,14 +31,6 @@ const MAX_VOTERS: usize = 16;
 const PINS: [&str; 10] = [
     "4829", "7351", "6248", "5063", "8417", "9352", "6741", "8093", "3579", "4692",
 ];
-
-fn fixture_dir() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
-}
-
-fn fixture_pub(name: &str) -> [u8; 32] {
-    parse_public_key_hex(&std::fs::read_to_string(fixture_dir().join(name)).unwrap()).unwrap()
-}
 
 /// The public ballot key of one session, as its ballot page publishes it.
 pub(crate) async fn ballot_public_key(store: &Store, session_id: i64) -> PublicKey {
@@ -97,9 +88,8 @@ async fn seed_fixture_store(voters: usize) -> (tempfile::TempDir, Store, i64, Ve
     (dir, store, eid, specs)
 }
 
-/// Opens the election with the fixture signing key and one national position
-/// with two outside nominees. Mirrors `open_with_position`, but imports a
-/// signing key the fixture passphrase can load for the count.
+/// Opens the election with one national position and two outside nominees.
+/// Mirrors `open_with_position`.
 async fn open_fixture_position(store: &Store, eid: i64) -> (i64, Vec<i64>) {
     let position = store
         .create_position(
@@ -124,10 +114,6 @@ async fn open_fixture_position(store: &Store, eid: i64) -> (i64, Vec<i64>) {
             .unwrap();
     }
     store.mark_position_ready(position).await.unwrap();
-    store
-        .import_signing_public_key(eid, &fixture_pub("signing.pub"))
-        .await
-        .unwrap();
     store.open_election(eid, "start").await.unwrap();
     let nominee_ids: Vec<i64> = store
         .nominees(position)
@@ -173,7 +159,7 @@ pub(crate) async fn enroll_unenrolled(store: &Store, election: i64) {
 pub(crate) struct VotedSession {
     pub(crate) _dir: tempfile::TempDir,
     pub(crate) store: Store,
-    /// The router, with the fixture key directory configured for the tally.
+    /// The router, with the binary hash configured for the tally.
     pub(crate) app: Router,
     pub(crate) election: i64,
     pub(crate) position_id: i64,
@@ -212,11 +198,10 @@ async fn voted_session(choices: &[Choice], idle_voter: bool, close: bool) -> Vot
     let (dir, store, eid, specs) = seed_fixture_store(voters).await;
     let (mut harness, eid) =
         Harness::with_clocks((dir, store, eid), crate::clock::Clocks::system()).await;
-    // The tally route needs the fixture key stick; rebuild the router with it.
+    // The tally records a binary hash; rebuild the router with one.
     harness.app = app_with_tally(
         harness.controller.clone(),
         TallyConfig {
-            key_dir: Some(fixture_dir()),
             binary_hash: "b1".repeat(32),
         },
     );
@@ -422,11 +407,6 @@ impl VotedSession {
             .await
             .unwrap()
     }
-}
-
-/// The fixture key directory, for tests that need the path itself.
-pub(crate) fn keys_dir() -> std::path::PathBuf {
-    fixture_dir()
 }
 
 #[cfg(test)]

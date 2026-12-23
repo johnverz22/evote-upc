@@ -39,7 +39,7 @@ One signed-in person holds all duties. The app compensates for the missing separ
 
 - **Second factor for sensitive actions: deferred.** TOTP and fresh-code step-up are not built. Operators sign in with username and password. Voiding a session, vacating a result, deciding a tie, disqualifying a top-three nominee, overriding nominee eligibility, acknowledging R4 flags require a typed reason and an audit entry. Routine actions such as opening, closing, extending or resuming sessions, corrections, enrollment approval, device revocation and counting are audited with fixed action wording.
 - **Everything is audited.** Sensitive decisions retain typed reasons; routine actions retain an audit entry without asking the operator to write a reason.
-- **Keys.** The server holds each position session's private ballot key only until its count is saved or its round is voided (section 9.1). The signing key stays on the operator's USB stick until migration task T1.4.
+- **Keys.** The server holds each position session's private ballot key only until its count is saved or its round is voided (section 9.1). There are no signing keys, key imports or passphrases.
 - **No voter self-service.** Voters cannot revoke or re-enroll a phone. Only the operator can.
 
 ### 2.1 Operator account and session
@@ -174,7 +174,7 @@ The credential is a record of `(election_id, voter_id, device_key)`.
 
 - The app ranks nominees by stage 1 votes and proposes the top 3.
 - A tie for 3rd place is decided by the operator. The operator may disqualify a candidate with a written reason and choose a replacement from the next rank.
-- The list is signed and frozen. With fewer than 3 nominees, all advance.
+- The list is frozen. With fewer than 3 nominees, all advance.
 - If no nominee received a vote, the app cannot rank, and the operator voids and re-runs.
 
 ### 6.3 Stage 2 (election)
@@ -205,7 +205,7 @@ The operator orders the positions before the election opens, and may reorder or 
 2. The start dialog shows the stage and the duration pre-filled from the position's default. The operator sets the system-wide default on the admin settings page (initially 60 seconds); a position may override it. The operator can edit it for this session.
 3. The session opens. Phones are notified by push (SSE), with jittered polling as a fallback (section 7.6). A voter who unlocks with the PIN gets the ballot link at once.
 4. A countdown runs on the server's monotonic clock, held in memory only. At zero, or on **Close now**, new submits are refused at once and the session drains for at most 10 seconds: submits admitted before the deadline may finish committing, and the session closes when they finish or the grace ends. The operator can add 30 seconds from the console; the action is audited without a typed reason. Extend is refused after the deadline, while draining and while suspended. Durations are 10 to 3,600 seconds.
-5. At close, reconciliation runs, then the tally is counted and released automatically. R1-R3 failures block counting; R4 flags require a reasoned acknowledgement before release. A stage-two tie requires a signed reasoned decision. No-vote tallies require voiding and rerunning.
+5. At close, reconciliation runs, then the tally is counted and released automatically. R1-R3 failures block counting; R4 flags require a reasoned acknowledgement before release. A stage-two tie requires a reasoned decision. No-vote tallies require voiding and rerunning.
 6. A stage 2 session follows the same loop after top-3 review.
 
 ### 7.3 Sequential rule, enforced by the server
@@ -245,7 +245,7 @@ One public state value with a version number (phase, position title, scope in wo
 - At close the ballot list is sorted by hash before decryption. Payloads that do not decrypt to a valid choice are counted as invalid.
 - The private ballot key of a session is read only to tally it, and deleted with the saved tally or the void of its round (section 9.1).
 - **No live candidate counts.** During a session the console and the venue display show turnout only. Candidate counts first exist when the operator tallies after close and are released automatically after required checks and decisions. A live count would reveal each voter's choice to anyone who knows who just voted, and early counts could sway voters still in the queue; the shuffled batches of 20 or more exist to prevent the first. Decided 2026-12-06 (live-results issue, option B). An operator-only live view would use the ballot key during voting and is not adopted.
-- Triggers reject UPDATE and DELETE on participation, ballots and the audit log. The audit log is hash-chained, and every session produces a signed evidence package (sorted ballot hashes, Merkle root, counts, anonymous tally, `R`, the approved list, the audit slice, the signature).
+- Triggers reject UPDATE and DELETE on participation, ballots and the audit log. The audit log is hash-chained, and every session produces an unsigned evidence package (sorted ballot hashes, Merkle root, counts, anonymous tally, `R`, the approved list, the audit slice).
 - Reconciliation at every close: participation count equals ballots committed and receipts issued, the spool is empty, the Merkle root and hash chain verify, and every participant is a roll voter inside the position's scope with an active device. R1-R3 failure blocks tallying; R4 flags block release until acknowledged with a reason.
 - The app records its own binary hash in the audit log at start.
 
@@ -267,9 +267,9 @@ SQLite, in `main.db` unless noted.
 | `devices` | id, election_id, voter_id, token_hash, pin_hash, failed_attempts, locked_at, enrolled_at, status (`active`, `pending_approval`, `revoked`), revoked_reason |
 | `position_sessions` | id, position_id, stage, opened_at, deadline, closed_at, duration_seconds, extended_seconds, voided_at, void_reason |
 | `participation` | voter_id, position_session_id. UNIQUE(voter_id, position_session_id). No timestamp |
-| `approvals` | position_session_id, approved_list, tie_decisions, reasons, signature |
-| `tallies` | position_session_id, counts, invalid_count, merkle_root, signature, published_at |
-| `evidence_packages` | position_session_id, package. Write-once, one signed package per session (M7) |
+| `approvals` | position_session_id, approved_list, tie_decisions, reasons |
+| `tallies` | position_session_id, counts, invalid_count, merkle_root, published_at |
+| `evidence_packages` | position_session_id, package. Write-once, one unsigned package per session (M7) |
 | `audit_log` | id, at, actor, action, detail, prev_hash, hash. `at` is covered by the hash. No per-voter voting events |
 | `operator` | id, username, password_hash, totp_secret (nullable; unused while TOTP is deferred) |
 | `settings` | key, value. Includes default stage durations and "approve enrollments" |
@@ -278,13 +278,6 @@ SQLite, in `main.db` unless noted.
 ### 9.1 Keys
 
 **Ballot keys.** The server makes one X25519 key pair for each position session, inside the transaction that starts it. The ballot page publishes the public half. The private half is kept in `main.db` (`session_private_keys`) and deleted in the transaction that saves the tally or voids the round, with `secure_delete` on and a WAL checkpoint after it. A count that fails keeps the key. After a saved count or a void the ballots cannot be opened again, so there is no later recount from ballots.
-
-**Signing key** (to be removed by task T1.4 of the migration plan). An offline operator command generates it and writes the private key encrypted to the operator's USB stick; the server imports only the public key.
-
-- **Encryption format.** The private key is an `age` file encrypted with a passphrase (scrypt), using an established crate. The scrypt work factor is one documented constant, and a test decrypts a committed fixture made from invented keys.
-- **Files.** `signing.key.age` on the USB stick; the Ed25519 public key and its fingerprint as plain files.
-- **Passphrase entry.** A terminal prompt in the offline command only, never an argument or environment variable.
-- **Use at tally and signing.** The operator types the passphrase on the console (loopback only until HTTPS) when tallying or signing a top-3 approval. The key is decrypted into zeroized memory, checked against the imported public key, used, and dropped in the same request.
 
 ### 9.2 Spool recovery
 
@@ -365,7 +358,7 @@ debug = false
 
 ### 11.2 Limits
 
-- A native binary can still be disassembled. Stripping and LTO raise the effort; they do not prevent it. Nothing secret goes in the binary: no keys, passwords or tokens. Keys stay on the operator's USB stick and in the database.
+- A native binary can still be disassembled. Stripping and LTO raise the effort; they do not prevent it. Nothing secret goes in the binary: no keys, passwords or tokens. Ballot keys exist only in the database, until their count is saved or their round is voided.
 - Page HTML and JavaScript are always visible to the browser, so no private logic is placed there.
 - Packers and encryption wrappers often trigger antivirus warnings, so they are not in the default plan.
 
@@ -399,7 +392,7 @@ A closed binary is harder for others to audit. To keep the election checkable:
 | 2/3 of all registered voters is hard to reach | Stated in 6.1. Positions with low turnout go to stage 2 |
 | Voter corrections could change scope or qualification | Corrections apply only when approved, and scope and `R` are fixed at opening |
 | Open nominations (outside people, rule exceptions) | Optional outside-person note; typed reason for a rule override; audit log |
-| Single operator can act alone | Reasons for destructive decisions and rule overrides, audit log, keys on USB (TOTP deferred) |
+| Single operator can act alone | Reasons for destructive decisions and rule overrides, audit log (TOTP deferred) |
 | Closed binary reduces auditability | Binary hash recorded, open evidence format, verifier |
 | Storage cannot be shared between hosts | Credential trait now, same-hostname plan later |
 
