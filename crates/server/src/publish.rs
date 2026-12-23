@@ -183,7 +183,7 @@ pub async fn publish(store: &Store, session_id: i64, reason: &str) -> Result<(),
                 .stage2_candidates(facts.position_id)
                 .await?
                 .ok_or_else(|| {
-                    PublishError::NotReady("the position has no signed top-3 approval".into())
+                    PublishError::NotReady("the position has no top-3 approval".into())
                 })?;
             let tie = store.tie_decision(session_id).await?;
             stage2_outcome(

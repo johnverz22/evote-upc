@@ -6,8 +6,7 @@
 //! audit chain, evidence packages, printed page and receipt checks all
 //! verify. CP6 covers the three refusal variants.
 //!
-//! Everything is invented data sealed to each session's ballot key, signed with the invented fixture key in
-//! `tests/fixtures`.
+//! Everything is invented data sealed to each session's ballot key.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,14 +26,12 @@ use tower::ServiceExt;
 
 use crate::app_with_tally;
 use crate::clock::Clocks;
-use crate::keys::parse_public_key_hex;
 use crate::operator;
 use crate::submit_tests::Harness;
 use crate::tally::TallyConfig;
-use crate::test_fixtures::{ballot_public_key, keys_dir};
+use crate::test_fixtures::ballot_public_key;
 use crate::voter_web::tests::cookie_pair;
 
-const PASSPHRASE: &str = "test-invented-passphrase";
 const OPERATOR_PASSWORD: &str = "correct horse battery";
 const BINARY_HASH: &str = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
 const VOTERS: usize = 9;
@@ -42,10 +39,6 @@ const VOTERS: usize = 9;
 const PINS: [&str; 10] = [
     "4829", "7351", "6248", "5063", "8417", "9352", "6741", "8093", "3579", "4692",
 ];
-
-fn fixture_pub(name: &str) -> [u8; 32] {
-    parse_public_key_hex(&std::fs::read_to_string(keys_dir().join(name)).unwrap()).unwrap()
-}
 
 fn voter_spec(i: usize) -> Voter {
     Voter {
@@ -69,7 +62,7 @@ struct VoterAccount {
     voter: Voter,
 }
 
-/// The whole checkpoint election: store, router, positions, voters, keys.
+/// The whole checkpoint election: store, router, positions, voters.
 struct Election {
     harness: Harness,
     election: i64,
@@ -79,7 +72,6 @@ struct Election {
     /// `position_id -> nominee ids in id order`.
     nominees: BTreeMap<i64, Vec<i64>>,
     voters: Vec<VoterAccount>,
-    _key_dir: tempfile::TempDir,
     code: AtomicU64,
 }
 
@@ -124,7 +116,7 @@ impl Election {
         (format!("{csrf}; {session}"), token)
     }
 
-    /// A form POST as the operator, with the loopback peer the key pages need.
+    /// A form POST as the operator, with the loopback peer the count pages need.
     async fn operator_post(&self, uri: &str, cookies: &str, csrf: &str, form: &str) -> Response {
         self.harness
             .app
@@ -185,7 +177,7 @@ impl Election {
         self.harness.controller.tick().await.unwrap();
     }
 
-    /// Tallies through the loopback route with the fixture passphrase.
+    /// Tallies through the loopback route.
     async fn tally(&self, session_id: i64) {
         let (cookies, csrf) = self.operator_login().await;
         let response = self
@@ -196,7 +188,7 @@ impl Election {
                 ),
                 &cookies,
                 &csrf,
-                &format!("passphrase={PASSPHRASE}"),
+                "",
             )
             .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER, "tally refused");
@@ -206,7 +198,7 @@ impl Election {
     async fn approve_top3(&self, session_id: i64, advance: &[i64], tie_reason: &str) {
         let (cookies, csrf) = self.operator_login().await;
         let mut form = format!(
-            "passphrase={PASSPHRASE}&tie_reason={}",
+            "tie_reason={}",
             tie_reason.replace(' ', "%20")
         );
         for id in advance {
@@ -242,7 +234,7 @@ impl Election {
                 &cookies,
                 &csrf,
                 &format!(
-                    "winner={winner}&reason={}&passphrase={PASSPHRASE}",
+                    "winner={winner}&reason={}",
                     reason.replace(' ', "%20")
                 ),
             )
@@ -301,11 +293,11 @@ struct Flow {
     national_receipt: String,
 }
 
-/// CP0. Builds the election: the invented fixture keys, a manual clock, a
+/// CP0. Builds the election: a manual clock, a
 /// nine-voter roll — five in section Alpha, four in Beta — and three
 /// positions: one national, one section Alpha and one section Beta that will
 /// be vacated.
-async fn election_with_keys() -> Election {
+async fn checkpoint_election() -> Election {
     let data = tempfile::tempdir().unwrap();
     let store = Store::open(data.path()).await.unwrap();
     let op = operator::NewOperator::generate("admin", OPERATOR_PASSWORD).unwrap();
@@ -328,14 +320,9 @@ async fn election_with_keys() -> Election {
     let (mut harness, eid) = Harness::with_clocks((data, store, election), clocks).await;
     assert_eq!(eid, election);
 
-    // The key stick: the fixture signing key.
-    let key_dir = tempfile::tempdir().unwrap();
-    let name = "signing.key.age";
-    std::fs::copy(keys_dir().join(name), key_dir.path().join(name)).unwrap();
     harness.app = app_with_tally(
         harness.controller.clone(),
         TallyConfig {
-            key_dir: Some(key_dir.path().to_path_buf()),
             binary_hash: BINARY_HASH.to_owned(),
         },
     );
@@ -397,11 +384,6 @@ async fn election_with_keys() -> Election {
     )
     .await;
 
-    harness
-        .store
-        .import_signing_public_key(election, &fixture_pub("signing.pub"))
-        .await
-        .unwrap();
     // Enrol every roll voter once, before voting opens (enrollment closes at open
     // and `R` counts enrolled voters); devices persist across sessions.
     let mut voters = Vec::with_capacity(VOTERS);
@@ -453,7 +435,6 @@ async fn election_with_keys() -> Election {
         vacancy,
         nominees,
         voters,
-        _key_dir: key_dir,
         code: AtomicU64::new(0),
     }
 }
@@ -624,7 +605,7 @@ async fn get_operator(e: &Election, uri: &str) -> String {
 // and shows on /results.
 #[tokio::test]
 async fn cp1_national_wins_stage_1() {
-    let e = election_with_keys().await;
+    let e = checkpoint_election().await;
     let n0 = e.nominees_of(e.national)[0];
     let session = e.open(e.national, Stage::One).await;
     for i in 0..6 {
@@ -661,7 +642,7 @@ async fn cp1_national_wins_stage_1() {
 // tie is decided with a reason, and the result publishes.
 #[tokio::test]
 async fn cp2_section_runs_top3_review_stage2_and_a_decided_tie() {
-    let e = election_with_keys().await;
+    let e = checkpoint_election().await;
     {
         // Only the section position: stage 1 then stage 2.
         let s = |i: usize| e.nominees_of(e.section)[i];
@@ -732,7 +713,7 @@ async fn cp2_section_runs_top3_review_stage2_and_a_decided_tie() {
 // runs and is elected, and the vacancy line shows on the printed page.
 #[tokio::test]
 async fn cp3_vacancy_runs_a_new_round_and_shows_on_the_printed_page() {
-    let e = election_with_keys().await;
+    let e = checkpoint_election().await;
     let v = |i: usize| e.nominees_of(e.vacancy)[i];
 
     let s1 = e.open(e.vacancy, Stage::One).await;
@@ -787,12 +768,12 @@ async fn cp3_vacancy_runs_a_new_round_and_shows_on_the_printed_page() {
 }
 
 // CP4. After the full run: a receipt check passes for a real code, the
-// printed page lists every result with both fingerprints and the
-// binary hash, every evidence package verifies against the stored signing
-// key, and the audit chain verifies and lists every step in order.
+// printed page lists every result with the binary hash, every evidence
+// package carries its session's Merkle root, and the audit chain verifies
+// and lists every step in order.
 #[tokio::test]
 async fn cp4_receipts_print_evidence_and_the_audit_chain_all_verify() {
-    let e = election_with_keys().await;
+    let e = checkpoint_election().await;
     let flow = run_all(&e).await;
 
     // The receipt check: one code from the national session.
@@ -839,27 +820,14 @@ async fn cp4_receipts_print_evidence_and_the_audit_chain_all_verify() {
     let body = String::from_utf8_lossy(&body);
     assert!(body.contains("is in the published ballot list"), "{body}");
 
-    // The printed page: every published result, both fingerprints, binary hash.
+    // The printed page: every published result and the binary hash.
     let printed = get_operator(&e, &format!("/operator/elections/{}/print", e.election)).await;
     for name in ["Nat One", "Sec Two", "Vac Two"] {
         assert!(printed.contains(name), "printed page lacks {name}");
     }
-    let signing_fingerprint = election_core::audit::sha256_hex(&fixture_pub("signing.pub"));
-    assert!(printed.contains(&signing_fingerprint), "{printed}");
     assert!(printed.contains(BINARY_HASH), "{printed}");
 
-    // Every tallied session's evidence package verifies against the stored
-    // signing public key.
-    let signing_hex = e
-        .store()
-        .signing_public_key_hex(e.election)
-        .await
-        .unwrap()
-        .unwrap();
-    let verifying = ed25519_dalek::VerifyingKey::from_bytes(
-        &hex::decode(signing_hex).unwrap().try_into().unwrap(),
-    )
-    .unwrap();
+    // Every tallied session's evidence package holds the sealed Merkle root.
     for session in [
         flow.national_s1,
         flow.section_s1,
@@ -869,13 +837,12 @@ async fn cp4_receipts_print_evidence_and_the_audit_chain_all_verify() {
     ] {
         let tally = e.store().stored_tally(session).await.unwrap().unwrap();
         let evidence = evidence_format::Evidence::from_json(tally.package.as_slice()).unwrap();
-        let signature =
-            ed25519_dalek::Signature::from_slice(&hex::decode(&evidence.signature).unwrap())
-                .unwrap();
-        assert!(
-            ed25519_dalek::Verifier::verify(&verifying, &evidence.body.signing_bytes(), &signature)
-                .is_ok(),
-            "evidence of session {session} does not verify"
+        assert_eq!(evidence.check_shape(), Ok(()), "session {session}");
+        let sealed = e.store().recorded_sealed_root(session).await.unwrap();
+        assert_eq!(
+            Some(evidence.merkle_root),
+            sealed.map(|root| election_core::merkle::to_hex(&root)),
+            "session {session}"
         );
     }
 
@@ -906,7 +873,7 @@ async fn cp4_receipts_print_evidence_and_the_audit_chain_all_verify() {
 // CP6a. A tampered ballot fails R3 and blocks the tally.
 #[tokio::test]
 async fn cp6a_a_tampered_ballot_fails_r3_and_blocks_the_tally() {
-    let e = election_with_keys().await;
+    let e = checkpoint_election().await;
     let n0 = e.nominees_of(e.national)[0];
     let session = e.open(e.national, Stage::One).await;
     e.vote(0, session, Choice::Nominee(n0 as u32)).await;
@@ -951,7 +918,7 @@ async fn cp6a_a_tampered_ballot_fails_r3_and_blocks_the_tally() {
             ),
             &cookies,
             &csrf,
-            &format!("passphrase={PASSPHRASE}"),
+            "",
         )
         .await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -972,7 +939,7 @@ async fn cp6a_a_tampered_ballot_fails_r3_and_blocks_the_tally() {
 // CP6b. An out-of-scope participant blocks publish until acknowledged.
 #[tokio::test]
 async fn cp6b_an_out_of_scope_participant_blocks_publish_until_acknowledged() {
-    let e = election_with_keys().await;
+    let e = checkpoint_election().await;
     let s = |i: usize| e.nominees_of(e.section)[i];
     let session = e.open(e.section, Stage::One).await;
     // Four in-scope ballots; the out-of-scope one below makes five in all,
@@ -1073,41 +1040,4 @@ async fn cp6b_an_out_of_scope_participant_blocks_publish_until_acknowledged() {
     // The typed acknowledgement clears it and the publish goes through.
     e.acknowledge_r4(session, "reviewed the flagged participant")
         .await;
-}
-
-// CP6c. A wrong passphrase leaves exactly one `key_load_failed` entry and
-// no other trace.
-#[tokio::test]
-async fn cp6c_a_wrong_passphrase_leaves_exactly_one_audit_entry() {
-    let e = election_with_keys().await;
-    let n0 = e.nominees_of(e.national)[0];
-    let session = e.open(e.national, Stage::One).await;
-    e.vote(0, session, Choice::Nominee(n0 as u32)).await;
-    e.close(session).await;
-
-    let (cookies, csrf) = e.operator_login().await;
-    // The login wrote its own entry; count from after it.
-    let before = e.audit().await;
-    let response = e
-        .operator_post(
-            &format!(
-                "/operator/elections/{}/sessions/{session}/tally",
-                e.election
-            ),
-            &cookies,
-            &csrf,
-            "passphrase=wrong-invented-passphrase",
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    let after = e.audit().await;
-    let added: Vec<_> = after.iter().skip(before.len()).collect();
-    // The tally re-ran reconciliation first, then the key load failed:
-    // exactly one `key_load_failed` entry and nothing else.
-    assert_eq!(added.len(), 2, "expected exactly two new audit entries");
-    assert_eq!(added[0].action, "reconciliation");
-    assert_eq!(added[1].action, "key_load_failed");
-    assert!(added[1].detail.contains("purpose=tally"));
-    assert!(added[1].detail.contains(&format!("session={session}")));
-    assert!(e.store().stored_tally(session).await.unwrap().is_none());
 }

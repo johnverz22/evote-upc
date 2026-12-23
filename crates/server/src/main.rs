@@ -12,13 +12,6 @@ use store::Store;
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
-    if std::env::args().nth(1).as_deref() == Some("keygen") {
-        let output_dir = std::env::args()
-            .nth(2)
-            .map(PathBuf::from)
-            .context("usage: server keygen <output-dir>")?;
-        return keygen(&output_dir);
-    }
     let data_dir =
         PathBuf::from(std::env::var("EVOTE_DATA_DIR").unwrap_or_else(|_| "data".to_owned()));
     // Refuse to run on a damaged database or a tampered audit log. The error
@@ -32,7 +25,7 @@ async fn main() -> anyhow::Result<()> {
         None => {}
         Some("operator-init") => return operator_init(&store).await,
         Some(other) => {
-            anyhow::bail!("unknown command {other:?}; valid commands are operator-init and keygen")
+            anyhow::bail!("unknown command {other:?}; the only command is operator-init")
         }
     }
 
@@ -99,15 +92,7 @@ async fn main() -> anyhow::Result<()> {
 
     drive(controller.clone());
 
-    // The key stick's mount point. Only a path: no key is read until the
-    // operator types the passphrase for a tally (M7 decision 3).
-    let key_dir = std::env::var_os("EVOTE_KEY_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    let tally = server::tally::TallyConfig {
-        key_dir,
-        binary_hash,
-    };
+    let tally = server::tally::TallyConfig { binary_hash };
 
     axum::serve(
         listener,
@@ -196,42 +181,5 @@ async fn operator_init(store: &Store) -> anyhow::Result<()> {
         }
         Err(error) => return Err(error).context("cannot create the operator account"),
     }
-    Ok(())
-}
-
-/// The key passphrase, from `EVOTE_KEY_PASSPHRASE` when set (unattended runs)
-/// or two matching terminal prompts otherwise.
-fn key_passphrase() -> anyhow::Result<String> {
-    if let Ok(passphrase) = std::env::var("EVOTE_KEY_PASSPHRASE")
-        && !passphrase.is_empty()
-    {
-        anyhow::ensure!(
-            passphrase.chars().count() >= 12,
-            "passphrase must be at least 12 characters"
-        );
-        return Ok(passphrase);
-    }
-    let passphrase = rpassword::prompt_password("Key passphrase (at least 12 characters): ")?;
-    anyhow::ensure!(
-        passphrase.chars().count() >= 12,
-        "passphrase must be at least 12 characters"
-    );
-    let confirm = rpassword::prompt_password("Repeat the passphrase: ")?;
-    anyhow::ensure!(passphrase == confirm, "the two passphrases do not match");
-    Ok(passphrase)
-}
-
-/// Offline command that generates the Ed25519 signing key pair, encrypting the
-/// private key with a passphrase
-/// (docs/software-plan.md section 9.1).
-fn keygen(output_dir: &std::path::Path) -> anyhow::Result<()> {
-    let passphrase = key_passphrase()?;
-
-    let summary = server::keys::generate_and_write_keys(output_dir, &passphrase)?;
-    println!("Keys written to {}", output_dir.display());
-    println!(
-        "  Signing public key fingerprint:  {}",
-        summary.signing_fingerprint
-    );
     Ok(())
 }

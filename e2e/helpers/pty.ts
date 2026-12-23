@@ -149,21 +149,3 @@ export async function runOperatorInit(opts: {
   });
   return stdout;
 }
-
-export async function runKeygen(opts: {
-  binaryPath: string;
-  keyDir: string;
-  passphrase: string;
-}): Promise<string> {
-  const { stdout } = await runWithPty({
-    binaryPath: opts.binaryPath,
-    serverArgs: ['keygen', opts.keyDir],
-    env: {},
-    mountDirs: [opts.keyDir],
-    steps: [
-      { waitFor: 'Key passphrase', send: opts.passphrase },
-      { waitFor: 'Repeat the passphrase:', send: opts.passphrase },
-    ],
-  });
-  return stdout;
-}

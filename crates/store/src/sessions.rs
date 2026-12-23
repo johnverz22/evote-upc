@@ -53,8 +53,6 @@ pub struct EvidenceFacts {
     pub election_name: String,
     /// The public half of this session's ballot key (32 bytes).
     pub ballot_public_key: Vec<u8>,
-    /// The imported signing public key, 64 hex characters, if imported.
-    pub signing_public_key_hex: Option<String>,
     pub position_id: i64,
     pub position_title: String,
     pub session_id: i64,
@@ -83,9 +81,7 @@ pub struct TallyWrite {
     pub invalid: u64,
     /// The session's Merkle root, lowercase hex.
     pub merkle_root: String,
-    /// Ed25519 signature over the evidence body, raw 64 bytes.
-    pub signature: Vec<u8>,
-    /// The signed evidence package as exported JSON.
+    /// The evidence package as exported JSON.
     pub package: Vec<u8>,
 }
 
@@ -95,7 +91,6 @@ pub struct StoredTally {
     pub counts_json: String,
     pub invalid: u64,
     pub merkle_root: String,
-    pub signature: Vec<u8>,
     pub package: Vec<u8>,
     pub published: bool,
 }
@@ -247,8 +242,8 @@ pub enum PublishResult {
     Blocked(Box<PublishCheck>),
 }
 
-/// A signed top-3 approval to store (M7.4, decision 11). The signature and the
-/// signed JSON are made by the server; the store checks only that the
+/// A top-3 approval to store (M7.4, decision 11). The record JSON is made by
+/// the server; the store checks only that the
 /// transition is legal and that the list holds nominees of the position.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApprovalWrite {
@@ -258,10 +253,8 @@ pub struct ApprovalWrite {
     pub disqualifications: Vec<(i64, String)>,
     /// The reason for a third-place tie decision, when there was one.
     pub tie_break_reason: Option<String>,
-    /// The whole signed approval (`SignedApproval`) as JSON.
-    pub signed_json: String,
-    /// Ed25519 signature, raw 64 bytes.
-    pub signature: Vec<u8>,
+    /// The whole approval record (`evidence_format::Approval`) as JSON.
+    pub record_json: String,
 }
 
 impl ApprovalWrite {
@@ -273,8 +266,8 @@ impl ApprovalWrite {
     }
 }
 
-/// A signed stage 2 first-place tie decision to store (M7.4, decision 11).
-/// The server chose the winner through `Stage2Tally::resolve_tie` and signed
+/// A stage 2 first-place tie decision to store (M7.4, decision 11).
+/// The server chose the winner through `Stage2Tally::resolve_tie` and built
 /// the record; the store checks the transition and that the names are
 /// approved candidates.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -285,10 +278,8 @@ pub struct TieDecisionWrite {
     pub winner: i64,
     /// The typed reason, not empty.
     pub reason: String,
-    /// The whole signed decision (`SignedTieDecision`) as JSON.
-    pub signed_json: String,
-    /// Ed25519 signature, raw 64 bytes.
-    pub signature: Vec<u8>,
+    /// The whole decision record (`evidence_format::TieDecision`) as JSON.
+    pub record_json: String,
 }
 
 /// A stored tie decision.
@@ -296,16 +287,14 @@ pub struct TieDecisionWrite {
 pub struct StoredTieDecision {
     pub winner: i64,
     pub reason: String,
-    pub signed_json: String,
-    pub signature: Vec<u8>,
+    pub record_json: String,
 }
 
 /// A stored approval.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoredApproval {
     pub approved: Vec<i64>,
-    pub signed_json: String,
-    pub signature: Vec<u8>,
+    pub record_json: String,
 }
 
 /// One recorded vacancy: an elected position that was vacated and the
@@ -979,7 +968,7 @@ impl Store {
         Ok(PublishResult::Published)
     }
 
-    /// Stores the signed top-3 approval of a stage 1 session and moves its
+    /// Stores the top-3 approval of a stage 1 session and moves its
     /// position from `top3_review` to `s2_ready`, with one `top3_approved`
     /// audit entry that carries every disqualification reason (M7.4).
     ///
@@ -1009,25 +998,24 @@ impl Store {
     ///
     /// Fails on a database error or an unreadable stored list.
     pub async fn approval(&self, session_id: i64) -> Result<Option<StoredApproval>, StoreError> {
-        let row: Option<(String, Option<String>, Option<Vec<u8>>)> = sqlx::query_as(
-            "SELECT approved_list, reasons, signature FROM approvals
+        let row: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT approved_list, reasons FROM approvals
              WHERE position_session_id = ?",
         )
         .bind(session_id)
         .fetch_optional(&self.main_read)
         .await?;
-        let Some((list, signed, signature)) = row else {
+        let Some((list, record)) = row else {
             return Ok(None);
         };
         let approved = parse_id_list(&list)?;
         Ok(Some(StoredApproval {
             approved,
-            signed_json: signed.unwrap_or_default(),
-            signature: signature.unwrap_or_default(),
+            record_json: record.unwrap_or_default(),
         }))
     }
 
-    /// Stores the signed first-place tie decision of a closed stage 2 session
+    /// Stores the first-place tie decision of a closed stage 2 session
     /// in that session's `approvals` row (the approved list copied,
     /// `tie_decisions` and `reasons` set), with one `tie_decided` audit entry.
     /// The position stays `s2_closed`; publishing applies the winner.
@@ -1062,16 +1050,16 @@ impl Store {
         &self,
         session_id: i64,
     ) -> Result<Option<StoredTieDecision>, StoreError> {
-        type TieDecisionRow = (Option<String>, Option<String>, Option<Vec<u8>>);
+        type TieDecisionRow = (Option<String>, Option<String>);
         let row: Option<TieDecisionRow> = sqlx::query_as(
-            "SELECT a.tie_decisions, a.reasons, a.signature FROM approvals a
+            "SELECT a.tie_decisions, a.reasons FROM approvals a
              JOIN position_sessions s ON s.id = a.position_session_id
              WHERE a.position_session_id = ? AND s.stage = 2",
         )
         .bind(session_id)
         .fetch_optional(&self.main_read)
         .await?;
-        let Some((Some(recorded), signed, signature)) = row else {
+        let Some((Some(recorded), record)) = row else {
             return Ok(None);
         };
         let unreadable =
@@ -1083,13 +1071,12 @@ impl Store {
         Ok(Some(StoredTieDecision {
             winner: winner.parse().map_err(|_| unreadable())?,
             reason: reason.to_owned(),
-            signed_json: signed.unwrap_or_default(),
-            signature: signature.unwrap_or_default(),
+            record_json: record.unwrap_or_default(),
         }))
     }
 
     /// The approved stage 2 candidates of a position (M7.4): the list of the
-    /// latest unvoided stage 1 session that has a signed approval, in nominee
+    /// latest unvoided stage 1 session that has an approval, in nominee
     /// id order. `None` until such an approval exists.
     ///
     /// # Errors
@@ -1338,7 +1325,7 @@ impl Store {
 
     /// Reads what the evidence package of a closed session is built from.
     ///
-    /// Stage 2 candidates come from the signed top-3 approval; a stage 2
+    /// Stage 2 candidates come from the top-3 approval; a stage 2
     /// session without one is refused.
     ///
     /// # Errors
@@ -1408,7 +1395,7 @@ impl Store {
             .map(|n| (n.id, n.display_name))
             .collect::<Vec<_>>();
         if stage == Stage::Two && candidates.is_empty() {
-            return Err(bad("stage 2 evidence needs the signed top-3 approval"));
+            return Err(bad("stage 2 evidence needs the top-3 approval"));
         }
         let participation = u64::try_from(self.participation_count(session_id).await?)
             .map_err(|_| bad("negative participation count"))?;
@@ -1416,7 +1403,6 @@ impl Store {
             election_id,
             election_name,
             ballot_public_key,
-            signing_public_key_hex: self.signing_public_key_hex(election_id).await?,
             position_id,
             position_title,
             session_id,
@@ -1431,7 +1417,7 @@ impl Store {
         })
     }
 
-    /// Writes the tally, the signed evidence package and one `tally_computed`
+    /// Writes the tally, the evidence package and one `tally_computed`
     /// audit entry in one transaction. Write-once per session.
     ///
     /// # Errors
@@ -1449,23 +1435,22 @@ impl Store {
     }
 
     /// The stored tally of a session, if it was tallied. A repeat tally
-    /// request returns this and asks for no passphrase.
+    /// request returns this and counts nothing again.
     ///
     /// # Errors
     ///
     /// Fails if the database cannot be read.
     pub async fn stored_tally(&self, session_id: i64) -> Result<Option<StoredTally>, StoreError> {
-        // counts_json, invalid_count, merkle_root, signature, package, published_at
+        // counts_json, invalid_count, merkle_root, package, published_at
         type TallyRow = (
             String,
             i64,
             String,
-            Option<Vec<u8>>,
             Vec<u8>,
             Option<String>,
         );
         let row: Option<TallyRow> = sqlx::query_as(
-            "SELECT t.counts, t.invalid_count, t.merkle_root, t.signature, e.package,
+            "SELECT t.counts, t.invalid_count, t.merkle_root, e.package,
                         t.published_at
                  FROM tallies t
                  JOIN evidence_packages e ON e.position_session_id = t.position_session_id
@@ -1475,11 +1460,10 @@ impl Store {
         .fetch_optional(&self.main_read)
         .await?;
         Ok(row.map(
-            |(counts_json, invalid, merkle_root, signature, package, published_at)| StoredTally {
+            |(counts_json, invalid, merkle_root, package, published_at)| StoredTally {
                 counts_json,
                 invalid: u64::try_from(invalid).unwrap_or(0),
                 merkle_root,
-                signature: signature.unwrap_or_default(),
                 package,
                 published: published_at.is_some(),
             },

@@ -30,7 +30,7 @@ pub use sessions::{
     StoredTieDecision, TallyOverviewRow, TallyWrite, TieDecisionWrite, VacancyRecord,
 };
 pub use spool::{DiskSpool, SpoolBatch, SpoolFiles};
-use writer::{WriteOnceKey, WriterHandle};
+use writer::WriterHandle;
 
 /// File name of the main database inside the data directory.
 pub const MAIN_DB: &str = "main.db";
@@ -278,7 +278,6 @@ pub struct LaunchData {
     pub enrolled_voters: u64,
     /// Devices waiting for operator approval.
     pub pending_approvals: u64,
-    pub has_signing_key: bool,
     /// Positions in running order.
     pub positions: Vec<election_core::setup::PlanPosition>,
     /// Voters with an active device, with the attributes scope matching needs.
@@ -298,7 +297,6 @@ impl LaunchData {
             roll_voters: self.roll_voters,
             enrolled_voters: self.enrolled_voters,
             pending_approvals: self.pending_approvals,
-            has_signing_key: self.has_signing_key,
             startup_checks_ok,
         }
     }
@@ -550,7 +548,7 @@ impl Store {
     /// when it has not been set and the address is derived from the operator's
     /// own request instead.
     pub async fn voter_address(&self) -> Result<Option<String>, StoreError> {
-        self.write_once_setting(writer::VOTER_ADDRESS_KEY).await
+        self.setting_value(writer::VOTER_ADDRESS_KEY).await
     }
 
     /// Stores (or, when empty, clears) the operator-confirmed voter address.
@@ -1154,7 +1152,6 @@ impl Store {
         .bind(election_id)
         .fetch_one(&self.main_read)
         .await?;
-        let has_signing_key = self.signing_public_key_hex(election_id).await?.is_some();
 
         type PositionRow = (i64, String, i64, String, Option<i64>, Option<i64>, i64, i64);
         let position_rows: Vec<PositionRow> = sqlx::query_as(
@@ -1217,7 +1214,6 @@ impl Store {
             roll_voters: count(roll_voters),
             enrolled_voters: count(enrolled_voters),
             pending_approvals: count(pending_approvals),
-            has_signing_key,
             positions,
             enrolled_attributes,
             geography,
@@ -1645,33 +1641,6 @@ impl Store {
             .await
     }
 
-    /// Imports the Ed25519 signing public key (32 bytes) once per election,
-    /// while the election is in draft, registration or open. A repeat of the
-    /// same key is accepted; a different one is refused. Returns the SHA-256
-    /// fingerprint of the key, as `server keygen` prints it. The audit entry
-    /// holds the fingerprint only.
-    pub async fn import_signing_public_key(
-        &self,
-        election_id: i64,
-        public_key: &[u8],
-    ) -> Result<String, StoreError> {
-        if public_key.len() != 32 {
-            return Err(StoreError::InvalidReference(
-                "signing public key must be 32 bytes".into(),
-            ));
-        }
-        use std::fmt::Write as _;
-        let hex = public_key
-            .iter()
-            .fold(String::with_capacity(64), |mut out, byte| {
-                let _ = write!(out, "{byte:02x}");
-                out
-            });
-        self.writer
-            .import_write_once_key(election_id, WriteOnceKey::SigningPublicKey, &hex)
-            .await
-    }
-
     /// The public half of a session's ballot key, if the session exists.
     pub async fn ballot_public_key(&self, session_id: i64) -> Result<Option<Vec<u8>>, StoreError> {
         let row: Option<(Vec<u8>,)> = sqlx::query_as(
@@ -1698,16 +1667,7 @@ impl Store {
         Ok(row.map(|(key,)| Zeroizing::new(key)))
     }
 
-    /// The imported signing public key as 64 hex characters, if any.
-    pub async fn signing_public_key_hex(
-        &self,
-        election_id: i64,
-    ) -> Result<Option<String>, StoreError> {
-        self.write_once_setting(&format!("signing_public_key_{election_id}"))
-            .await
-    }
-
-    async fn write_once_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+    async fn setting_value(&self, key: &str) -> Result<Option<String>, StoreError> {
         let row: Option<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = ?")
             .bind(key)
             .fetch_optional(&self.main_read)

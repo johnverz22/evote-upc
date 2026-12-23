@@ -25,7 +25,6 @@ pub mod controller;
 pub mod enrollment;
 pub mod evidence;
 mod export_route;
-pub mod keys;
 pub mod limits;
 pub mod live;
 pub mod operator;
@@ -74,7 +73,6 @@ pub(crate) struct AppState {
     pub(crate) controller: SessionController,
     pub(crate) sse_slots: live::StreamSlots,
     pub(crate) tally: Arc<tally::TallyConfig>,
-    pub(crate) key_limiter: limits::SlidingWindowLimiter,
     pub(crate) receipt_check_limiter: limits::RequestLimiter,
 }
 
@@ -117,8 +115,8 @@ pub fn app_with_controller(controller: SessionController) -> Router {
     router(AppState::new(controller))
 }
 
-/// Like [`app_with_controller`], with the key directory and binary hash the
-/// tally action needs (M7.1). The running server uses this one.
+/// Like [`app_with_controller`], with the binary hash the tally action needs
+/// (M7.1). The running server uses this one.
 pub fn app_with_tally(controller: SessionController, config: tally::TallyConfig) -> Router {
     let mut state = AppState::new(controller);
     state.tally = Arc::new(config);
@@ -138,7 +136,6 @@ impl AppState {
             voter_sessions: VoterSessionStore::new(),
             sse_slots: live::StreamSlots::default(),
             tally: Arc::new(tally::TallyConfig::default()),
-            key_limiter: tally::passphrase_limiter(),
             receipt_check_limiter: limits::RequestLimiter::new(
                 limits::RECEIPT_CHECK_MAX,
                 limits::RECEIPT_CHECK_WINDOW,
@@ -315,10 +312,6 @@ fn router(state: AppState) -> Router {
         )
         .route("/operator/elections/{id}/open", post(open_election))
         .route("/operator/elections/{id}/close", post(close_election))
-        .route(
-            "/operator/elections/{id}/signing-key",
-            post(import_signing_key),
-        )
         .route(
             "/operator/elections/{id}/corrections",
             get(roll_route::corrections_page),
@@ -909,7 +902,6 @@ async fn open_election(
     } else {
         trimmed
     };
-    keys::auto_import_public_keys(&state.store, id, state.tally.key_dir.as_deref()).await;
     match state.store.open_election(id, reason).await {
         Ok(_) if form.setup.is_some() => {
             Redirect::to(&format!("/operator/elections/{id}/console")).into_response()
@@ -953,56 +945,6 @@ async fn reject_correction(
     {
         Ok(()) => Redirect::to(&next).into_response(),
         Err(error) => operator_error_response(error, &next),
-    }
-}
-
-#[derive(Deserialize)]
-struct ImportOnceKeyForm {
-    value: String,
-    setup: Option<String>,
-}
-
-/// Key forms on the launch step go back there.
-fn key_back(id: i64, setup: Option<&str>) -> String {
-    if setup.is_some() {
-        format!("/operator/elections/{id}/setup/launch")
-    } else {
-        "/operator/elections".to_owned()
-    }
-}
-
-fn key_imported_page(what: &str, fingerprint: &str, back: &str) -> Response {
-    let body = maud::html! {
-        (ui::alert(ui::Tone::Success, &format!("{what} imported.")))
-        (ui::definition_list(&[("Fingerprint", maud::html! { code { (fingerprint) } })]))
-        p { (ui::link_button("Back", back)) }
-    };
-    let shell = ui::Shell::new("Key imported", ui::Section::Elections);
-    ui::operator_shell(shell, body).into_response()
-}
-
-fn bad_key_response(error: &anyhow::Error, back: &str) -> Response {
-    operator_message_response(StatusCode::BAD_REQUEST, &error.to_string(), back)
-}
-
-/// Imports `signing.pub` once per election (M7 decision 6). Public material
-/// only; no private key ever reaches this route.
-async fn import_signing_key(
-    State(store): State<Store>,
-    Path(id): Path<i64>,
-    Form(form): Form<ImportOnceKeyForm>,
-) -> Response {
-    let key_bytes = match keys::parse_public_key_hex(form.value.trim()) {
-        Ok(k) => k,
-        Err(error) => return bad_key_response(&error, &key_back(id, form.setup.as_deref())),
-    };
-    match store.import_signing_public_key(id, &key_bytes).await {
-        Ok(fingerprint) => key_imported_page(
-            "Signing public key",
-            &fingerprint,
-            &key_back(id, form.setup.as_deref()),
-        ),
-        Err(error) => operator_error_response(error, &key_back(id, form.setup.as_deref())),
     }
 }
 
@@ -1054,7 +996,6 @@ fn store_error_status(error: &StoreError) -> StatusCode {
         | StoreError::SessionNotSuspended
         | StoreError::DuplicateNominee
         | StoreError::StageNamesLocked
-        | StoreError::KeyAlreadyImported
         | StoreError::ReferenceExists => StatusCode::CONFLICT,
         StoreError::PositionOutOfScope
         | StoreError::InvalidStageName(_)

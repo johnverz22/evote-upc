@@ -1,5 +1,4 @@
 import { test, expect } from '../../fixtures/test.js';
-import { DEFAULT_KEY_PASSPHRASE } from '../../fixtures/server.js';
 import { getCsrfToken, openElectionNow, seedElection } from '../../fixtures/operator.js';
 import { VoterPage } from '../../pages/voter.page.js';
 
@@ -72,7 +71,6 @@ test.describe('Live Watchable Demo', () => {
     await operatorPage.goto(
       `${server.baseUrl}/operator/elections/${seeded.electionId}/sessions/${sessionId}/tally`
     );
-    await operatorPage.locator('input[name="passphrase"]').fill(DEFAULT_KEY_PASSPHRASE);
     await operatorPage.getByRole('button', { name: 'Count the ballots' }).click();
     await operatorPage.waitForTimeout(pauseMs);
 

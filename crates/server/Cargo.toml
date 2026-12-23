@@ -6,12 +6,10 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-age.workspace = true
 anyhow.workspace = true
 argon2.workspace = true
 axum.workspace = true
 crypto_box.workspace = true
-ed25519-dalek.workspace = true
 election-core.workspace = true
 evidence-format.workspace = true
 futures-util.workspace = true
@@ -29,8 +27,6 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 web-assets.workspace = true
-x25519-dalek.workspace = true
-zeroize.workspace = true
 
 [dev-dependencies]
 sqlx.workspace = true

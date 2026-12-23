@@ -1,7 +1,7 @@
 //! The printed results page (`docs/implementation-tasks.md` M7.5-F).
 //!
-//! Operator only: the page carries the audit head and the two key
-//! fingerprints, so it is never public. [`render_print`] is pure — the store
+//! Operator only: the page carries the audit head and the binary hash, so it
+//! is never public. [`render_print`] is pure — the store
 //! gathers the facts, this file only renders them, escaped, with no script
 //! and no inline style.
 
@@ -54,7 +54,6 @@ pub struct PrintFacts {
     pub stage_names: election_core::setup::StageNames,
     pub positions: Vec<PrintPosition>,
     pub audit_head_hash: String,
-    pub signing_fingerprint: String,
     pub binary_hash: String,
 }
 
@@ -137,7 +136,6 @@ pub fn render_print(facts: &PrintFacts) -> String {
             }
             footer.print-footer {
                 p { "Audit head: " code { (shown(&facts.audit_head_hash)) } }
-                p { "Signing fingerprint: " code { (shown(&facts.signing_fingerprint)) } }
                 p { "Binary hash: " code { (shown(&facts.binary_hash)) } }
             }
         }
@@ -216,15 +214,6 @@ pub(crate) async fn print_page(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => return operator_error_response(error, &back),
     };
-    let signing_hex = match state.store.signing_public_key_hex(election_id).await {
-        Ok(hex) => hex,
-        Err(error) => return operator_error_response(error, &back),
-    };
-    let signing_fingerprint = signing_hex
-        .and_then(|hex| hex::decode(hex).ok())
-        .map_or_else(String::new, |bytes| {
-            election_core::audit::sha256_hex(&bytes)
-        });
     let stage_names = match state.store.stage_names(election_id).await {
         Ok(names) => names.unwrap_or_default(),
         Err(error) => return operator_error_response(error, &back),
@@ -234,7 +223,6 @@ pub(crate) async fn print_page(
         stage_names,
         positions: source.positions.iter().map(print_position).collect(),
         audit_head_hash: source.audit_head_hash,
-        signing_fingerprint,
         binary_hash: state.tally.binary_hash.clone(),
     };
     // A standalone page, not `web::page`: printing needs no script at all,
@@ -285,20 +273,18 @@ mod tests {
                 r5_notes: vec![],
             }],
             audit_head_hash: "aa".repeat(32),
-            signing_fingerprint: "cc".repeat(32),
             binary_hash: "dd".repeat(32),
         }
     }
 
     #[test]
-    fn the_footer_holds_the_audit_head_signing_fingerprint_and_binary_hash() {
+    fn the_footer_holds_the_audit_head_and_binary_hash() {
         let html = render_print(&facts());
-        for value in [&"aa".repeat(32), &"cc".repeat(32), &"dd".repeat(32)] {
+        for value in [&"aa".repeat(32), &"dd".repeat(32)] {
             assert!(html.contains(value), "{value}");
         }
         assert!(html.contains("Audit head"));
-        assert!(!html.contains("Election fingerprint"));
-        assert!(html.contains("Signing fingerprint"));
+        assert!(!html.contains("fingerprint"));
         assert!(html.contains("Binary hash"));
     }
 
@@ -388,19 +374,18 @@ mod tests {
     }
 
     #[test]
-    fn missing_fingerprints_show_as_not_recorded() {
+    fn missing_hashes_show_as_not_recorded() {
         let mut f = facts();
-        f.signing_fingerprint.clear();
         f.binary_hash.clear();
         f.audit_head_hash.clear();
         let html = render_print(&f);
-        assert_eq!(html.matches("(not recorded)").count(), 3);
+        assert_eq!(html.matches("(not recorded)").count(), 2);
     }
 
     // ---- through the router -------------------------------------------------
 
     #[tokio::test]
-    async fn the_print_page_needs_the_operator_and_shows_the_fingerprints() {
+    async fn the_print_page_needs_the_operator_and_shows_the_binary_hash() {
         use axum::{
             body::Body,
             http::{Request, StatusCode, header},
@@ -440,18 +425,8 @@ mod tests {
             .unwrap();
         let body = String::from_utf8_lossy(&body);
 
-        // The signing fingerprint comes from the stored public key; the binary
-        // hash is the one TallyConfig carries.
-        let signing_hex = voted
-            .store
-            .signing_public_key_hex(voted.election)
-            .await
-            .unwrap()
-            .unwrap();
-        let signing_fp = election_core::audit::sha256_hex(&hex::decode(signing_hex).unwrap());
-        for value in [signing_fp, "b1".repeat(32)] {
-            assert!(body.contains(&value), "missing {value}");
-        }
+        // The binary hash is the one TallyConfig carries.
+        assert!(body.contains(&"b1".repeat(32)), "{body}");
         // The position has no published tally yet.
         assert!(body.contains("Not published."));
         assert!(body.contains("/assets/print.css"));

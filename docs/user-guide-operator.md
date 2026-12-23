@@ -41,7 +41,7 @@ Review or edit the optional, advisory nominee requirements for each position: **
 ### Step 6: Launch
 1. **Stage names and duration:** Customize **Stage 1 name** (default `Nomination`) and **Stage 2 name** (default `Election`, `1–40` characters) and set **Duration of each stage (seconds)** (`10–3600`). Click **Save**. Stage names lock once voting opens.
 2. **Session plan:** Review the running order and **Registered so far** (`R`) per position. `R` counts only voters in the position's scope who have an active enrolled device when voting opens.
-3. **Keys:** Import `signing.pub`. Ballot keys need no action: the server makes one when each position starts and deletes its private half once the count is saved or the round is voided.
+3. **Keys:** Nothing to do. The server makes a ballot key when each position starts and deletes its private half once the count is saved or the round is voided.
 4. **Readiness:** Confirm the checklist is empty (each remaining item links directly to where it is fixed). Note that nominees are confirmed on the console before each position starts.
 5. Click **Open voting** once the checklist is clear. This closes enrollment, freezes `R` and the roll, and takes you to the **Console**.
 
@@ -58,8 +58,8 @@ Inside an open election, the election tab bar gives access to **Console**, **Pos
 ## 4. Reconciliation, Tally, and Publishing
 
 1. **Reconciliation:** After closing a session, open **Reconciliation** and click **Run again** to verify checks `r1` through `r4` pass.
-2. **Tally:** Open **Tally**, enter the key passphrase (wrong passphrases lock the form after 5 failed attempts), and click **Count the ballots**.
+2. **Tally:** On the server machine, open **Tally** and click **Count the ballots**.
    - Stage 1 elects a nominee outright when integer `3 * N >= 2 * R`.
    - If Stage 1 elects nobody, open **Top 3** to select the Stage 2 finalists (or **Tie** if tied) and start Stage 2 from the console.
 3. **Publish:** On the tally page, enter a **Reason** and click **Publish**. Published results appear immediately on `/results` and the projector screen `/display`.
-4. **Print & Audit:** Open the **Print** tab for a paper tally sheet with fingerprints, Merkle roots, and the audit head hash. Visit **Audit log** to confirm `Audit chain verified`.
+4. **Print & Audit:** Open the **Print** tab for a paper tally sheet with Merkle roots, the audit head hash, and the binary hash. Visit **Audit log** to confirm `Audit chain verified`.

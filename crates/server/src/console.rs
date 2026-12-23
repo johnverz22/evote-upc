@@ -220,10 +220,6 @@ fn session_panel(
                 } @else {
                     @if !tallied {
                         form.inline-tally method="post" action=(format!("{base}/sessions/{}/tally", session.id)) {
-                            div.field {
-                                label for="console-tally-passphrase" { "Signing key passphrase" }
-                                input #console-tally-passphrase type="password" name="passphrase" required autocomplete="off" hx-preserve="true";
-                            }
                             (ui::button("Count votes", ButtonKind::Primary))
                         }
                     } @else {

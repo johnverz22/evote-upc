@@ -1,30 +1,22 @@
-//! Building and signing the evidence package of one tallied session (M7.3,
-//! decisions 5, 7 and 11).
+//! Building the evidence package of one tallied session (M7.3, decisions 5
+//! and 11). The package is not signed (`docs/react-migration-plan.md`).
 //!
-//! Pure: it takes the facts read from the store, the counts from
-//! [`crate::tally::count_ballots`] and an Ed25519 signing key already held in
-//! memory, and returns a signed [`Evidence`]. It reads no file, opens no
-//! database and logs nothing. Loading and dropping the signing key is the
-//! caller's job (decision 3).
+//! Pure: it takes the facts read from the store and the counts from
+//! [`crate::tally::count_ballots`] and returns an [`Evidence`]. It reads no
+//! file, opens no database and logs nothing.
 //!
-//! Before it signs anything it re-checks what the tally relies on, so a
-//! package is never signed over a session that does not hold together: the
-//! ballots must hash to the root the `ballots_sealed` entry recorded, the
-//! audit chain must verify from genesis, and the signing key must be the one
-//! the operator imported.
+//! Before it builds anything it re-checks what the tally relies on, so a
+//! package is never made over a session that does not hold together: the
+//! ballots must hash to the root the `ballots_sealed` entry recorded and the
+//! audit chain must verify from genesis.
 
-use ed25519_dalek::{Signer, SigningKey};
 use election_core::{audit, merkle};
 use evidence_format::{
-    AuditEntry, AuditSlice, Candidate, Counts, Evidence, EvidenceBody, FORMAT_VERSION, ShapeError,
-    TallyRecord,
+    AuditEntry, AuditSlice, Candidate, Counts, Evidence, FORMAT_VERSION, ShapeError, TallyRecord,
 };
 use store::{EvidenceFacts, TallyWrite};
 
-use crate::keys::parse_public_key_hex;
-
-/// Why a package could not be built. None of these carries a key, a passphrase
-/// or a ballot.
+/// Why a package could not be built. None of these carries a key or a ballot.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum AssembleError {
     /// The close sequence never recorded the session's Merkle root.
@@ -39,24 +31,15 @@ pub enum AssembleError {
     /// The session has no 32-byte ballot public key.
     #[error("the ballot public key is not 32 bytes")]
     BallotKey,
-    /// No signing public key was imported for the election.
-    #[error("no signing public key was imported for this election")]
-    SigningKeyNotImported,
-    /// The imported signing key is not a valid key.
-    #[error("the imported signing public key is not valid")]
-    SigningKeyInvalid,
-    /// The signing key in memory is not the imported one.
-    #[error("the signing key does not match the imported public key")]
-    SigningKeyMismatch,
     /// A stored number does not fit the package.
     #[error("a stored number is out of range")]
     OutOfRange,
-    /// The finished body fails its own structure check.
+    /// The finished package fails its own structure check.
     #[error("the package fails its shape check: {0}")]
     Shape(ShapeError),
 }
 
-/// Builds and signs the package of one session.
+/// Builds the package of one session.
 ///
 /// `spool_uncommitted` is the number of spooled records not yet in
 /// `ballots.db` (zero for a session that passed R2). `binary_hash` is the
@@ -65,13 +48,12 @@ pub enum AssembleError {
 /// # Errors
 ///
 /// Returns the first thing that stops the package from being trustworthy; see
-/// [`AssembleError`]. Nothing is signed in that case.
+/// [`AssembleError`].
 pub fn assemble(
     facts: &EvidenceFacts,
     tally: TallyRecord,
     spool_uncommitted: u64,
     binary_hash: &str,
-    signing: &SigningKey,
 ) -> Result<Evidence, AssembleError> {
     // The ballots must be the ones sealed at close.
     let recorded = facts.recorded_root.ok_or(AssembleError::NotSealed)?;
@@ -87,16 +69,6 @@ pub fn assemble(
     audit::verify_chain(facts.audit.iter())
         .map_err(|error| AssembleError::AuditChain(format!("{error:?}")))?;
 
-    // The signing key must be the imported one.
-    let imported = facts
-        .signing_public_key_hex
-        .as_deref()
-        .ok_or(AssembleError::SigningKeyNotImported)?;
-    let imported = parse_public_key_hex(imported).map_err(|_| AssembleError::SigningKeyInvalid)?;
-    let verifying = signing.verifying_key();
-    if verifying.to_bytes() != imported {
-        return Err(AssembleError::SigningKeyMismatch);
-    }
     let ballot_key: [u8; 32] = facts
         .ballot_public_key
         .as_slice()
@@ -146,7 +118,7 @@ pub fn assemble(
         .collect::<Result<Vec<_>, AssembleError>>()?;
     let to_u64 = |value: i64| u64::try_from(value).map_err(|_| AssembleError::OutOfRange);
 
-    let body = EvidenceBody {
+    let package = Evidence {
         format_version: FORMAT_VERSION,
         election_id: to_u64(facts.election_id)?,
         election_name: facts.election_name.clone(),
@@ -170,25 +142,16 @@ pub fn assemble(
         audit: audit_slice,
         binary_hash: binary_hash.to_owned(),
         election_key_fingerprint: audit::sha256_hex(&ballot_key),
-        signing_key_fingerprint: audit::sha256_hex(&verifying.to_bytes()),
     };
-    body.check_shape().map_err(AssembleError::Shape)?;
-    let signature = hex::encode(signing.sign(&body.signing_bytes()).to_bytes());
-    let package = Evidence { body, signature };
     package.check_shape().map_err(AssembleError::Shape)?;
     Ok(package)
 }
 
-/// What the store writes for a built package: the counts row, the raw
-/// signature and the exported JSON (decision 18). Counts only, no ballot.
-///
-/// # Panics
-///
-/// Never for a package returned by [`assemble`]: its signature is 128 hex
-/// characters and its counts serialize.
+/// What the store writes for a built package: the counts row and the exported
+/// JSON (decision 18). Counts only, no ballot.
 #[must_use]
 pub fn tally_write(evidence: &Evidence) -> TallyWrite {
-    let tally = &evidence.body.tally;
+    let tally = &evidence.tally;
     // Every key is a number or one of two fixed words, so no escaping is
     // needed and no JSON library is pulled in for it.
     let mut counts = String::from("{");
@@ -204,8 +167,7 @@ pub fn tally_write(evidence: &Evidence) -> TallyWrite {
         votes_total: tally.votes.values().sum(),
         abstain: tally.abstain,
         invalid: tally.invalid,
-        merkle_root: evidence.body.merkle_root.clone(),
-        signature: hex::decode(&evidence.signature).expect("an assembled signature is hex"),
+        merkle_root: evidence.merkle_root.clone(),
         package: evidence.to_json(),
     }
 }
@@ -213,7 +175,6 @@ pub fn tally_write(evidence: &Evidence) -> TallyWrite {
 #[cfg(test)]
 mod tests {
     use crypto_box::{SecretKey, aead::OsRng};
-    use ed25519_dalek::{Signature, Verifier};
     use election_core::{
         audit::{AuditRecord, GENESIS_HASH, entry_hash},
         ballot::{self, Choice, PADDING_LEN},
@@ -229,10 +190,6 @@ mod tests {
 
     fn ballot_secret() -> SecretKey {
         SecretKey::from_bytes([42_u8; 32])
-    }
-
-    fn signing_key() -> SigningKey {
-        SigningKey::from_bytes(&[7_u8; 32])
     }
 
     fn sealed(choice: Choice, tag: u8) -> SealedBallot {
@@ -294,7 +251,6 @@ mod tests {
             election_id: 1,
             election_name: "Invented Election".to_owned(),
             ballot_public_key: ballot_secret().public_key().as_bytes().to_vec(),
-            signing_public_key_hex: Some(hex::encode(signing_key().verifying_key().to_bytes())),
             position_id: 4,
             position_title: "Youth President".to_owned(),
             session_id: SESSION,
@@ -319,52 +275,41 @@ mod tests {
     fn built() -> Evidence {
         let facts = facts();
         let tally = tally_of(&facts);
-        assemble(&facts, tally, 0, BINARY, &signing_key()).unwrap()
+        assemble(&facts, tally, 0, BINARY).unwrap()
     }
 
     #[test]
-    fn a_package_verifies_against_the_signing_key_and_holds_the_exact_counts() {
+    fn a_package_holds_the_exact_counts() {
         let package = built();
         package.check_shape().unwrap();
-        let signature = Signature::from_slice(&hex::decode(&package.signature).unwrap()).unwrap();
-        signing_key()
-            .verifying_key()
-            .verify(&package.body.signing_bytes(), &signature)
-            .unwrap();
-        let body = &package.body;
-        assert_eq!(body.tally.votes.get(&1), Some(&2));
-        assert_eq!(body.tally.votes.get(&2), Some(&0));
-        assert_eq!((body.tally.abstain, body.tally.invalid), (1, 1));
-        assert_eq!(body.counts.ballots, 4);
-        assert_eq!(body.counts.participation, 4);
-        assert_eq!(body.counts.receipts, 4);
-        assert_eq!(body.counts.spool, 0);
-        assert_eq!(body.stage, 1);
-        assert_eq!(body.registered_count, 10);
-        assert_eq!(body.binary_hash, BINARY);
-        assert_eq!(body.audit.entries.len(), 3);
-        assert_eq!(body.audit.first_prev_hash, GENESIS_HASH);
-        assert_eq!(body.audit.head_hash, body.audit.entries[2].hash);
+        assert_eq!(package.tally.votes.get(&1), Some(&2));
+        assert_eq!(package.tally.votes.get(&2), Some(&0));
+        assert_eq!((package.tally.abstain, package.tally.invalid), (1, 1));
+        assert_eq!(package.counts.ballots, 4);
+        assert_eq!(package.counts.participation, 4);
+        assert_eq!(package.counts.receipts, 4);
+        assert_eq!(package.counts.spool, 0);
+        assert_eq!(package.stage, 1);
+        assert_eq!(package.registered_count, 10);
+        assert_eq!(package.binary_hash, BINARY);
+        assert_eq!(package.audit.entries.len(), 3);
+        assert_eq!(package.audit.first_prev_hash, GENESIS_HASH);
+        assert_eq!(package.audit.head_hash, package.audit.entries[2].hash);
     }
 
     #[test]
     fn the_root_and_fingerprints_are_the_ones_other_code_computes() {
         let facts = facts();
-        let package = assemble(&facts, tally_of(&facts), 0, BINARY, &signing_key()).unwrap();
+        let package = assemble(&facts, tally_of(&facts), 0, BINARY).unwrap();
         assert_eq!(
-            package.body.merkle_root,
+            package.merkle_root,
             merkle::to_hex(&facts.recorded_root.unwrap())
         );
         assert_eq!(
-            package.body.election_key_fingerprint,
+            package.election_key_fingerprint,
             audit::sha256_hex(&facts.ballot_public_key)
         );
-        assert_eq!(
-            package.body.signing_key_fingerprint,
-            audit::sha256_hex(&signing_key().verifying_key().to_bytes())
-        );
         let hashes: Vec<_> = package
-            .body
             .ballots
             .iter()
             .map(|b| &b.inclusion_hash)
@@ -375,8 +320,8 @@ mod tests {
     #[test]
     fn the_same_inputs_give_byte_identical_packages() {
         let facts = facts();
-        let one = assemble(&facts, tally_of(&facts), 0, BINARY, &signing_key()).unwrap();
-        let two = assemble(&facts, tally_of(&facts), 0, BINARY, &signing_key()).unwrap();
+        let one = assemble(&facts, tally_of(&facts), 0, BINARY).unwrap();
+        let two = assemble(&facts, tally_of(&facts), 0, BINARY).unwrap();
         assert_eq!(one.to_json(), two.to_json());
         assert_eq!(Evidence::from_json(&one.to_json()).unwrap(), one);
     }
@@ -387,7 +332,7 @@ mod tests {
         facts.recorded_root = None;
         let tally = tally_of(&facts);
         assert_eq!(
-            assemble(&facts, tally, 0, BINARY, &signing_key()),
+            assemble(&facts, tally, 0, BINARY),
             Err(AssembleError::NotSealed)
         );
     }
@@ -407,7 +352,7 @@ mod tests {
 
         for case in [edited, deleted, extra] {
             assert_eq!(
-                assemble(&case, tally.clone(), 0, BINARY, &signing_key()),
+                assemble(&case, tally.clone(), 0, BINARY),
                 Err(AssembleError::RootMismatch)
             );
         }
@@ -419,32 +364,9 @@ mod tests {
         facts.audit[1].detail = "n=edited".to_owned();
         let tally = tally_of(&facts);
         assert!(matches!(
-            assemble(&facts, tally, 0, BINARY, &signing_key()),
+            assemble(&facts, tally, 0, BINARY),
             Err(AssembleError::AuditChain(_))
         ));
-    }
-
-    #[test]
-    fn the_wrong_or_missing_signing_key_is_refused() {
-        let facts = facts();
-        let tally = tally_of(&facts);
-        let other = SigningKey::from_bytes(&[8_u8; 32]);
-        assert_eq!(
-            assemble(&facts, tally.clone(), 0, BINARY, &other),
-            Err(AssembleError::SigningKeyMismatch)
-        );
-        let mut missing = facts.clone();
-        missing.signing_public_key_hex = None;
-        assert_eq!(
-            assemble(&missing, tally.clone(), 0, BINARY, &signing_key()),
-            Err(AssembleError::SigningKeyNotImported)
-        );
-        let mut garbage = facts;
-        garbage.signing_public_key_hex = Some("zz".to_owned());
-        assert_eq!(
-            assemble(&garbage, tally, 0, BINARY, &signing_key()),
-            Err(AssembleError::SigningKeyInvalid)
-        );
     }
 
     #[test]
@@ -452,19 +374,19 @@ mod tests {
         let facts = facts();
         let tally = tally_of(&facts);
         assert_eq!(
-            assemble(&facts, tally.clone(), 0, "not-hex", &signing_key()),
+            assemble(&facts, tally.clone(), 0, "not-hex"),
             Err(AssembleError::Shape(ShapeError::BadHex("binary_hash")))
         );
         let mut short = tally;
         short.abstain += 1;
         assert_eq!(
-            assemble(&facts, short, 0, BINARY, &signing_key()),
+            assemble(&facts, short, 0, BINARY),
             Err(AssembleError::Shape(ShapeError::TallyDoesNotAddUp))
         );
     }
 
     #[test]
-    fn the_store_write_carries_counts_the_raw_signature_and_the_package() {
+    fn the_store_write_carries_counts_and_the_package() {
         let package = built();
         let write = tally_write(&package);
         assert_eq!(
@@ -472,18 +394,15 @@ mod tests {
             r#"{"1":2,"2":0,"abstain":1,"invalid":1}"#
         );
         assert_eq!((write.votes_total, write.abstain, write.invalid), (2, 1, 1));
-        assert_eq!(write.merkle_root, package.body.merkle_root);
-        assert_eq!(write.signature.len(), 64);
-        assert_eq!(hex::encode(&write.signature), package.signature);
+        assert_eq!(write.merkle_root, package.merkle_root);
         assert_eq!(write.package, package.to_json());
     }
 
     #[test]
     fn the_package_text_holds_no_plaintext_choice_or_secret_key() {
         let json = String::from_utf8(built().to_json()).unwrap();
-        // The ballot secret and the signing secret are never in the text.
+        // The ballot secret is never in the text.
         assert!(!json.contains(&hex::encode([42_u8; 32])));
-        assert!(!json.contains(&hex::encode([7_u8; 32])));
         // A decoded ballot would show the session id and padding in clear; the
         // padding bytes of the test ballots (0x01..0x03) never appear as a run.
         assert!(!json.contains(&hex::encode([1_u8; 16])));

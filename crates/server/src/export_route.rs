@@ -37,7 +37,7 @@ fn not_found() -> Response {
 }
 
 /// `GET /operator/elections/{id}/sessions/{session_id}/evidence.json`: the
-/// stored signed package, byte for byte. 404 unless the session is tallied
+/// stored package, byte for byte. 404 unless the session is tallied
 /// and belongs to the election.
 pub(crate) async fn evidence_json(
     State(state): State<AppState>,
@@ -124,7 +124,6 @@ mod tests {
         body::Body,
         http::{Request, StatusCode, header},
     };
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
     use election_core::ballot::Choice;
     use evidence_format::Evidence;
     use tower::ServiceExt;
@@ -147,9 +146,7 @@ mod tests {
                 ))))
                 .header(header::COOKIE, &cookies)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!(
-                    "csrf={csrf}&passphrase=test-invented-passphrase"
-                )))
+                .body(Body::from(format!("csrf={csrf}")))
                 .unwrap(),
             )
             .await
@@ -217,23 +214,12 @@ mod tests {
         );
         // Byte for byte the stored package.
         assert_eq!(body.as_bytes(), stored.package.as_slice());
-        // It verifies against the fixture signing public key.
+        // It holds the ballot hashes and the sealed Merkle root, unsigned.
         let evidence = Evidence::from_json(stored.package.as_slice()).unwrap();
-        let signing_hex = voted
-            .store
-            .signing_public_key_hex(voted.election)
-            .await
-            .unwrap()
-            .unwrap();
-        let verifying =
-            VerifyingKey::from_bytes(&hex::decode(signing_hex).unwrap().try_into().unwrap())
-                .unwrap();
-        let signature = Signature::from_slice(&hex::decode(&evidence.signature).unwrap()).unwrap();
-        assert!(
-            verifying
-                .verify(&evidence.body.signing_bytes(), &signature)
-                .is_ok()
-        );
+        assert_eq!(evidence.check_shape(), Ok(()));
+        assert_eq!(evidence.ballots.len(), 1);
+        assert_eq!(evidence.merkle_root, stored.merkle_root);
+        assert!(!body.contains("signature"));
         // Exactly one export entry was added.
         let after = voted.store.audit_entries().await.unwrap();
         assert_eq!(after.len(), before + 1);

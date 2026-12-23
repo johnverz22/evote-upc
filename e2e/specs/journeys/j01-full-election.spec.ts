@@ -1,5 +1,4 @@
 import { test, expect } from '../../fixtures/test.js';
-import { DEFAULT_KEY_PASSPHRASE } from '../../fixtures/server.js';
 import { getCsrfToken, openElectionNow, seedElection } from '../../fixtures/operator.js';
 import { VoterPage } from '../../pages/voter.page.js';
 import { assertSecrecyInvariants } from '../../helpers/secrecy.js';
@@ -81,12 +80,6 @@ test.describe('Golden journey J-01 @p0', () => {
     await operatorPage.goto(
       `${server.baseUrl}/operator/elections/${seeded.electionId}/sessions/${sessionId}/tally`
     );
-    await operatorPage.locator('input[name="passphrase"]').fill('wrong-passphrase-1234');
-    await operatorPage.getByRole('button', { name: 'Count the ballots' }).click();
-    await expect(operatorPage.locator('body')).toContainText(/passphrase|incorrect|wrong|failed/i);
-    await operatorPage.getByRole('link', { name: 'Back' }).click();
-
-    await operatorPage.locator('input[name="passphrase"]').fill(DEFAULT_KEY_PASSPHRASE);
     await operatorPage.getByRole('button', { name: 'Count the ballots' }).click();
 
     // VO-34: Public results & display show the auto-released result with 17, 5, 3 votes

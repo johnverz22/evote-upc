@@ -34,7 +34,7 @@ The spec covers the voting process, stage rules, data model, and the controls fo
 
 ## 2. Roles
 
-One person, the Operator, holds every duty: setup, the roll, session control, approvals and result release. This is a recorded exception to the usual separation of duties. Keys stay on the Operator's USB stick, sensitive decisions need reasons and audit entries, and routine actions are audited with fixed wording.
+One person, the Operator, holds every duty: setup, the roll, session control, approvals and result release. This is a recorded exception to the usual separation of duties. The Operator holds no keys, sensitive decisions need reasons and audit entries, and routine actions are audited with fixed wording.
 
 | Role | Count | Can | Cannot |
 | --- | --- | --- | --- |
@@ -88,7 +88,7 @@ A position is created in Draft and becomes Ready when the Operator finalizes its
 
 - If candidates tie for 3rd place, the Operator chooses who advances.
 - The Operator approves the final list. The Operator may disqualify a candidate with a written reason, and then chooses a replacement from the next rank.
-- The approved list is signed and frozen, and every decision is audited.
+- The approved list is frozen, and every decision is audited.
 - With fewer than 3 nominees, all advance.
 
 **Stage 2 (election).** Voters in the position's scope choose one of the approved candidates or abstain. The candidate with the most votes wins. A tie for first place is decided by the Operator and recorded with a reason. If every ballot abstains, the Operator voids and re-runs the session.
@@ -97,7 +97,7 @@ A position is created in Draft and becomes Ready when the Operator finalizes its
 
 **Vacancy.** During an open election the Operator can vacate an elected position, with a reason and a fresh TOTP code. The original result is kept and marked vacated. A new position linked to it is created in Ready with the same scope and rules, and is voted on like any other. The previous holder is excluded from its nominees unless the Operator allows them. A position can be vacated more than once.
 
-**Results.** Choices stay hidden during voting, and the Operator sees turnout only. When a session closes and passes R1-R3 reconciliation, the tally is counted and released automatically. R4 flags require a reasoned acknowledgement, and a stage-two tie requires a signed reasoned decision. The result then shows on the Operator screen and the venue display page, and is printed after the event.
+**Results.** Choices stay hidden during voting, and the Operator sees turnout only. When a session closes and passes R1-R3 reconciliation, the tally is counted and released automatically. R4 flags require a reasoned acknowledgement, and a stage-two tie requires a reasoned decision. The result then shows on the Operator screen and the venue display page, and is printed after the event.
 
 ## 5. Voter journey
 
@@ -161,7 +161,7 @@ The system never stores a link between a voter and their ballot, and nothing sto
 
 - **Sealed in the browser.** The browser seals the choice to the session's ballot public key (a sealed box) before it leaves the phone, using a vendored JavaScript library that does not need WebCrypto, so it works over plain HTTP. The server never sees a choice in the clear. The sealed payload holds the session ID, the choice and random padding to a fixed size. The ephemeral key is discarded, so the voter cannot later prove their choice.
 - **Validation at tally.** The server checks only size and format on submit. Payloads that decrypt to an unknown session or nominee are reported as invalid ballots and excluded from the valid count.
-- **Keys.** The server makes one ballot key per position session and deletes its private half in the transaction that saves the count or voids the round. Until then, a person with the server's files could open that session's ballots. The Ed25519 signing key is still held by the Operator on a USB stick (until migration task T1.4).
+- **Keys.** The server makes one ballot key per position session and deletes its private half in the transaction that saves the count or voids the round. Until then, a person with the server's files could open that session's ballots.
 - **Separate stores.** Participation lives in `main.db` and ballots in `ballots.db`, two files that never reference each other. A ballot row has a random ID (primary key of a table without rowid), the session ID, the sealed payload and the inclusion hash. It has no timestamp, no sequence number and no voter ID. Participation rows carry no timestamp either.
 - **Decoupled writes.** The writer first appends the sealed ballot to a durable (fsync) spool, then commits the participation row. A batch writer then moves spooled ballots into `ballots.db` in shuffled order, once at least 20 are waiting and always at close. The spool is deleted after commit, and the write-ahead logs are checkpointed at close.
 - **Mixing at close.** The ballot list is sorted by ballot hash, which removes insertion order before decryption, hashing and publication.
@@ -171,19 +171,18 @@ The system never stores a link between a voter and their ballot, and nothing sto
 
 ## 9. Record integrity and evidence
 
-Every session ends with a signed evidence package, and the audit log is hash-chained, so a changed or missing record shows up at the next check.
+Every session ends with an unsigned evidence package, and the audit log is hash-chained, so a changed or missing record shows up at the next check.
 
 - **Append-only.** SQLite has no per-table roles, so triggers reject UPDATE and DELETE on participation, ballots and the audit log, and the application never issues them. Voiding a session is a new record, not an edit.
-- **Hash-chained audit log.** Every administrative and system event (sign-in, role action, session open and close, approval, tie decision, tally) is stored with the hash of the previous entry. The Operator signs checkpoints.
+- **Hash-chained audit log.** Every administrative and system event (sign-in, role action, session open and close, approval, tie decision, tally) is stored with the hash of the previous entry.
 - **Evidence package per session**, generated at close:
   - sorted ballot hashes and their Merkle root,
   - participation, ballot, spool and receipt counts,
   - the decrypted anonymous tally, with the invalid-ballot count,
   - the roll hash, the position's registered-voter count (R) and the approved candidate list,
-  - the audit log slice with its chain hash,
-  - the Operator's Ed25519 signature over all of the above.
-- **Printed results.** After the event the Operator prints, per position, the tally of each stage, the winner, the Merkle root, the audit chain head hash and the Operator key fingerprint. The evidence packages stay on encrypted removable media until the organization is satisfied, then the Operator destroys the data.
-- **Independent verifier (optional add-on).** A small standalone program that recomputes the Merkle root, checks the hash chain and signatures, and recounts the tally on a separate computer with no network. It shares only the evidence file format with the server and should be written separately from it. The first release does not depend on it.
+  - the audit log slice with its chain hash.
+- **Printed results.** After the event the Operator prints, per position, the tally of each stage, the winner, the Merkle root, the audit chain head hash and the binary hash. The evidence packages stay on encrypted removable media until the organization is satisfied, then the Operator destroys the data.
+- **Independent verifier (optional add-on).** A small standalone program that recomputes the Merkle root, checks the hash chain, and recounts the tally on a separate computer with no network. It shares only the evidence file format with the server and should be written separately from it. The first release does not depend on it.
 - **Time.** Session deadlines run on the server's monotonic clock, so a wall-clock change cannot shorten or extend a session. At each start the Operator confirms the wall-clock time. It must not be earlier than the last audit entry, or no session can open. A clock jump while running is logged.
 
 ## 10. Recovery and reconciliation
@@ -224,8 +223,8 @@ Eighteen tables live in `main.db` and one in `ballots.db`. A durable spool file 
 | `devices` | main | id, election\_id, voter\_id, token\_hash, pin\_hash, failed\_attempts, locked\_at, enrolled\_at, status (active, pending\_approval, revoked), revoked\_reason |
 | `position_sessions` | main | id, position\_id, stage, opened\_at, deadline, closed\_at, duration\_seconds, extended\_seconds, voided\_at, void\_reason |
 | `participation` | main | voter\_id, position\_session\_id. UNIQUE(voter\_id, position\_session\_id). No timestamp |
-| `approvals` | main | position\_session\_id, approved\_list, tie\_decisions, reasons, signature |
-| `tallies` | main | position\_session\_id, counts, invalid\_count, merkle\_root, signature, published\_at |
+| `approvals` | main | position\_session\_id, approved\_list, tie\_decisions, reasons |
+| `tallies` | main | position\_session\_id, counts, invalid\_count, merkle\_root, published\_at |
 | `audit_log` | main | id, at, actor, action, detail, prev\_hash, hash. No per-voter voting events |
 | `operator` | main | id, username, password\_hash, totp\_secret |
 | `settings` | main | key, value |
@@ -260,7 +259,6 @@ The stack is one Rust binary over SQLite on a small server, serving server-rende
 | Database | `sqlx` with SQLite. Compile-time checked queries need the database at build time, or saved query data from `cargo sqlx prepare` |
 | Pages | `askama` or `maud` templates with `htmx` |
 | Opening sealed ballots at tally | `crypto_box` (RustCrypto) |
-| Signatures | `ed25519-dalek` |
 | Hashes | `sha2` or `blake3` |
 | PIN hashing | `argon2` |
 | Rate limiting, timeouts, compression | `tower-http`, `tower-governor` |

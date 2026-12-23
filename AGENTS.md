@@ -47,7 +47,7 @@ Read the relevant sections before changing behavior. If the documents are unclea
 - Only one position session is open at a time. Deadlines use the server's monotonic clock.
 - Sensitive operator actions need a typed reason and an audit entry. Fresh TOTP is deferred (plan section 2): operators sign in with username and password only, and `require_reason` is the one place a step-up check would be added back.
 - One ballot key per position session, made by the server, its private half deleted in the same transaction that saves the count or voids the round. Never log or export it. Never commit a key.
-- Target (task T1.4): no signing keys, operator key import or passphrase.
+- Nothing is signed: no signing keys, operator key import or passphrase. The evidence export keeps ballot hashes and the Merkle root.
 - The operator's receipt check says only whether a ballot was counted, never the choice, and logs nothing about it.
 - Use established crates for all cryptography. Write none by hand.
 - The system must work fully offline.

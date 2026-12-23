@@ -4,37 +4,27 @@
 //! operator proposes the list that advances. `election-core`
 //! (`Stage1Tally::top3_proposal` and `Top3Proposal::finalize`) decides what is
 //! a legal list; this file collects the operator's choice, runs those two
-//! calls, signs the result with the signing key and hands it to the store. Only
-//! the signing key is loaded, on one blocking thread, and dropped at once; the
-//! passphrase never leaves a `Zeroizing` buffer. The page is loopback only for
-//! the same reason as the tally page.
+//! calls and hands the result to the store. The page is loopback only for the
+//! same reason as the tally page.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path as FsPath, PathBuf};
-use std::time::{Duration, Instant};
 
 use axum::{
     Form,
     extract::{Path, State},
-    http::{StatusCode, header},
+    http::StatusCode,
     response::{IntoResponse, Redirect, Response},
 };
-use ed25519_dalek::Signer;
 use election_core::domain::NomineeId;
 use election_core::rules::{Stage1Tally, TallyError, Top3Error, Top3Review};
 use election_core::session::Stage;
-use evidence_format::{ApprovalBody, Candidate, Disqualification, SignedApproval};
+use evidence_format::{Approval, Candidate, Disqualification};
 use maud::{Markup, html};
 use store::{ApprovalWrite, Store, StoreError};
-use zeroize::Zeroizing;
 
-use crate::keys::{KeyLoadError, load_signing_key, parse_public_key_hex};
-use crate::limits::SlidingWindowLimiter;
 use crate::publish::parse_counts;
 use crate::tally_route::LoopbackPeer;
 use crate::{AppState, operator_error_response, operator_message_response, ui};
-
-pub(crate) const PASSPHRASE_LIMIT_KEY: &str = "key-passphrase";
 
 /// What the operator chose on the form.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -73,7 +63,7 @@ pub fn parse_selection(form: &HashMap<String, String>) -> Selection {
     selection
 }
 
-/// Why an approval did not happen. None of these carries a passphrase or key.
+/// Why an approval did not happen.
 #[derive(Debug, thiserror::Error)]
 pub enum ApproveError {
     #[error("{0}")]
@@ -84,33 +74,12 @@ pub enum ApproveError {
     Rule(#[from] TallyError),
     #[error(transparent)]
     Top3(#[from] Top3Error),
-    #[error("too many failed passphrase attempts; try again later")]
-    Locked(Duration),
-    #[error(transparent)]
-    Key(#[from] KeyLoadError),
-    #[error("no signing public key was imported for this election")]
-    SigningKeyNotImported,
-    #[error("the signing key on the stick does not match the one imported for this election")]
-    SigningKeyMismatch,
-    #[error("the approval task did not finish")]
-    TaskFailed,
     #[error(transparent)]
     Store(StoreError),
 }
 
-impl ApproveError {
-    pub(crate) fn key_refusal_reason(&self) -> Option<&'static str> {
-        match self {
-            Self::Key(error) => Some(error.reason()),
-            Self::SigningKeyMismatch => Some("signing_key_mismatch"),
-            Self::SigningKeyNotImported => Some("signing_key_not_imported"),
-            _ => None,
-        }
-    }
-}
-
-/// Runs the two `election-core` calls over the stored counts: no key, no
-/// store, nothing written.
+/// Runs the two `election-core` calls over the stored counts: no store,
+/// nothing written.
 ///
 /// # Errors
 ///
@@ -142,59 +111,28 @@ pub fn review_of(
     )?)
 }
 
-/// What the signature covers besides the review.
+/// What the approval record holds besides the review.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApprovalFacts {
     pub position_id: i64,
     pub session_id: i64,
     /// `(nominee id, display name)` of the position's nominees.
     pub names: Vec<(i64, String)>,
-    /// The imported signing public key, 64 hex characters.
-    pub imported_signing_key_hex: Option<String>,
 }
 
 pub(crate) fn id_i64(id: NomineeId) -> Result<i64, ApproveError> {
     i64::try_from(id.0).map_err(|_| ApproveError::BadTally("nominee id out of range".into()))
 }
 
-/// Loads the signing key from the stick and checks it is the one imported for
-/// the election. Nothing is signed here; a mismatch drops the key.
+/// Builds the record of an approval and what the store writes for it.
 ///
 /// # Errors
 ///
-/// A key that cannot be loaded, no imported key, or a different key.
-pub(crate) fn load_imported_signing_key(
-    imported_hex: Option<&str>,
-    key_dir: &FsPath,
-    passphrase: &str,
-) -> Result<ed25519_dalek::SigningKey, ApproveError> {
-    let signing = load_signing_key(key_dir, passphrase)?;
-    let imported = imported_hex.ok_or(ApproveError::SigningKeyNotImported)?;
-    let imported =
-        parse_public_key_hex(imported).map_err(|_| ApproveError::SigningKeyNotImported)?;
-    if signing.verifying_key().to_bytes() != imported {
-        return Err(ApproveError::SigningKeyMismatch);
-    }
-    Ok(signing)
-}
-
-/// Loads the signing key, checks it is the imported one, signs the approval
-/// and drops the key. Synchronous on purpose, like the tally.
-///
-/// # Errors
-///
-/// A key that cannot be loaded or is not the imported one.
+/// A listed nominee has no name, or a number is out of range.
 pub fn compute_approval(
     facts: &ApprovalFacts,
     review: &Top3Review,
-    key_dir: &FsPath,
-    passphrase: &str,
 ) -> Result<ApprovalWrite, ApproveError> {
-    let signing = load_imported_signing_key(
-        facts.imported_signing_key_hex.as_deref(),
-        key_dir,
-        passphrase,
-    )?;
     let name_of = |id: NomineeId| -> Result<Candidate, ApproveError> {
         let wanted = id_i64(id)?;
         facts
@@ -212,7 +150,7 @@ pub fn compute_approval(
         .iter()
         .map(|id| name_of(*id))
         .collect::<Result<Vec<_>, _>>()?;
-    let body = ApprovalBody {
+    let record = Approval {
         format_version: evidence_format::FORMAT_VERSION,
         position_id: u64::try_from(facts.position_id)
             .map_err(|_| ApproveError::BadTally("position id out of range".into()))?,
@@ -229,13 +167,7 @@ pub fn compute_approval(
             .collect(),
         tie_break_reason: review.tie_break_reason().map(str::to_owned),
     };
-    let signature = signing.sign(&body.signing_bytes());
-    drop(signing);
-    let signed = SignedApproval {
-        body,
-        signature: hex::encode(signature.to_bytes()),
-    };
-    let signed_json = serde_json::to_string(&signed)
+    let record_json = serde_json::to_string(&record)
         .map_err(|_| ApproveError::BadTally("the approval could not be encoded".into()))?;
     Ok(ApprovalWrite {
         approved: review
@@ -249,8 +181,7 @@ pub fn compute_approval(
             .map(|(id, reason)| Ok((id_i64(*id)?, reason.clone())))
             .collect::<Result<_, ApproveError>>()?,
         tie_break_reason: review.tie_break_reason().map(str::to_owned),
-        signed_json,
-        signature: signature.to_bytes().to_vec(),
+        record_json,
     })
 }
 
@@ -258,13 +189,9 @@ pub fn compute_approval(
 ///
 /// # Errors
 ///
-/// See [`ApproveError`]. On any error nothing was stored; an invalid list is
-/// refused before the key is loaded, so it costs no passphrase attempt.
+/// See [`ApproveError`]. On any error nothing was stored.
 pub async fn run_approval(
     store: &Store,
-    limiter: &SlidingWindowLimiter,
-    key_dir: PathBuf,
-    passphrase: Zeroizing<String>,
     session_id: i64,
     selection: &Selection,
 ) -> Result<(), ApproveError> {
@@ -307,39 +234,9 @@ pub async fn run_approval(
         position_id: facts.position_id,
         session_id,
         names,
-        imported_signing_key_hex: store
-            .signing_public_key_hex(facts.election_id)
-            .await
-            .map_err(ApproveError::Store)?,
     };
 
-    limiter
-        .check_at(PASSPHRASE_LIMIT_KEY, Instant::now())
-        .map_err(ApproveError::Locked)?;
-    let computed = tokio::task::spawn_blocking(move || {
-        compute_approval(&approval_facts, &review, &key_dir, &passphrase)
-    })
-    .await
-    .map_err(|_| ApproveError::TaskFailed)?;
-    let write = match computed {
-        Ok(write) => write,
-        Err(error) => {
-            if matches!(error, ApproveError::Key(KeyLoadError::Decrypt)) {
-                limiter.record_failure_at(PASSPHRASE_LIMIT_KEY, Instant::now());
-            }
-            if let Some(reason) = error.key_refusal_reason() {
-                store
-                    .append_audit(
-                        "operator",
-                        "key_load_failed",
-                        &format!("purpose=top3; session={session_id}; reason={reason}"),
-                    )
-                    .await
-                    .map_err(ApproveError::Store)?;
-            }
-            return Err(error);
-        }
-    };
+    let write = compute_approval(&approval_facts, &review)?;
     store
         .approve_top3(session_id, write)
         .await
@@ -496,18 +393,10 @@ pub(crate) async fn page(
                     name: "tie_reason",
                     ..ui::Field::default()
                 }))
-                (ui::field(ui::Field {
-                    label: "Key passphrase",
-                    name: "passphrase",
-                    kind: "password",
-                    autocomplete: Some("off"),
-                    required: true,
-                    ..ui::Field::default()
-                }))
                 div.actions {
                     (ui::link_button("Cancel", &console))
                     " "
-                    (ui::button("Approve and sign", ui::ButtonKind::Primary))
+                    (ui::button("Approve", ui::ButtonKind::Primary))
                 }
             }
         },
@@ -523,9 +412,8 @@ pub(crate) async fn submit(
     _peer: LoopbackPeer,
     State(state): State<AppState>,
     Path((election_id, session_id)): Path<(i64, i64)>,
-    Form(mut form): Form<HashMap<String, String>>,
+    Form(form): Form<HashMap<String, String>>,
 ) -> Response {
-    let passphrase = Zeroizing::new(form.remove("passphrase").unwrap_or_default());
     let back = href(election_id, session_id);
     let console = console_href(election_id);
     match state.store.session_election_id(session_id).await {
@@ -533,46 +421,10 @@ pub(crate) async fn submit(
         Ok(_) => return refusal(StatusCode::NOT_FOUND, "Not found.", &console),
         Err(error) => return operator_error_response(error, &console),
     }
-    if passphrase.is_empty() {
-        return refusal(StatusCode::BAD_REQUEST, "Type the key passphrase.", &back);
-    }
-    let Some(key_dir) = state.tally.key_dir.clone() else {
-        return refusal(
-            StatusCode::CONFLICT,
-            "The server was started without EVOTE_KEY_DIR, so no key stick is mounted.",
-            &back,
-        );
-    };
     let selection = parse_selection(&form);
-    match run_approval(
-        &state.store,
-        &state.key_limiter,
-        key_dir,
-        passphrase,
-        session_id,
-        &selection,
-    )
-    .await
-    {
+    match run_approval(&state.store, session_id, &selection).await {
         Ok(()) => Redirect::to(&console).into_response(),
         Err(ApproveError::Store(error)) => operator_error_response(error, &console),
-        Err(ApproveError::Locked(wait)) => {
-            let mut response = refusal(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Too many failed passphrase attempts; try again later.",
-                &back,
-            );
-            if let Ok(value) = wait.as_secs().saturating_add(1).to_string().parse() {
-                response.headers_mut().insert(header::RETRY_AFTER, value);
-            }
-            response
-        }
-        Err(error @ ApproveError::Key(KeyLoadError::Decrypt)) => {
-            refusal(StatusCode::FORBIDDEN, &error.to_string(), &back)
-        }
-        Err(error @ ApproveError::TaskFailed) => {
-            refusal(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string(), &back)
-        }
         Err(error @ (ApproveError::Rule(_) | ApproveError::Top3(_))) => {
             refusal(StatusCode::BAD_REQUEST, &error.to_string(), &back)
         }
@@ -582,24 +434,7 @@ pub(crate) async fn submit(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-
     use super::*;
-
-    const PASSPHRASE: &str = "test-invented-passphrase";
-
-    fn key_dir() -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
-    }
-
-    fn signing_hex() -> String {
-        std::fs::read_to_string(key_dir().join("signing.pub"))
-            .unwrap()
-            .trim()
-            .to_owned()
-    }
 
     fn selection(advance: &[u64], dq: &[(u64, &str)], tie: Option<&str>) -> Selection {
         Selection {
@@ -715,7 +550,7 @@ mod tests {
         ));
     }
 
-    fn facts(imported: Option<String>) -> ApprovalFacts {
+    fn facts() -> ApprovalFacts {
         ApprovalFacts {
             position_id: 7,
             session_id: 11,
@@ -723,7 +558,6 @@ mod tests {
                 .iter()
                 .map(|id| (*id, format!("Nominee {id}")))
                 .collect(),
-            imported_signing_key_hex: imported,
         }
     }
 
@@ -737,78 +571,26 @@ mod tests {
     }
 
     #[test]
-    fn the_approval_is_signed_by_the_imported_key_over_its_exact_bytes() {
-        let write = compute_approval(
-            &facts(Some(signing_hex())),
-            &sample_review(),
-            &key_dir(),
-            PASSPHRASE,
-        )
-        .unwrap();
+    fn the_approval_record_holds_the_reviewed_list_and_no_signature() {
+        let write = compute_approval(&facts(), &sample_review()).unwrap();
         assert_eq!(write.approved, vec![1, 3, 4]);
         assert_eq!(
             write.disqualifications,
             vec![(2, "not a member".to_owned())]
         );
-        assert_eq!(write.signature.len(), 64);
+        assert!(!write.record_json.contains("signature"));
 
-        let signed: SignedApproval = serde_json::from_str(&write.signed_json).unwrap();
-        assert_eq!(signed.body.position_id, 7);
-        assert_eq!(signed.body.position_session_id, 11);
+        let record: Approval = serde_json::from_str(&write.record_json).unwrap();
+        assert_eq!(record.position_id, 7);
+        assert_eq!(record.position_session_id, 11);
         assert_eq!(
-            signed
-                .body
+            record
                 .approved
                 .iter()
                 .map(|c| c.nominee_id)
                 .collect::<Vec<_>>(),
             vec![1, 3, 4]
         );
-        assert_eq!(signed.body.approved[0].display_name, "Nominee 1");
-        assert_eq!(hex::encode(&write.signature), signed.signature);
-
-        let key = VerifyingKey::from_bytes(&parse_public_key_hex(&signing_hex()).unwrap()).unwrap();
-        let signature = Signature::from_slice(&write.signature).unwrap();
-        assert!(key.verify(&signed.body.signing_bytes(), &signature).is_ok());
-        // Any change to the body breaks it.
-        let mut changed = signed.body.clone();
-        changed.approved.reverse();
-        assert!(key.verify(&changed.signing_bytes(), &signature).is_err());
-    }
-
-    #[test]
-    fn a_wrong_passphrase_or_a_different_signing_key_signs_nothing() {
-        assert!(matches!(
-            compute_approval(
-                &facts(Some(signing_hex())),
-                &sample_review(),
-                &key_dir(),
-                "wrong"
-            ),
-            Err(ApproveError::Key(KeyLoadError::Decrypt))
-        ));
-        let other = hex::encode([9_u8; 32]);
-        assert!(matches!(
-            compute_approval(
-                &facts(Some(other)),
-                &sample_review(),
-                &key_dir(),
-                PASSPHRASE
-            ),
-            Err(ApproveError::SigningKeyMismatch)
-        ));
-        assert!(matches!(
-            compute_approval(&facts(None), &sample_review(), &key_dir(), PASSPHRASE),
-            Err(ApproveError::SigningKeyNotImported)
-        ));
-        assert!(matches!(
-            compute_approval(
-                &facts(Some(signing_hex())),
-                &sample_review(),
-                Path::new("/nonexistent"),
-                PASSPHRASE
-            ),
-            Err(ApproveError::Key(KeyLoadError::FileUnreadable(_)))
-        ));
+        assert_eq!(record.approved[0].display_name, "Nominee 1");
     }
 }

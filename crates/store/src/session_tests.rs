@@ -1802,91 +1802,6 @@ mod submit {
 }
 
 #[tokio::test]
-async fn the_signing_key_is_imported_once() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).await.unwrap();
-    let (election, _) = open_election(&store).await;
-
-    let key = [9_u8; 32];
-    let fingerprint = store
-        .import_signing_public_key(election, &key)
-        .await
-        .unwrap();
-    assert_eq!(fingerprint, election_core::audit::sha256_hex(&key));
-    // The same key again is accepted and adds nothing.
-    assert_eq!(
-        store
-            .import_signing_public_key(election, &key)
-            .await
-            .unwrap(),
-        fingerprint
-    );
-    assert!(matches!(
-        store.import_signing_public_key(election, &[8_u8; 32]).await,
-        Err(StoreError::KeyAlreadyImported)
-    ));
-    assert!(matches!(
-        store.import_signing_public_key(election, &[1_u8; 31]).await,
-        Err(StoreError::InvalidReference(_))
-    ));
-    assert_eq!(
-        store.signing_public_key_hex(election).await.unwrap(),
-        Some("09".repeat(32))
-    );
-
-    assert!(matches!(
-        store.import_signing_public_key(9999, &key).await,
-        Err(StoreError::ElectionState)
-    ));
-
-    // One audit entry, holding the fingerprint and never the key.
-    let mut conn = raw(dir.path()).await;
-    let details: Vec<(String,)> =
-        sqlx::query_as("SELECT detail FROM audit_log WHERE action = 'signing_public_key_imported'")
-            .fetch_all(&mut conn)
-            .await
-            .unwrap();
-    assert_eq!(details.len(), 1);
-    assert!(details[0].0.contains(fingerprint.as_str()));
-    assert!(!details[0].0.contains(&"09".repeat(32)));
-    store.verify_audit_chain().await.unwrap();
-}
-
-#[tokio::test]
-async fn imported_key_settings_are_write_once() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).await.unwrap();
-    let (election, _) = open_election(&store).await;
-    store
-        .import_signing_public_key(election, &[9_u8; 32])
-        .await
-        .unwrap();
-    let mut conn = raw(dir.path()).await;
-    let key = format!("signing_public_key_{election}");
-    assert!(
-        sqlx::query("UPDATE settings SET value = 'x' WHERE key = ?")
-            .bind(&key)
-            .execute(&mut conn)
-            .await
-            .is_err()
-    );
-    assert!(
-        sqlx::query("DELETE FROM settings WHERE key = ?")
-            .bind(&key)
-            .execute(&mut conn)
-            .await
-            .is_err()
-    );
-    // Other settings still change.
-    assert!(
-        sqlx::query("UPDATE settings SET value = '120' WHERE key = 's1_default_seconds'")
-            .execute(&mut conn)
-            .await
-            .is_ok()
-    );
-}
-
-#[tokio::test]
 async fn result_tables_are_write_once() {
     let dir = tempfile::tempdir().unwrap();
     let _store = Store::open(dir.path()).await.unwrap();
@@ -1925,7 +1840,6 @@ async fn result_tables_are_write_once() {
         "UPDATE tallies SET counts = '{\"1\":5}'",
         "UPDATE tallies SET invalid_count = 1",
         "UPDATE tallies SET merkle_root = 'other'",
-        "UPDATE tallies SET signature = x'00'",
         "DELETE FROM tallies",
     ] {
         assert!(conn.execute(sql).await.is_err(), "{sql}");
@@ -2474,7 +2388,6 @@ fn tally_write() -> TallyWrite {
         abstain: 1,
         invalid: 0,
         merkle_root: "ab".repeat(32),
-        signature: vec![7_u8; 64],
         package: b"{\"package\":true}".to_vec(),
     }
 }
@@ -2490,7 +2403,6 @@ async fn a_tally_is_written_once_with_its_package_and_one_counts_only_entry() {
     let stored = store.stored_tally(session).await.unwrap().unwrap();
     assert_eq!(stored.counts_json, tally_write().counts_json);
     assert_eq!(stored.package, tally_write().package);
-    assert_eq!(stored.signature, vec![7_u8; 64]);
     assert!(!stored.published);
     let entry = store.recent_audit(1).await.unwrap().pop().unwrap();
     assert_eq!(entry.action, "tally_computed");
@@ -2554,7 +2466,6 @@ async fn evidence_facts_hold_the_session_and_no_choice() {
     assert_eq!(facts.roll_hash.len(), 64);
     assert!(!facts.candidates.is_empty());
     assert_eq!(facts.audit, store.audit_entries().await.unwrap());
-    assert_eq!(facts.signing_public_key_hex, None);
 }
 
 #[tokio::test]
@@ -3392,15 +3303,14 @@ async fn an_unacknowledged_r4_flag_blocks_publishing_until_acknowledged() {
     );
 }
 
-// ---- M7.4 group 2: the signed top-3 approval --------------------------------
+// ---- M7.4 group 2: the top-3 approval --------------------------------
 
 fn approval_for(approved: Vec<i64>) -> ApprovalWrite {
     ApprovalWrite {
         approved,
         disqualifications: Vec::new(),
         tie_break_reason: None,
-        signed_json: r#"{"signed":true}"#.to_owned(),
-        signature: vec![5_u8; 64],
+        record_json: r#"{"record":true}"#.to_owned(),
     }
 }
 
@@ -3432,8 +3342,7 @@ async fn an_approval_is_stored_and_the_position_moves_to_stage_2_ready() {
     assert_eq!(position_row(&store, facts.position_id).await.0, "s2_ready");
     let stored = store.approval(session).await.unwrap().unwrap();
     assert_eq!(stored.approved, vec![second, first]);
-    assert_eq!(stored.signed_json, r#"{"signed":true}"#);
-    assert_eq!(stored.signature, vec![5_u8; 64]);
+    assert_eq!(stored.record_json, r#"{"record":true}"#);
     assert_eq!(
         entries_of(&store, "top3_approved").await,
         vec![format!(
@@ -3712,8 +3621,7 @@ fn tie_for(tied: Vec<i64>, winner: i64, reason: &str) -> TieDecisionWrite {
         tied,
         winner,
         reason: reason.to_owned(),
-        signed_json: r#"{"signed":"tie"}"#.to_owned(),
-        signature: vec![6_u8; 64],
+        record_json: r#"{"record":"tie"}"#.to_owned(),
     }
 }
 
@@ -3744,7 +3652,7 @@ async fn stage2_tallied(dir: &Path) -> (Store, i64, SessionFacts) {
 }
 
 #[tokio::test]
-async fn a_tie_decision_is_stored_with_its_signature_and_one_audit_entry() {
+async fn a_tie_decision_is_stored_with_its_record_and_one_audit_entry() {
     let dir = tempfile::tempdir().unwrap();
     let (store, stage2, facts) = stage2_tallied(dir.path()).await;
     let (first, second) = (facts.nominee_ids[0], facts.nominee_ids[1]);
@@ -3761,8 +3669,7 @@ async fn a_tie_decision_is_stored_with_its_signature_and_one_audit_entry() {
     let stored = store.tie_decision(stage2).await.unwrap().unwrap();
     assert_eq!(stored.winner, second);
     assert_eq!(stored.reason, "drew lots");
-    assert_eq!(stored.signed_json, r#"{"signed":"tie"}"#);
-    assert_eq!(stored.signature, vec![6_u8; 64]);
+    assert_eq!(stored.record_json, r#"{"record":"tie"}"#);
     assert_eq!(
         entries_of(&store, "tie_decided").await,
         vec![format!(

@@ -4,19 +4,15 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { buildServerCommand, isElfOnDarwin, resolveBinaryPath } from '../helpers/binary.js';
-import { runKeygen, runOperatorInit } from '../helpers/pty.js';
+import { runOperatorInit } from '../helpers/pty.js';
 
 export const DEFAULT_OPERATOR = {
   username: 'op_test',
   password: 'test-operator-password-123',
 };
 
-export const DEFAULT_KEY_PASSPHRASE = 'test-key-passphrase-1234';
-
 export interface ServerInstanceOptions {
-  withKeyDir?: boolean;
   autoInitOperator?: boolean;
-  autoKeygen?: boolean;
 }
 
 async function getFreePort(): Promise<number> {
@@ -40,7 +36,6 @@ export class EvoteServer {
   readonly binaryPath: string;
   readonly rootDir: string;
   readonly dataDir: string;
-  readonly keyDir: string;
   readonly port: number;
   readonly baseUrl: string;
 
@@ -58,7 +53,6 @@ export class EvoteServer {
     this.binaryPath = binaryPath;
     this.rootDir = rootDir;
     this.dataDir = path.join(rootDir, 'data');
-    this.keyDir = path.join(rootDir, 'keys');
     this.port = port;
     this.baseUrl = `http://127.0.0.1:${port}`;
     this.opts = opts;
@@ -68,15 +62,11 @@ export class EvoteServer {
     const binaryPath = resolveBinaryPath();
     const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evote-e2e-'));
     const dataDir = path.join(rootDir, 'data');
-    const keyDir = path.join(rootDir, 'keys');
     fs.mkdirSync(dataDir, { recursive: true });
-    fs.mkdirSync(keyDir, { recursive: true });
 
     const port = await getFreePort();
     const srv = new EvoteServer(binaryPath, rootDir, port, {
-      withKeyDir: true,
       autoInitOperator: true,
-      autoKeygen: true,
       ...opts,
     });
 
@@ -86,14 +76,6 @@ export class EvoteServer {
         dataDir,
         username: DEFAULT_OPERATOR.username,
         password: DEFAULT_OPERATOR.password,
-      });
-    }
-
-    if (srv.opts.autoKeygen) {
-      await runKeygen({
-        binaryPath,
-        keyDir,
-        passphrase: DEFAULT_KEY_PASSPHRASE,
       });
     }
 
@@ -111,11 +93,8 @@ export class EvoteServer {
       EVOTE_DATA_DIR: this.dataDir,
       RUST_LOG: 'info',
     };
-    if (this.opts.withKeyDir !== false) {
-      env.EVOTE_KEY_DIR = this.keyDir;
-    }
 
-    const mountDirs = [this.dataDir, this.keyDir];
+    const mountDirs = [this.dataDir];
     const isDocker = isElfOnDarwin(this.binaryPath);
     this.containerName = isDocker
       ? `evote-e2e-${this.port}-${Date.now()}`
