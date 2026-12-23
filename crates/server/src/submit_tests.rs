@@ -601,7 +601,7 @@ async fn a_submit_admitted_before_zero_finishes_in_the_grace_and_a_later_one_is_
         .submit_ballot(item(ana, session, 1, early))
         .await
         .unwrap();
-    assert!(matches!(finished, SubmitOutcome::Receipt { .. }));
+    assert_eq!(finished, SubmitOutcome::Receipt);
 
     // The grace (10 s) ends: the second permit may no longer start a commit.
     manual.advance_ms(election_core::session::COMMIT_GRACE_MS);

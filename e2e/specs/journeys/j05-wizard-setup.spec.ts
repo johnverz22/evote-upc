@@ -203,7 +203,10 @@ test.describe('Guided setup wizard journey J-05 @p0', () => {
     await operatorPage.locator('input[name="passphrase"]').fill(DEFAULT_KEY_PASSPHRASE);
     await operatorPage.getByRole('button', { name: 'Count the ballots' }).click();
 
-    // Auto-release publishes immediately on tally (1 of 1 = 100% >= 2/3 -> Elected in Stage 1)
+    // Auto-release publishes immediately on tally (1 of 1 = 100% >= 2/3 -> Elected in Stage 1).
+    // The venue display reloads itself when the result arrives over SSE; wait
+    // for that reload before navigating away.
+    await expect(page.locator('#result-block .result-winner')).toContainText('Elected');
     await page.goto(`${server.baseUrl}/results`);
     await expect(page.locator('body')).toContainText('Stage 1: First Ballot');
     await expect(page.locator('body')).toContainText('On The Fly Nominee');
