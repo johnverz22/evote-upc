@@ -1,5 +1,7 @@
 # UI revision plan
 
+> **Superseded 2026-12-23** by [react-migration-plan.md](react-migration-plan.md). Kept for wording, palette and accessibility notes.
+
 Status: all decisions confirmed 2026-12-07 (section 2); the answers to the earlier open questions are recorded in section 7; phases 1, 2 and 3A done, phase 3B code complete and run, phase 4 batches 1 to 4 done and tested; the common-position presets and license levels are supplied (section 4). Next: phase 4 batch 5.
 
 This plan covers four requested changes and a new color palette:

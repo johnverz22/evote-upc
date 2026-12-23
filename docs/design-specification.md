@@ -1,5 +1,7 @@
 # Portable Election System – Design Specification
 
+> **2026-12-23:** UI stack, keys, signing, backups and receipts changed. Where this document differs, [the React migration plan](react-migration-plan.md) wins.
+
 Dec 3, 2026 · @laura
 
 ## 1. Purpose and scope

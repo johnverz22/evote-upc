@@ -6,6 +6,8 @@ Portable, offline-first election system: voters use their own phones over venue 
 
 ## Documents
 
+- [React migration plan](docs/react-migration-plan.md) (wins over the two below)
+- [React migration tasks](docs/react-migration-tasks.md)
 - [Design specification](docs/design-specification.md)
 - [Software implementation plan](docs/software-plan.md) (wins where the two disagree)
 

@@ -30,5 +30,9 @@ CLAUDE.local.md
 # Standalone Tailwind CLI binaries (scripts/fetch-tailwind.sh)
 /scripts/tailwind/
 
+# React app
+/frontend/node_modules/
+/frontend/dist/
+
 # macOS
 .DS_Store

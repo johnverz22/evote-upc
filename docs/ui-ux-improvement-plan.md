@@ -1,5 +1,7 @@
 # evote-upc: UI and UX improvement plan
 
+> **Superseded 2026-12-23** by [react-migration-plan.md](react-migration-plan.md). Kept for wording, palette and accessibility notes.
+
 Status: proposal, 2026-12-18. Based on six operator screenshots (elections list, new election, setup positions, setup voters, positions page, console) and a read of `crates/web-assets/styles/`, `crates/server/src/ui/`, `console.rs`, `positions_route.rs` and `setup_route.rs`.
 
 This plan builds on `docs/ui-revision-plan.md` (palette, maud components, guided setup). That plan delivered the structure. What is left is **visual polish, information hierarchy, and flow clarity**. Nothing here changes election rules, data, or the secrecy invariants.

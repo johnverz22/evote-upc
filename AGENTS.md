@@ -4,10 +4,13 @@ Shared by Claude Code, Gemini CLI and opencode. Edit rules here, not in tool-spe
 
 ## Project
 
-Portable, offline-first election system for one venue (50 to 1,000 voters on their own phones). One Rust binary (`axum`, `sqlx`/SQLite, server-rendered pages with `htmx`). Only a scaffold exists so far.
+Portable, offline-first election system for one venue (50 to 1,000 voters on their own phones). One Rust binary (`axum`, `sqlx`/SQLite). The election features exist with server-rendered `htmx` pages.
+
+**Migration in progress:** the UI is moving to React (`frontend/`), served by the same binary through a JSON API, and the operator flow is being simplified. Read `docs/react-migration-plan.md` and work through `docs/react-migration-tasks.md` in order. Do not add new `htmx` pages. The venue server usually runs Windows; Linux must keep working.
 
 ## Source of truth
 
+- `docs/react-migration-plan.md`: decisions of 2026-12-23. **Wins over both documents below.**
 - `docs/software-plan.md`: software rules, data model, build order. **Wins over the spec.**
 - `docs/design-specification.md`: wider system, security, network, acceptance tests.
 
@@ -19,6 +22,7 @@ Read the relevant sections before changing behavior. If the documents are unclea
 - `./scripts/in-rust-container.sh ./scripts/check.sh`: format check, clippy with warnings denied, tests, cargo-deny and cargo-audit. Run before saying work is done.
 - `./scripts/in-rust-container.sh ./scripts/build-release.sh`: protected release build.
 - `./scripts/gen-css.sh`: regenerate `app.css` after changing `crates/web-assets/styles/`, templates or page markup classes.
+- `cd frontend && npm ci && npm run build`: type check and build the React app. `npm run dev` proxies to the server on port 8080.
 - `cargo run -p server`: serves on `127.0.0.1:8080` (override with `EVOTE_ADDR`).
 
 ## Architecture boundaries
@@ -29,6 +33,7 @@ Read the relevant sections before changing behavior. If the documents are unclea
 - `roll`: import, export, validation, preview.
 - `store`: the only crate that touches SQLite. All writes go through one writer task.
 - `server`: HTTP, auth, sessions. Rules belong in `election-core`, not in handlers or JavaScript.
+- `frontend`: React, TypeScript, Vite. No rules in the browser beyond ballot sealing; no CDNs or external fonts; must work over plain HTTP (no `crypto.subtle`, `crypto.randomUUID` or service workers).
 - `web-assets`: everything is embedded; no CDNs or external fonts. `assets/app.css` is generated from `styles/` by `./scripts/gen-css.sh` (committed; `check.sh` fails if stale).
 
 ## Invariants (never break these)
@@ -40,8 +45,9 @@ Read the relevant sections before changing behavior. If the documents are unclea
 - Issue a receipt only after the spool entry and participation row are durable.
 - Stage 1 win: `3 * N >= 2 * R` in integer arithmetic, with `R` fixed at election opening. `R` counts only roll voters in the position's scope who enrolled an active device; enrollment closes at open, and opening is refused with no enrolled voter or any enrollment pending approval.
 - Only one position session is open at a time. Deadlines use the server's monotonic clock.
-- Discarding votes, vacating a result, deciding a tie, disqualifying a top-three nominee, overriding nominee eligibility, acknowledging R4 flags, and continuing without backup media need a typed reason and an audit entry. Routine actions are still audited with fixed action wording. Fresh TOTP is deferred (plan section 2).
-- The tally private key and signing key never live on the server or in this repository.
+- Sensitive operator actions need a typed reason and an audit entry. Fresh TOTP is deferred (plan section 2): operators sign in with username and password only, and `require_reason` is the one place a step-up check would be added back.
+- Target (tasks T1.x): one ballot key per position session, made by the server, its private half deleted in the same transaction that saves the count. No signing keys, operator key import or passphrase. Never commit a key.
+- The operator's receipt check says only whether a ballot was counted, never the choice, and logs nothing about it.
 - Use established crates for all cryptography. Write none by hand.
 - The system must work fully offline.
 

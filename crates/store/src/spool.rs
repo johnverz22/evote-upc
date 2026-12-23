@@ -167,8 +167,18 @@ impl DiskSpool {
     }
 }
 
+/// Makes new or removed directory entries durable.
+#[cfg(not(windows))]
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
+}
+
+/// Windows refuses to open a directory with `File::open`, so there is no
+/// directory sync there. Segment files are still synced; NTFS journals the
+/// directory entry. Power loss needs a real test (docs/react-migration-tasks.md).
+#[cfg(windows)]
+fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// The numbers of the `.seg` files in a session directory, lowest first. A

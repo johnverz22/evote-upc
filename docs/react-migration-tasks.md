@@ -1,0 +1,73 @@
+# React migration tasks
+
+Plan: [react-migration-plan.md](react-migration-plan.md). Do tasks in order unless marked independent.
+
+Marks: `[x]` done and tested, `[~]` written but **not yet built or tested**, `[ ]` to do.
+
+## Before you start
+
+- [ ] B1 Apply the patch, then run `./scripts/in-rust-container.sh ./scripts/check.sh` and `cd frontend && npm ci && npm run build`. Fix failures before T1.
+
+## Phase 0: rules
+
+- [~] T0.1 Update `AGENTS.md`, software plan, design spec note, README; mark UI plans superseded.
+- [~] T0.2 Add this task list and the plan.
+
+## Foundations (independent of Phase 1)
+
+- [~] F1 Skip the spool folder sync on Windows (`crates/store/src/spool.rs`).
+- [~] F2 Windows test job in `.github/workflows/ci.yml`; frontend build job. Done when both are green.
+- [~] F3 `scripts/windows/start.bat`. Done when it starts `server.exe` on the venue laptop and a phone connects.
+- [~] F4 `frontend/` scaffold: Vite, router, query client, Tailwind tokens, API client, live-state hook. Done when `npm run dev` shows the live session state from a running server.
+
+## Phase 1: simplify the backend
+
+Each task removes its code, routes, tests and docs together and leaves `check.sh` green. Old htmx pages keep working until T7.
+
+- [ ] T1.1 Remove backups: `backup.rs`, `restore.rs`, `backup_tests.rs`, the `backup-keygen` and `restore` commands, `EVOTE_BACKUP_DIR`, the backup start-up gate (`startup.rs`, `controller.rs`), recipient import, checkpoint step CP5.
+- [ ] T1.2 Remove the participation stamp: stamp key, `receipt_stamp` column (new migration), stamp check route, receipt and QR (`EVOTE2:<code>`). A retried submit returns the same code.
+- [ ] T1.3 Per-session ballot key: generate when a session starts, publish the public half to the ballot page, delete the private half in the transaction that saves the tally, `PRAGMA secure_delete=ON`. Test: after counting, no private key remains; a failed count keeps it.
+- [ ] T1.4 Remove signing and operator keys: `keygen`, key imports, passphrase forms, `EVOTE_KEY_DIR`, signatures on approvals and evidence. Drop unused crates (`age`, `ed25519-dalek`, `rpassword` if unused).
+- [ ] T1.5 After close, run reconciliation and count automatically. Failure leaves the session closed and retryable. No counts visible while open.
+- [ ] T1.6 Typed reasons only for void, vacate and roll corrections.
+- [ ] T1.7 Squash migrations into one clean schema (no existing data to keep).
+
+## Phase 2: JSON API
+
+- [ ] T2.1 Error type `{code, message}` and `/api` router; unknown `/api` paths return 404 JSON.
+- [ ] T2.2 Public: session state and events (move from `/session/*`, update `frontend/src/lib/live.ts`), results, published ballots.
+- [ ] T2.3 Voter: enroll match, confirm, pin, status, unlock, ballot, submit. Port submit and secrecy tests.
+- [ ] T2.4 Sign-in: first-run `setup-operator` (loopback only), login, logout, me. Operator routes loopback only unless a setting allows LAN. Same-origin check instead of CSRF token.
+- [ ] T2.5 Setup: elections, positions, nominees, roll and import, corrections, enrollments, open, close.
+- [ ] T2.6 Live: console, start, close, extend, resume, void, vacate, top3, tie, publish.
+- [ ] T2.7 `POST /api/verify`: counted, recorded but open, or not found. Never the choice; no logging.
+- [ ] T2.8 Shared request and response types (for example `ts-rs`).
+
+## Phase 3: embed
+
+- [ ] T3.1 Embed `frontend/dist` in the binary; serve `index.html` for app routes and hashed files under `/static/` (`/assets/` is taken by the old files). Build scripts run npm first.
+- [ ] T3.2 Shared components: button, field, card, dialog, table, toast, stepper, empty state.
+
+## Phase 4: voter app
+
+- [ ] T4.1 Enrollment screens.
+- [ ] T4.2 Unlock, ballot, review, submit, receipt; same inclusion code across retry and reload; sealing with `tweetnacl` and `blakejs`, checked by the interop test.
+- [ ] T4.3 Test on a real Android phone and iPhone over plain HTTP; measure first load.
+
+## Phase 5: operator app
+
+- [ ] T5.1 Sign-in and first run.
+- [ ] T5.2 Live screen (includes time confirmation, top 3, ties).
+- [ ] T5.3 Setup tabs.
+- [ ] T5.4 Enrollment and corrections.
+- [ ] T5.5 Verify screen with camera QR scan (for example `jsQR`) and typed fallback.
+
+## Phase 6: public and paper
+
+- [ ] T6.1 Results, venue display, QR page, print sheet.
+
+## Phase 7: cutover
+
+- [ ] T7.1 Delete maud, htmx, `web-assets` old files and Tailwind CLI scripts (move `tokens.css` and its contrast test first).
+- [ ] T7.2 Update Playwright tests, user guides, release build.
+- [ ] T7.3 Load test (1,000 voters) and a full mock election on the Windows laptop, including forced shutdown.

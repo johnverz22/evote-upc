@@ -2,6 +2,18 @@
 
 Sub-plan of the Portable Election System design specification. It covers only the software: modules, rules, data model, build order and protection of the deployed code. Network, venue and hardware are in the main spec. Where the two disagree, this plan wins. Nothing is built yet.
 
+## 0. Changes decided 2026-12-23
+
+These override the sections below until those are rewritten. Details: `react-migration-plan.md`. The code does not yet do all of this; see `react-migration-tasks.md`.
+
+| Sections | Change |
+| --- | --- |
+| 1, 10, 11 | React frontend and JSON API replace `htmx` pages. Frontend source may be readable; the Rust backend ships as a binary. Venue server is usually Windows x86-64 |
+| 2, 2.1 | Operator signs in with username and password, on the server laptop only by default. First account is created on a first-run screen. Typed reasons only for void, vacate and roll corrections; every action is still audited |
+| 8, 9.1 | One server-made ballot key per position session; private key deleted when the count is saved. No signing keys, key import or passphrases |
+| 8 | Receipt is the inclusion code only; no participation stamp. The operator verifies on the server laptop that a ballot was counted |
+| 12 (M7) | Backups and restore removed for now. Evidence export is unsigned |
+
 ## 1. Decisions
 
 | Topic | Decision |
