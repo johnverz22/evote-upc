@@ -11,6 +11,9 @@ use axum::{
 };
 
 use crate::AppState;
+use crate::api::types::{
+    Ballot, Candidate, EnrollRecord, OkBody, SectionRef, VoterFields, VoterStatus,
+};
 use crate::api::{ApiError, ApiJson};
 use crate::enrollment::{
     CookieCredentialStore, CredentialStore, ENROLL_COOKIE, PIN_BUSY_RETRY_AFTER, VOTER_COOKIE,
@@ -53,8 +56,8 @@ pub(super) fn router(state: &AppState) -> Router<AppState> {
         .merge(unlocked)
 }
 
-fn ok() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true }))
+fn ok() -> Json<OkBody> {
+    Json(OkBody { ok: true })
 }
 
 fn busy() -> ApiError {
@@ -171,26 +174,29 @@ async fn enroll_record(
         .map_err(confirm_error)?;
     let refs = state.store.roll_reference_data().await?;
     let voter = &record.voter;
-    let sections: Vec<_> = refs
+    let sections = refs
         .sections
         .iter()
-        .map(|(district, section)| serde_json::json!({ "district": district, "section": section }))
+        .map(|(district, section)| SectionRef {
+            district: district.clone(),
+            section: section.clone(),
+        })
         .collect();
-    Ok(Json(serde_json::json!({
-        "voter": {
-            "first_name": voter.first_name,
-            "middle_name": voter.middle_name,
-            "last_name": voter.last_name,
-            "license_number": voter.license_number,
-            "birth_date": voter.birth_date,
-            "sex": voter.sex,
-            "district": voter.district,
-            "section": voter.section,
+    Ok(Json(EnrollRecord {
+        voter: VoterFields {
+            first_name: voter.first_name.clone(),
+            middle_name: voter.middle_name.clone(),
+            last_name: voter.last_name.clone(),
+            license_number: voter.license_number.clone(),
+            birth_date: voter.birth_date.clone(),
+            sex: voter.sex.clone(),
+            district: voter.district.clone(),
+            section: voter.section.clone(),
         },
-        "pending": record.pending,
-        "districts": refs.districts,
-        "sections": sections,
-    }))
+        pending: record.pending.clone(),
+        districts: refs.districts,
+        sections,
+    })
     .into_response())
 }
 
@@ -265,12 +271,12 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     let enrollment_open = election
         .as_ref()
         .is_some_and(|e| e.status == "registration");
-    let body = Json(serde_json::json!({
-        "election": election.map(|e| e.name),
-        "enrollment_open": enrollment_open,
-        "device": device,
-        "unlocked": unlocked,
-    }));
+    let body = Json(VoterStatus {
+        election: election.map(|e| e.name),
+        enrollment_open,
+        device: device.to_owned(),
+        unlocked,
+    });
     Ok((cookies, body).into_response())
 }
 
@@ -386,19 +392,22 @@ async fn ballot(
             };
             ApiError::new(status, code, message)
         })?;
-    let candidates: Vec<_> = ballot
+    let candidates = ballot
         .candidates
         .iter()
-        .map(|n| serde_json::json!({ "id": n.id, "name": n.display_name }))
+        .map(|n| Candidate {
+            id: n.id,
+            name: n.display_name.clone(),
+        })
         .collect();
-    Ok(Json(serde_json::json!({
-        "session_id": ballot.session_id,
-        "position_title": ballot.position_title,
-        "stage": ballot.stage,
-        "stage_label": ballot.stage_label,
-        "public_key": ballot.public_key,
-        "candidates": candidates,
-    }))
+    Ok(Json(Ballot {
+        session_id: ballot.session_id,
+        position_title: ballot.position_title,
+        stage: ballot.stage,
+        stage_label: ballot.stage_label,
+        public_key: ballot.public_key,
+        candidates,
+    })
     .into_response())
 }
 

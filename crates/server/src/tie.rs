@@ -40,7 +40,7 @@ pub struct TieFacts {
 }
 
 /// The stage 2 tally of a closed session, rebuilt from the stored counts.
-fn stage2_tally(
+pub(crate) fn stage2_tally(
     counts_json: &str,
     registered_count: u64,
     approved: &[i64],
@@ -328,7 +328,7 @@ pub(crate) async fn page(
 }
 
 /// What the decision record says; the operator confirms instead of typing.
-const TIE_DECIDED: &str = "winner chosen by the operator";
+pub(crate) const TIE_DECIDED: &str = "winner chosen by the operator";
 
 /// `POST .../sessions/{session_id}/tie`.
 pub(crate) async fn submit(

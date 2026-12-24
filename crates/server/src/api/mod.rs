@@ -6,15 +6,21 @@
 //! are the functions the pages call; nothing is decided twice.
 
 mod auth;
+mod operate;
+#[cfg(test)]
+mod operator_tests;
 mod public;
+mod setup;
 #[cfg(test)]
 mod tests;
+mod types;
+mod verify;
 mod voter;
 
 use axum::{
     Json, Router,
-    extract::{FromRequest, Request},
-    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
+    extract::{FromRequest, FromRequestParts, Path, Request},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
@@ -116,6 +122,28 @@ where
                     "The request could not be read.",
                 ))
             }
+        }
+    }
+}
+
+/// [`Path`] that answers a malformed id with the API's 404.
+pub(crate) struct ApiPath<T>(pub(crate) T);
+
+impl<T, S> FromRequestParts<S> for ApiPath<T>
+where
+    T: DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Path::<T>::from_request_parts(parts, state).await {
+            Ok(Path(value)) => Ok(Self(value)),
+            Err(_) => Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "There is no such API.",
+            )),
         }
     }
 }

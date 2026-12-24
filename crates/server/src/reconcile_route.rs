@@ -17,7 +17,7 @@ use axum::{
 use election_core::reconcile::{R1, R2, R3, R4, R4Reason};
 use maud::html;
 use serde::Deserialize;
-use store::SpoolState;
+use store::{ReconciliationReport, SpoolState};
 
 use crate::{AppState, operator_error_response, operator_message_response, ui};
 
@@ -56,7 +56,57 @@ async fn belongs(state: &AppState, election_id: i64, session_id: i64) -> Result<
     }
 }
 
-fn r4_reason_text(reason: R4Reason) -> &'static str {
+pub(crate) fn r1_text(report: &ReconciliationReport) -> String {
+    match report.result.r1 {
+        R1::Pass => format!(
+            "pass: {} receipts and {} ballots",
+            report.participation, report.ballots
+        ),
+        R1::UnreceiptedBallots {
+            participation,
+            ballots,
+        } => format!(
+            "FAIL: {ballots} ballots but only {participation} receipts; {} ballots have no receipt",
+            ballots - participation
+        ),
+        R1::MissingBallots {
+            participation,
+            ballots,
+        } => format!(
+            "FAIL: {participation} receipts but only {ballots} ballots; {} receipts have no ballot",
+            participation - ballots
+        ),
+    }
+}
+
+pub(crate) fn r2_text(r2: R2) -> String {
+    match r2 {
+        R2::Pass => "pass: the spool is empty".to_owned(),
+        R2::Fail {
+            segments_remaining,
+            spooled_not_committed,
+        } => format!(
+            "FAIL: {segments_remaining} spool files remain and {spooled_not_committed} spooled \
+             ballots are not committed"
+        ),
+    }
+}
+
+pub(crate) fn r3_text(r3: &R3) -> String {
+    match r3 {
+        R3::Pass => {
+            "pass: the ballots match the sealed root and the audit chain verifies".to_owned()
+        }
+        R3::NoRecordedRoot => "FAIL: the session was never sealed".to_owned(),
+        R3::RootMismatch { .. } => {
+            "FAIL: the ballots no longer match the root recorded when the session was sealed"
+                .to_owned()
+        }
+        R3::ChainBroken(error) => format!("FAIL: the audit chain is broken ({error})"),
+    }
+}
+
+pub(crate) fn r4_reason_text(reason: R4Reason) -> &'static str {
     match reason {
         R4Reason::NotOnRoll => "not on the frozen roll",
         R4Reason::OutOfScope => "outside the position's scope",
@@ -103,47 +153,9 @@ pub(crate) async fn page(
         Err(error) => return operator_error_response(error, &back),
     };
 
-    let r1 = match result.r1 {
-        R1::Pass => format!(
-            "pass: {} receipts and {} ballots",
-            report.participation, report.ballots
-        ),
-        R1::UnreceiptedBallots {
-            participation,
-            ballots,
-        } => format!(
-            "FAIL: {ballots} ballots but only {participation} receipts; {} ballots have no receipt",
-            ballots - participation
-        ),
-        R1::MissingBallots {
-            participation,
-            ballots,
-        } => format!(
-            "FAIL: {participation} receipts but only {ballots} ballots; {} receipts have no ballot",
-            participation - ballots
-        ),
-    };
-    let r2 = match result.r2 {
-        R2::Pass => "pass: the spool is empty".to_owned(),
-        R2::Fail {
-            segments_remaining,
-            spooled_not_committed,
-        } => format!(
-            "FAIL: {segments_remaining} spool files remain and {spooled_not_committed} spooled \
-             ballots are not committed"
-        ),
-    };
-    let r3 = match &result.r3 {
-        R3::Pass => {
-            "pass: the ballots match the sealed root and the audit chain verifies".to_owned()
-        }
-        R3::NoRecordedRoot => "FAIL: the session was never sealed".to_owned(),
-        R3::RootMismatch { .. } => {
-            "FAIL: the ballots no longer match the root recorded when the session was sealed"
-                .to_owned()
-        }
-        R3::ChainBroken(error) => format!("FAIL: the audit chain is broken ({error})"),
-    };
+    let r1 = r1_text(&report);
+    let r2 = r2_text(result.r2);
+    let r3 = r3_text(&result.r3);
     let r4_block = match &result.r4 {
         R4::Pass => html! {
             (ui::status_badge("Pass", ui::Tone::Success))

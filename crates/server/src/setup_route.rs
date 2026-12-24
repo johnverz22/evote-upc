@@ -151,7 +151,7 @@ fn step_actions(back_href: Option<&str>, primary_label: &str) -> Markup {
     }
 }
 
-fn event_scope(summary: &str) -> ElectionScope {
+pub(crate) fn event_scope(summary: &str) -> ElectionScope {
     if let Some(district) = summary.strip_prefix("District: ") {
         return ElectionScope::District(district.to_owned());
     }
@@ -168,7 +168,7 @@ fn event_scope(summary: &str) -> ElectionScope {
 }
 
 /// The scope a common-position preset is matched against.
-fn preset_scope(scope: &ElectionScope) -> PresetScope {
+pub(crate) fn preset_scope(scope: &ElectionScope) -> PresetScope {
     match scope {
         ElectionScope::National => PresetScope::National,
         ElectionScope::District(_) => PresetScope::District,
@@ -177,7 +177,7 @@ fn preset_scope(scope: &ElectionScope) -> PresetScope {
 }
 
 /// How the event's scope is named when a common title is built.
-fn scope_label(scope: &ElectionScope) -> ScopeLabel<'_> {
+pub(crate) fn scope_label(scope: &ElectionScope) -> ScopeLabel<'_> {
     match scope {
         ElectionScope::National => ScopeLabel::National,
         ElectionScope::District(district) => ScopeLabel::District(district),
@@ -340,15 +340,22 @@ fn details_form(
     html! { form method="post" action=(action) { (body) } }
 }
 
-/// Resolves the submitted scope, creating the district or section the operator
-/// named as new. A name that already exists is success, not an error, so a
-/// stale form cannot fail the save.
 pub(crate) async fn scope_from_form(
     store: &Store,
     input: &ElectionInput,
     back: &str,
 ) -> Result<ElectionScope, Response> {
-    let refuse = |message: &str| operator_message_response(StatusCode::BAD_REQUEST, message, back);
+    resolve_scope(store, input)
+        .await
+        .map_err(|message| operator_message_response(StatusCode::BAD_REQUEST, &message, back))
+}
+
+/// The event scope an operator chose, creating a newly named district or
+/// section. The error is the sentence to show.
+pub(crate) async fn resolve_scope(
+    store: &Store,
+    input: &ElectionInput,
+) -> Result<ElectionScope, String> {
     let new_district = input
         .new_district
         .as_deref()
@@ -369,13 +376,13 @@ pub(crate) async fn scope_from_form(
                 if let Err(error) = store.create_district(name).await
                     && !matches!(error, StoreError::ReferenceExists)
                 {
-                    return Err(refuse(&error.to_string()));
+                    return Err(error.to_string());
                 }
                 name.to_owned()
             } else if !selected_district.is_empty() && selected_district != NEW {
                 selected_district.to_owned()
             } else {
-                return Err(refuse("select a district or name the new one"));
+                return Err("select a district or name the new one".to_owned());
             };
             if input.scope == "district" {
                 return Ok(ElectionScope::District(district));
@@ -384,22 +391,22 @@ pub(crate) async fn scope_from_form(
                 if let Err(error) = store.create_section(&district, name).await
                     && !matches!(error, StoreError::ReferenceExists)
                 {
-                    return Err(refuse(&error.to_string()));
+                    return Err(error.to_string());
                 }
                 name.to_owned()
             } else if !selected_section.is_empty() && selected_section != NEW {
                 if new_district.is_some() {
-                    return Err(refuse(
-                        "a new district has no sections yet; also enter the new section",
-                    ));
+                    return Err(
+                        "a new district has no sections yet; also enter the new section".to_owned(),
+                    );
                 }
                 selected_section.to_owned()
             } else {
-                return Err(refuse("select a section or name the new one"));
+                return Err("select a section or name the new one".to_owned());
             };
             Ok(ElectionScope::Section { district, section })
         }
-        _ => Err(refuse("Invalid event scope")),
+        _ => Err("Invalid event scope".to_owned()),
     }
 }
 
@@ -1035,7 +1042,7 @@ pub(crate) async fn voters_page(
 
 /// The address phones open: the operator-confirmed setting when set, or the
 /// address the operator is using.
-async fn voter_url(store: &Store, headers: &HeaderMap) -> Result<String, StoreError> {
+pub(crate) async fn voter_url(store: &Store, headers: &HeaderMap) -> Result<String, StoreError> {
     if let Some(configured) = store.voter_address().await? {
         let trimmed = configured.trim_end_matches('/');
         return Ok(format!("{trimmed}/"));

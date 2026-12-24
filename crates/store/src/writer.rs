@@ -198,6 +198,10 @@ enum Command {
     ReplaySpool {
         reply: oneshot::Sender<Result<Vec<ReplayedSession>, StoreError>>,
     },
+    SpooledSession {
+        inclusion_hash: [u8; 32],
+        reply: oneshot::Sender<Result<Option<i64>, StoreError>>,
+    },
     RecordParticipation {
         entries: Vec<ParticipationEntry>,
         reply: oneshot::Sender<Result<Vec<ParticipationOutcome>, StoreError>>,
@@ -281,6 +285,20 @@ impl WriterHandle {
             .try_send(Command::SpoolState {
                 position_session_id,
                 rerun,
+                reply,
+            })
+            .map_err(map_send_error)?;
+        response.await.map_err(|_| StoreError::WriterStopped)?
+    }
+
+    pub(crate) async fn spooled_session(
+        &self,
+        inclusion_hash: [u8; 32],
+    ) -> Result<Option<i64>, StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .try_send(Command::SpooledSession {
+                inclusion_hash,
                 reply,
             })
             .map_err(map_send_error)?;
@@ -831,6 +849,12 @@ async fn run(mut conn: SqliteConnection, mut side: BallotSide, mut rx: mpsc::Rec
             } => {
                 let result = spool_state(&mut side, position_session_id, rerun).await;
                 let _ = reply.send(result);
+            }
+            Command::SpooledSession {
+                inclusion_hash,
+                reply,
+            } => {
+                let _ = reply.send(spooled_session(&mut side, &inclusion_hash));
             }
             Command::ReplaySpool { reply } => {
                 let result = replay_spool(&mut conn, &mut side).await;
@@ -3226,6 +3250,24 @@ async fn spool_state(
         segments_remaining: u64::try_from(left.len()).unwrap_or(u64::MAX),
         spooled_not_committed: not_committed,
     })
+}
+
+/// The session whose spool still holds this ballot, if any. It reads only.
+fn spooled_session(
+    side: &mut BallotSide,
+    inclusion_hash: &[u8; 32],
+) -> Result<Option<i64>, StoreError> {
+    let sessions = side.spool.sessions().map_err(|error| spool_error(&error))?;
+    for session_id in sessions {
+        let hashes = side
+            .spool
+            .hashes(session_id)
+            .map_err(|error| spool_error(&error))?;
+        if hashes.contains(inclusion_hash) {
+            return Ok(Some(session_id));
+        }
+    }
+    Ok(None)
 }
 
 /// Replay at start-up (M6 decision 15), after the sessions are suspended and

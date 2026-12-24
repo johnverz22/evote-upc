@@ -1,0 +1,430 @@
+{
+  "OkBody": {
+    "ok": true
+  },
+  "Created": {
+    "id": 1
+  },
+  "Account": {
+    "username": "text"
+  },
+  "VoterStatus": {
+    "election": "text",
+    "enrollment_open": true,
+    "device": "active",
+    "unlocked": true
+  },
+  "EnrollRecord": {
+    "voter": {
+      "first_name": "text",
+      "middle_name": "text",
+      "last_name": "text",
+      "license_number": "text",
+      "birth_date": "text",
+      "sex": "text",
+      "district": "text",
+      "section": "text"
+    },
+    "pending": [
+      "text"
+    ],
+    "districts": [
+      "text"
+    ],
+    "sections": [
+      {
+        "district": "text",
+        "section": "text"
+      }
+    ]
+  },
+  "Ballot": {
+    "session_id": 1,
+    "position_title": "text",
+    "stage": 1,
+    "stage_label": "text",
+    "public_key": "text",
+    "candidates": [
+      {
+        "id": 1,
+        "name": "Invented"
+      }
+    ]
+  },
+  "PublishedList": {
+    "session_id": 1,
+    "count": 1,
+    "merkle_root": "text",
+    "hashes": [
+      "text"
+    ]
+  },
+  "ElectionList": {
+    "elections": [
+      {
+        "id": 1,
+        "name": "Invented",
+        "date": "2026-12-24",
+        "scope": "national",
+        "status": "open"
+      }
+    ]
+  },
+  "ElectionBody": {
+    "name": "Invented",
+    "date": "2026-12-24",
+    "scope": "national",
+    "district": "text",
+    "new_district": "text",
+    "section": "text",
+    "new_section": "text"
+  },
+  "ElectionDetail": {
+    "election": {
+      "id": 1,
+      "name": "Invented",
+      "date": "2026-12-24",
+      "scope": "national",
+      "status": "open"
+    },
+    "stage1_name": "text",
+    "stage2_name": "text",
+    "stage_seconds": 1,
+    "roll_voters": 1,
+    "enrolled_voters": 1,
+    "pending_approvals": 1,
+    "missing": [
+      "text"
+    ],
+    "positions": [
+      {
+        "id": 1,
+        "title": "text",
+        "scope_kind": "text",
+        "scope_district": "text",
+        "scope_section": "text",
+        "scope_label": "text",
+        "min_license_rank": 1,
+        "min_age": 1,
+        "max_age": 1,
+        "sex_rule": "text",
+        "s1_seconds": 1,
+        "s2_seconds": 1,
+        "state": "s1_open",
+        "nominee_count": 1
+      }
+    ],
+    "presets": [
+      {
+        "preset": "text",
+        "title": "text"
+      }
+    ]
+  },
+  "StagesBody": {
+    "stage1_name": "text",
+    "stage2_name": "text",
+    "seconds": 1
+  },
+  "PositionBody": {
+    "title": "text",
+    "scope": "national",
+    "district": "text",
+    "section": "text",
+    "min_license_rank": 1,
+    "min_age": 1,
+    "max_age": 1,
+    "sex_rule": "text",
+    "s1_seconds": 1,
+    "s2_seconds": 1
+  },
+  "PresetBody": {
+    "preset": "text"
+  },
+  "OrderBody": {
+    "ids": [
+      1
+    ]
+  },
+  "Nominees": {
+    "nominees": [
+      {
+        "id": 1,
+        "voter_id": 1,
+        "name": "Invented",
+        "outside_person": true,
+        "qualified": true,
+        "qualification_reason": "text",
+        "exception_reason": "text"
+      }
+    ],
+    "voters": [
+      {
+        "id": 1,
+        "name": "Invented",
+        "license_number": "text",
+        "qualified": true,
+        "qualification_reason": "text"
+      }
+    ]
+  },
+  "RollNomineeBody": {
+    "voter_id": 1,
+    "confirm_exception": true
+  },
+  "OutsideNomineeBody": {
+    "name": "Invented",
+    "note": "text"
+  },
+  "Roll": {
+    "voters": [
+      {
+        "first_name": "text",
+        "middle_name": "text",
+        "last_name": "text",
+        "license_number": "text",
+        "birth_date": "text",
+        "sex": "text",
+        "district": "text",
+        "section": "text",
+        "license_level": "text"
+      }
+    ]
+  },
+  "ImportPreview": {
+    "rows": [
+      {
+        "row": 1,
+        "status": "open",
+        "reasons": [
+          "text"
+        ],
+        "voter": {
+          "first_name": "text",
+          "middle_name": "text",
+          "last_name": "text",
+          "license_number": "text",
+          "birth_date": "text",
+          "sex": "text",
+          "district": "text",
+          "section": "text",
+          "license_level": "text"
+        }
+      }
+    ]
+  },
+  "ImportDone": {
+    "new": 1,
+    "changed": 1
+  },
+  "References": {
+    "districts": [
+      "text"
+    ],
+    "sections": [
+      {
+        "district": "text",
+        "section": "text"
+      }
+    ],
+    "license_levels": [
+      "text"
+    ]
+  },
+  "ReferenceBody": {
+    "action": "district",
+    "name": "Invented",
+    "district": "text",
+    "old_name": "text",
+    "levels": [
+      "text"
+    ]
+  },
+  "Corrections": {
+    "corrections": [
+      {
+        "id": 1,
+        "voter_name": "text",
+        "field": "text",
+        "old_value": "text",
+        "new_value": "text",
+        "status": "open",
+        "decided_at": "text",
+        "high_risk": true,
+        "post_opening_r_warning": true
+      }
+    ]
+  },
+  "ReasonBody": {
+    "reason": "text"
+  },
+  "Enrollments": {
+    "enrolled": 1,
+    "roll": 1,
+    "voter_url": "text",
+    "rows": [
+      {
+        "device_id": 1,
+        "voter_name": "text",
+        "section": "text",
+        "enrolled_at": "text",
+        "label": "text",
+        "status": "open",
+        "locked": true,
+        "revoked_reason": "text"
+      }
+    ]
+  },
+  "Settings": {
+    "s1_default_seconds": 1,
+    "s2_default_seconds": 1,
+    "approve_enrollments": true,
+    "voter_address": "text"
+  },
+  "Console": {
+    "election": {
+      "id": 1,
+      "name": "Invented",
+      "date": "2026-12-24",
+      "scope": "national",
+      "status": "open"
+    },
+    "clock": {
+      "now_utc": "text",
+      "ok": true,
+      "confirmed": true,
+      "jumped": true
+    },
+    "session": {
+      "id": 1,
+      "position_id": 1,
+      "stage": 1,
+      "stage_label": "text",
+      "phase": "open",
+      "remaining_ms": 1,
+      "suspended": true,
+      "turnout": 1,
+      "registered": 1
+    },
+    "positions": [
+      {
+        "id": 1,
+        "title": "text",
+        "state": "s1_open",
+        "state_label": "text",
+        "registered": 1,
+        "nominee_count": 1,
+        "unopposed": true,
+        "start_block": "text",
+        "closed_session": 1,
+        "counted": true
+      }
+    ],
+    "audit": [
+      {
+        "at": "text",
+        "actor": "text",
+        "action": "district"
+      }
+    ]
+  },
+  "SecondsBody": {
+    "seconds": 1
+  },
+  "VacateBody": {
+    "reason": "text",
+    "allow_previous_holder": true
+  },
+  "Started": {
+    "session_id": 1,
+    "unopposed": true
+  },
+  "Reconciliation": {
+    "r1": {
+      "pass": true,
+      "detail": "text"
+    },
+    "r2": {
+      "pass": true,
+      "detail": "text"
+    },
+    "r3": {
+      "pass": true,
+      "detail": "text"
+    },
+    "flags": [
+      {
+        "voter_id": 1,
+        "reason": "text"
+      }
+    ],
+    "acknowledged": true,
+    "allows_tally": true,
+    "allows_publish": true,
+    "notes": [
+      "text"
+    ]
+  },
+  "NoteBody": {
+    "note": "text"
+  },
+  "Acknowledged": {
+    "published": true
+  },
+  "Review": {
+    "stage": 1,
+    "published": true,
+    "registered": 1,
+    "counts": [
+      {
+        "nominee_id": 1,
+        "name": "Invented",
+        "votes": 1
+      }
+    ],
+    "abstain": 1,
+    "invalid": 1,
+    "top3": {
+      "ranked": [
+        {
+          "nominee_id": 1,
+          "name": "Invented",
+          "votes": 1
+        }
+      ],
+      "tied": [
+        1
+      ],
+      "preselected": [
+        1
+      ]
+    },
+    "tie": [
+      {
+        "nominee_id": 1,
+        "name": "Invented",
+        "votes": 1
+      }
+    ]
+  },
+  "Top3Body": {
+    "advance": [
+      1
+    ],
+    "disqualify": [
+      1
+    ]
+  },
+  "TieBody": {
+    "winner": 1
+  },
+  "VerifyBody": {
+    "code": "text"
+  },
+  "Verification": {
+    "status": "open",
+    "position_title": "text",
+    "stage": 1,
+    "stage_label": "text"
+  }
+}

@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 pub use error::StoreError;
 use roll::{ReferenceData, Voter};
 pub use sessions::{
-    ApprovalWrite, CloseTrigger, EvidenceFacts, PrintFacts, PrintPositionFacts, PrintVacancy,
+    ApprovalWrite, BallotLocation, CloseTrigger, EvidenceFacts, PrintFacts, PrintPositionFacts, PrintVacancy,
     PublishCheck, PublishDecision, PublishResult, PublishedBallots, PublishedResult,
     R5_NOTE_MAX_CHARS, ReconciliationReport, SealedBallot, SealedSession, SessionFacts,
     SessionRecord, SpoolState, StartedSession, StartupReport, StoredApproval, StoredTally,

@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { api } from "./api";
 
+// `LiveState` is built by hand on the server, so it is not in `types.ts`.
+
 /** The keys of `state_json` in `crates/server/src/live.rs`. */
 export interface LiveState {
   version: number;

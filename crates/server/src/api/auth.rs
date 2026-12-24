@@ -17,15 +17,21 @@ use serde::Deserialize;
 use store::StoreError;
 
 use crate::AppState;
-use crate::api::{ApiError, ApiJson};
+use crate::api::types::{Account, OkBody};
+use crate::api::{ApiError, ApiJson, operate, setup, verify};
 use crate::operator::{NewOperator, verify_password};
 use crate::session::{AuthenticatedOperator, SESSION_COOKIE};
 use crate::web;
 
 pub(super) fn router(state: &AppState) -> Router<AppState> {
-    // Later operator routes (setup, live, verify) join this router.
+    let laptop_signed_in = operate::laptop_router()
+        .route_layer(middleware::from_fn(allow_this_machine));
     let signed_in = Router::new()
         .route("/api/auth/logout", post(logout))
+        .merge(setup::router())
+        .merge(operate::router())
+        .merge(verify::router())
+        .merge(laptop_signed_in)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_operator,
@@ -147,7 +153,9 @@ async fn start_session(
     if let Some(cookie) = web::set_cookie_header(SESSION_COOKIE, &token) {
         cookies.append(header::SET_COOKIE, cookie);
     }
-    let body = Json(serde_json::json!({ "username": username }));
+    let body = Json(Account {
+        username: username.to_owned(),
+    });
     Ok((cookies, body).into_response())
 }
 
@@ -238,7 +246,7 @@ async fn logout(
     if let Some(cookie) = web::clear_cookie_header(SESSION_COOKIE) {
         cookies.append(header::SET_COOKIE, cookie);
     }
-    let body = Json(serde_json::json!({ "ok": true }));
+    let body = Json(OkBody { ok: true });
     Ok((cookies, body).into_response())
 }
 
@@ -246,7 +254,10 @@ async fn logout(
 /// screen.
 async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
     if let Some(operator) = signed_in_operator(&state, &headers) {
-        return Ok(Json(serde_json::json!({ "username": operator.username })).into_response());
+        return Ok(Json(Account {
+            username: operator.username,
+        })
+        .into_response());
     }
     if state.store.operator().await?.is_none() {
         return Err(ApiError::new(

@@ -25,7 +25,7 @@ const BACK: &str = "/operator/elections";
 
 /// Why a position's Start button is disabled, in the order the reasons are checked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StartBlock {
+pub(crate) enum StartBlock {
     ElectionNotOpen,
     ChecksIncomplete,
     PositionNotReady,
@@ -34,7 +34,7 @@ enum StartBlock {
 }
 
 impl StartBlock {
-    fn text(self) -> &'static str {
+    pub(crate) fn text(self) -> &'static str {
         match self {
             Self::ElectionNotOpen => "election not open",
             Self::ChecksIncomplete => "start-up checks incomplete",
@@ -44,7 +44,7 @@ impl StartBlock {
         }
     }
 
-    fn reason_id(self) -> &'static str {
+    pub(crate) fn reason_id(self) -> &'static str {
         match self {
             Self::ElectionNotOpen => "block-reason-election-not-open",
             Self::ChecksIncomplete => "block-reason-checks-incomplete",
@@ -56,7 +56,7 @@ impl StartBlock {
 }
 
 /// The reason Start is disabled for `position`, or `None` if it could start.
-fn start_block(
+pub(crate) fn start_block(
     election_open: bool,
     gate: Option<GateRefusal>,
     position: &PositionRecord,

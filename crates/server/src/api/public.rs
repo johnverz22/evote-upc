@@ -10,6 +10,7 @@ use axum::{
 use election_core::merkle::to_hex;
 
 use crate::api::ApiError;
+use crate::api::types::PublishedList;
 use crate::results::{load_all, result_json};
 use crate::{AppState, live};
 
@@ -65,11 +66,11 @@ async fn ballots(
         .await?
         .ok_or_else(not_found)?;
     let hashes: Vec<String> = list.hashes.iter().map(to_hex).collect();
-    Ok(Json(serde_json::json!({
-        "session_id": session_id,
-        "count": list.count,
-        "merkle_root": to_hex(&list.root),
-        "hashes": hashes,
-    }))
+    Ok(Json(PublishedList {
+        session_id,
+        count: list.count,
+        merkle_root: to_hex(&list.root),
+        hashes,
+    })
     .into_response())
 }

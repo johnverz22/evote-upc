@@ -20,7 +20,7 @@ const CODE_MISSING: &str = "This code is not in the published ballot list.";
 const CODE_NOTE: &str =
     "A match shows your ballot was counted in this session. It does not show what you chose.";
 /// Exactly `N` bytes of hex, after trimming whitespace and lowercasing.
-fn parse_hex<const N: usize>(raw: &str) -> Option<[u8; N]> {
+pub(crate) fn parse_hex<const N: usize>(raw: &str) -> Option<[u8; N]> {
     let raw = raw.trim().to_lowercase();
     if raw.len() != N * 2 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;

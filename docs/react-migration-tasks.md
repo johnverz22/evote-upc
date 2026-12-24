@@ -38,10 +38,10 @@ Each task removes its code, routes, tests and docs together and leaves `check.sh
 - [x] T2.2 Public: session state and events (move from `/session/*`, update `frontend/src/lib/live.ts`), results, published ballots.
 - [x] T2.3 Voter: enroll match, confirm, pin, status, unlock, ballot, submit. Port submit and secrecy tests.
 - [x] T2.4 Sign-in: first-run `setup-operator` (loopback only), login, logout, me. Operator routes loopback only unless a setting allows LAN. Same-origin check instead of CSRF token.
-- [ ] T2.5 Setup: elections, positions, nominees, roll and import, corrections, enrollments, open, close.
-- [ ] T2.6 Live: console, start, close, extend, resume, void, vacate, top3, tie, publish.
-- [ ] T2.7 `POST /api/verify`: counted, recorded but open, or not found. Never the choice; no logging.
-- [ ] T2.8 Shared request and response types (for example `ts-rs`).
+- [~] T2.5 Setup: elections, positions, nominees, roll and import, corrections, enrollments, open, close.
+- [~] T2.6 Live: console, start, close, extend, resume, void, vacate, top3, tie, publish.
+- [~] T2.7 `POST /api/verify`: counted, recorded but open, or not found. Never the choice; no logging.
+- [~] T2.8 Shared request and response types: `api/types.rs` and `frontend/src/lib/types.ts`, held together by `api-samples.json` (a Rust test and `tsc` both check it). No new dependency. The live state stays in `lib/live.ts`.
 
 ## Phase 3: embed
 

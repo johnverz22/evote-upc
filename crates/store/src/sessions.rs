@@ -18,6 +18,17 @@ pub enum CloseTrigger {
     Operator,
 }
 
+/// Where a receipted ballot is, for the operator's receipt check. It says
+/// nothing about the choice or the voter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BallotLocation {
+    pub election_id: i64,
+    pub position_title: String,
+    pub stage: Stage,
+    /// The session's result is published.
+    pub counted: bool,
+}
+
 /// A session that has just been opened.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StartedSession {
@@ -720,6 +731,55 @@ impl Store {
         .fetch_optional(&self.main_read)
         .await?;
         Ok(matches!(gate, Some((true, true))))
+    }
+
+    /// Finds the ballot with this inclusion hash in any session, whether it
+    /// is still in the spool or already in `ballots.db`. `None` when there is
+    /// no such ballot, or its session is voided. Writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Busy`] when the writer queue is full, a spool error, or a
+    /// database error.
+    pub async fn find_ballot(
+        &self,
+        hash: &[u8; 32],
+    ) -> Result<Option<BallotLocation>, StoreError> {
+        // The spool first: the writer moves a ballot to `ballots.db` before it
+        // deletes the segment, so a batch between the two reads cannot hide it.
+        let mut session_id = self.writer.spooled_session(*hash).await?;
+        if session_id.is_none() {
+            let row: Option<(i64,)> = sqlx::query_as(
+                "SELECT position_session_id FROM ballots WHERE inclusion_hash = ?",
+            )
+            .bind(hash.as_slice())
+            .fetch_optional(&self.ballots_read)
+            .await?;
+            session_id = row.map(|(id,)| id);
+        }
+        let Some(session_id) = session_id else {
+            return Ok(None);
+        };
+        let row: Option<(i64, String, i64, bool, bool)> = sqlx::query_as(
+            "SELECT p.election_id, p.title, s.stage,
+                    t.published_at IS NOT NULL, s.voided_at IS NOT NULL
+             FROM position_sessions s
+             JOIN positions p ON p.id = s.position_id
+             LEFT JOIN tallies t ON t.position_session_id = s.id
+             WHERE s.id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.main_read)
+        .await?;
+        Ok(row.and_then(|(election_id, position_title, stage, counted, voided)| {
+            let stage = Stage::from_number(stage)?;
+            (!voided).then_some(BallotLocation {
+                election_id,
+                position_title,
+                stage,
+                counted,
+            })
+        }))
     }
 
     /// The published ballot list of one session (M7.5-B): `None` unless the

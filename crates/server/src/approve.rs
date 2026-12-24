@@ -28,7 +28,7 @@ use crate::{AppState, operator_error_response, operator_message_response, ui};
 
 /// The rules record why a nominee was disqualified or how a tie was settled.
 /// The operator confirms instead of typing, so these fixed words are stored.
-const DISQUALIFIED: &str = "disqualified by the operator";
+pub(crate) const DISQUALIFIED: &str = "disqualified by the operator";
 const TIE_CHOSEN: &str = "third place chosen by the operator";
 
 /// What the operator chose on the form.

@@ -28,14 +28,19 @@ use crate::voter_web::tests::{
 use crate::{app_for_server, app_with_controller};
 
 const CODE: &str = "0123456789abcdef0123456789abcdef";
-const HOST: &str = "127.0.0.1:8080";
+pub(super) const HOST: &str = "127.0.0.1:8080";
 const PASSWORD: &str = "correct-horse-battery-staple";
 
 fn sealed_hex(fill: &str) -> String {
     fill.repeat(304)
 }
 
-fn request(method: Method, uri: &str, cookies: &str, body: Option<&Value>) -> Request<Body> {
+pub(super) fn request(
+    method: Method,
+    uri: &str,
+    cookies: &str,
+    body: Option<&Value>,
+) -> Request<Body> {
     let mut builder = Request::builder()
         .method(method)
         .uri(uri)
@@ -50,12 +55,12 @@ fn request(method: Method, uri: &str, cookies: &str, body: Option<&Value>) -> Re
     builder.body(body).unwrap()
 }
 
-async fn send(app: &Router, request: Request<Body>) -> Response {
+pub(super) async fn send(app: &Router, request: Request<Body>) -> Response {
     app.clone().oneshot(request).await.unwrap()
 }
 
 /// A request from the server laptop itself.
-fn local(mut request: Request<Body>) -> Request<Body> {
+pub(super) fn local(mut request: Request<Body>) -> Request<Body> {
     request
         .extensions_mut()
         .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40_000))));
@@ -63,27 +68,27 @@ fn local(mut request: Request<Body>) -> Request<Body> {
 }
 
 /// A request from another machine on the venue network.
-fn remote(mut request: Request<Body>) -> Request<Body> {
+pub(super) fn remote(mut request: Request<Body>) -> Request<Body> {
     request
         .extensions_mut()
         .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 20], 40_000))));
     request
 }
 
-async fn get(app: &Router, uri: &str, cookies: &str) -> Response {
+pub(super) async fn get(app: &Router, uri: &str, cookies: &str) -> Response {
     send(app, request(Method::GET, uri, cookies, None)).await
 }
 
-async fn post(app: &Router, uri: &str, cookies: &str, body: Value) -> Response {
+pub(super) async fn post(app: &Router, uri: &str, cookies: &str, body: Value) -> Response {
     send(app, request(Method::POST, uri, cookies, Some(&body))).await
 }
 
-async fn json_of(response: Response) -> Value {
+pub(super) async fn json_of(response: Response) -> Value {
     serde_json::from_str(&body_string(response).await).unwrap()
 }
 
 /// Checks the status and the `{code, message}` shape.
-async fn assert_error(response: Response, status: StatusCode, code: &str) {
+pub(super) async fn assert_error(response: Response, status: StatusCode, code: &str) {
     assert_eq!(response.status(), status);
     let body = json_of(response).await;
     assert_eq!(body["code"], code, "{body}");
