@@ -315,6 +315,9 @@ struct Inner {
     /// Sessions that are closed but whose final batch has not finished (M6.6).
     /// Retried by every `tick`; the replay at the next start covers a crash.
     final_batches: Mutex<Vec<i64>>,
+    /// Sealed sessions waiting for their automatic count. Each is tried once;
+    /// after a failure the session stays closed and the operator retries.
+    uncounted: Mutex<Vec<i64>>,
 }
 
 /// Cheap to clone; all clones drive the same session.
@@ -356,6 +359,7 @@ impl SessionController {
                 gate: StartupGate::new(report),
                 watchdog: Mutex::new(Watchdog::default()),
                 final_batches: Mutex::new(Vec::new()),
+                uncounted: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -507,6 +511,10 @@ impl SessionController {
             // process stopped move to ballots.db now, after the sessions are
             // suspended and before the listener binds (M6 decision 15).
             this.inner.store.replay_spool().await?;
+            // A stop between a close and its count leaves the session without
+            // a tally: the next tick finishes it and queues the count.
+            let uncounted = this.inner.store.uncounted_sessions().await?;
+            lock(&this.inner.final_batches).extend(uncounted);
             Ok(Recovery {
                 newly_suspended,
                 waiting_session,
@@ -813,10 +821,28 @@ impl SessionController {
                     lock(&this.inner.final_batches).extend(pending[done..].iter().copied());
                     return Err(error.into());
                 }
+                lock(&this.inner.uncounted).push(*session_id);
             }
             Ok(())
         })
         .await
+    }
+
+    /// Counts every session that closed since the last call. The result is
+    /// stored unpublished; publishing stays the operator's action.
+    ///
+    /// A failure is logged and not retried here: the session stays closed with
+    /// its ballot key, and the operator runs the count again from the console.
+    pub async fn count_closed(&self, binary_hash: &str) {
+        let due = std::mem::take(&mut *lock(&self.inner.uncounted));
+        for session_id in due {
+            let result =
+                crate::tally::run_tally(&self.inner.store, session_id, binary_hash.to_owned())
+                    .await;
+            if let Err(error) = result {
+                tracing::warn!(session_id, %error, "automatic count failed; session stays closed");
+            }
+        }
     }
 
     /// Compares how far the two clocks moved since the last call (decision 12).

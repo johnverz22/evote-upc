@@ -359,6 +359,11 @@ async fn live_data(
             @if let Some(session_id) = reconcile_session {
                 " "
                 (ui::link_button(
+                    "Counts and publish",
+                    &format!("/operator/elections/{election_id}/sessions/{session_id}/tally"),
+                ))
+                " "
+                (ui::link_button(
                     "Reconciliation",
                     &format!("/operator/elections/{election_id}/sessions/{session_id}/reconciliation"),
                 ))

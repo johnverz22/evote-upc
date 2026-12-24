@@ -505,6 +505,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_closed_session_is_counted_automatically_and_left_unpublished() {
+        let s = setup(false, false).await;
+        // Nothing is counted while voting is open.
+        s.f.controller.count_closed(&"b1".repeat(32)).await;
+        assert!(s.f.store.stored_tally(s.session).await.unwrap().is_none());
+
+        s.f.controller.close_now(s.session).await.unwrap();
+        s.f.controller.count_closed(&"b1".repeat(32)).await;
+        let stored = s.f.store.stored_tally(s.session).await.unwrap().unwrap();
+        assert!(!stored.published);
+        assert_eq!(s.audit("tally_computed").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_automatic_count_is_not_repeated_and_keeps_the_key() {
+        let s = setup(true, true).await;
+        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(s.f._dir.path().join(store::BALLOTS_DB))
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO ballots (id, position_session_id, sealed_payload, inclusion_hash)
+             VALUES (?, ?, x'01', ?)",
+        )
+        .bind([7_u8; 16].as_slice())
+        .bind(s.session)
+        .bind([7_u8; 32].as_slice())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let runs_before = s.audit("reconciliation").await.len();
+        for _ in 0..2 {
+            s.f.controller.count_closed(&"b1".repeat(32)).await;
+        }
+        assert!(s.f.store.stored_tally(s.session).await.unwrap().is_none());
+        assert!(
+            s.f.store
+                .ballot_private_key(s.session)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(s.audit("reconciliation").await.len(), runs_before + 1);
+    }
+
+    #[tokio::test]
+    async fn a_restart_counts_a_session_that_closed_without_a_tally() {
+        let s = setup(true, true).await;
+        let restarted = crate::controller::SessionController::new(
+            s.f.store.clone(),
+            crate::clock::Clocks::manual().0,
+        );
+        restarted.recover().await.unwrap();
+        restarted.tick().await.unwrap();
+        restarted.count_closed(&"b1".repeat(32)).await;
+        assert!(s.f.store.stored_tally(s.session).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
     async fn the_operator_session_is_still_needed() {
         let s = setup(true, true).await;
         let request = Request::get(&s.uri)

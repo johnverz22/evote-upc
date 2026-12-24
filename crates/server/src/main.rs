@@ -90,7 +90,7 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("cannot listen on {addr}"))?;
     tracing::info!(%addr, "listening");
 
-    drive(controller.clone());
+    drive(controller.clone(), binary_hash.clone());
 
     let tally = server::tally::TallyConfig { binary_hash };
 
@@ -107,7 +107,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// Runs the time-driven session work for as long as the server lives.
-fn drive(controller: SessionController) {
+fn drive(controller: SessionController, binary_hash: String) {
     let ticker = controller.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(250));
@@ -116,6 +116,7 @@ fn drive(controller: SessionController) {
             if let Err(error) = ticker.tick().await {
                 tracing::warn!(%error, "session tick failed; retrying");
             }
+            ticker.count_closed(&binary_hash).await;
         }
     });
     tokio::spawn(async move {

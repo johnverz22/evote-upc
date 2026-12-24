@@ -71,7 +71,7 @@ test.describe('Live Watchable Demo', () => {
     await operatorPage.goto(
       `${server.baseUrl}/operator/elections/${seeded.electionId}/sessions/${sessionId}/tally`
     );
-    await operatorPage.getByRole('button', { name: 'Count the ballots' }).click();
+    await operatorPage.getByRole('button', { name: 'Show result' }).click();
     await operatorPage.waitForTimeout(pauseMs);
 
     // Show venue display & public results

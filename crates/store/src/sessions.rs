@@ -896,6 +896,23 @@ impl Store {
         self.reconcile_session(session_id, spool).await
     }
 
+    /// Closed, unvoided sessions that have no stored tally, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn uncounted_sessions(&self) -> Result<Vec<i64>, StoreError> {
+        let rows: Vec<(i64,)> = sqlx::query_as(
+            "SELECT s.id FROM position_sessions s
+             WHERE s.closed_at IS NOT NULL AND s.voided_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM tallies t WHERE t.position_session_id = s.id)
+             ORDER BY s.id",
+        )
+        .fetch_all(&self.main_read)
+        .await?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
     /// The facts the stage rules need for a closed, unvoided session.
     ///
     /// # Errors

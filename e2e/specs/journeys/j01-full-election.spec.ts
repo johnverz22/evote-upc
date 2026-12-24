@@ -73,14 +73,14 @@ test.describe('Golden journey J-01 @p0', () => {
     await operatorPage.getByRole('button', { name: 'Run again' }).click();
     await expect(operatorPage.locator('body')).toContainText(/25/);
 
-    // OP-30: Before counting, /results shows nothing; after counting, auto-release publishes to /results & /display
+    // OP-30: Before counting, /results shows nothing; after Show result, it is published to /results & /display
     await operatorPage.goto(`${server.baseUrl}/results`);
     await expect(operatorPage.locator('body')).not.toContainText(seeded.nomineeNames[0]);
 
     await operatorPage.goto(
       `${server.baseUrl}/operator/elections/${seeded.electionId}/sessions/${sessionId}/tally`
     );
-    await operatorPage.getByRole('button', { name: 'Count the ballots' }).click();
+    await operatorPage.getByRole('button', { name: 'Show result' }).click();
 
     // VO-34: Public results & display show the auto-released result with 17, 5, 3 votes
     await operatorPage.goto(`${server.baseUrl}/results`);

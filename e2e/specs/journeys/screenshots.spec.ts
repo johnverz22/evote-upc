@@ -184,7 +184,7 @@ test.describe('Screenshot tour of every page', () => {
       `${base}/operator/elections/${electionId}/sessions/${sessionId}/tally`
     );
     await shot(op, 'operator-tally');
-    await op.getByRole('button', { name: 'Count the ballots' }).click();
+    await op.getByRole('button', { name: 'Show result' }).click();
 
     await op.goto(`${base}/operator/audit`);
     await shot(op, 'operator-audit-final');
