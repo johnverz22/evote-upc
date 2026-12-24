@@ -1,18 +1,35 @@
 @import "tailwindcss";
 @import "../../crates/web-assets/styles/tokens.css";
 
+/* Color names match the mockups (docs/mockups). */
 @theme inline {
   --color-primary: var(--primary);
-  --color-on-primary: var(--on-primary);
+  --color-on: var(--on-primary);
   --color-secondary: var(--secondary);
   --color-bg: var(--bg);
   --color-surface: var(--surface);
-  --color-text: var(--text);
+  --color-ink: var(--text);
   --color-muted: var(--muted);
+  --color-line: var(--border);
   --color-divider: var(--divider);
+  --color-ok: var(--ok);
+  --color-okbg: var(--ok-bg);
+  --color-warn: var(--warn);
+  --color-warnbg: var(--warn-bg);
+  --color-err: var(--error);
+  --color-errbg: var(--error-bg);
 }
 
-body {
-  background: var(--bg);
-  color: var(--text);
+@layer base {
+  :root {
+    color-scheme: light dark;
+  }
+  body {
+    background: var(--bg);
+    color: var(--text);
+  }
+  :focus-visible {
+    outline: 3px solid var(--secondary);
+    outline-offset: 2px;
+  }
 }

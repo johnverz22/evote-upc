@@ -13,5 +13,6 @@ image=evote-rust-tools:1.97.0
 docker build --target rust-tools --tag "$image" "$repo_root"
 docker run --rm \
     --volume "$repo_root:/workspace" \
+    --volume /workspace/frontend/node_modules \
     --workdir /workspace \
     "$image" "$@"

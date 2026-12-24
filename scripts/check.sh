@@ -15,6 +15,8 @@ done
 ./scripts/gen-css.sh --check
 
 cargo fmt --all --check
+# Built first so that clippy and the tests see the embedded app.
+./scripts/build-frontend.sh
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo deny check

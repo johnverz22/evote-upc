@@ -45,8 +45,8 @@ Each task removes its code, routes, tests and docs together and leaves `check.sh
 
 ## Phase 3: embed
 
-- [ ] T3.1 Embed `frontend/dist` in the binary; serve `index.html` for app routes and hashed files under `/static/` (`/assets/` is taken by the old files). Build scripts run npm first.
-- [ ] T3.2 Shared components: button, field, card, dialog, table, toast, stepper, empty state.
+- [~] T3.1 Embed `frontend/dist` in the binary; serve `index.html` for app routes (under `/app` until T7, because the old pages own `/` and `/operator`) and hashed files under `/static/` (`/assets/` is taken by the old files). Build scripts run npm first.
+- [x] T3.2 Shared components: button, field, card, dialog, table, toast, stepper, empty state.
 
 ## Phase 4: voter app
 

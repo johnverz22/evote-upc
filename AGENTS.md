@@ -22,7 +22,7 @@ Read the relevant sections before changing behavior. If the documents are unclea
 - `./scripts/in-rust-container.sh ./scripts/check.sh`: format check, clippy with warnings denied, tests, cargo-deny and cargo-audit. Run before saying work is done.
 - `./scripts/in-rust-container.sh ./scripts/build-release.sh`: protected release build.
 - `./scripts/gen-css.sh`: regenerate `app.css` after changing `crates/web-assets/styles/`, templates or page markup classes.
-- `cd frontend && npm ci && npm run build`: type check and build the React app. `npm run dev` proxies to the server on port 8080.
+- `cd frontend && npm ci && npm run build`: type check and build the React app. The server embeds `frontend/dist` and serves it under `/app` until T7; a release build fails without it, a debug build does not. `npm run dev` proxies to the server on port 8080.
 - `cargo run -p server`: serves on `127.0.0.1:8080` (override with `EVOTE_ADDR`).
 
 ## Architecture boundaries

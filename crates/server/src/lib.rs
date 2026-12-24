@@ -18,6 +18,7 @@ use store::{ElectionScope, PositionInput, Store, StoreError};
 
 mod actions;
 mod api;
+mod app_shell;
 pub mod approve;
 mod audit_route;
 pub mod clock;
@@ -445,6 +446,7 @@ fn router(state: AppState) -> Router {
         .route("/operator/login", get(login_page).post(login_submit))
         .merge(protected_operator)
         .merge(voter_routes)
+        .merge(app_shell::router())
         .layer(middleware::from_fn(web::csrf));
 
     pages
@@ -456,7 +458,9 @@ fn router(state: AppState) -> Router {
 
 /// Applies a restrictive same-origin policy to every response, including errors.
 async fn security_headers(request: axum::extract::Request, next: Next) -> Response {
+    let hashed_file = request.uri().path().starts_with("/static/");
     let mut response = next.run(request).await;
+    let status = response.status();
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
@@ -475,7 +479,11 @@ async fn security_headers(request: axum::extract::Request, next: Next) -> Respon
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // The names of the React build's files change with their content, so a
+    // found one keeps the long cache lifetime its handler set.
+    if !(hashed_file && status == StatusCode::OK) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     response
 }
 

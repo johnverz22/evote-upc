@@ -1,5 +1,8 @@
 # syntax=docker/dockerfile:1
 
+# Node builds the React app that the server embeds.
+FROM node:22-slim AS node
+
 FROM rust:1.97.0-slim AS rust-tools
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -9,6 +12,10 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git curl ca-certificates libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm
 
 # Keep the repository check tools available in a cached, reproducible container.
 RUN cargo install --locked --version 0.22.3 cargo-deny \
@@ -28,12 +35,20 @@ RUN rustup toolchain install nightly-2026-12-05 --profile minimal \
     && rustup component add llvm-tools-preview --toolchain nightly-2026-12-05 \
     && cargo install --locked --version 0.13.2 cargo-fuzz
 
+FROM node AS frontend
+
+WORKDIR /app
+COPY frontend ./frontend
+COPY crates/web-assets/styles ./crates/web-assets/styles
+RUN cd frontend && npm ci && npm run build
+
 FROM rust:1.97.0-slim AS builder
 
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
+COPY --from=frontend /app/frontend/dist ./frontend/dist
 
 # Protected release build (docs/software-plan.md section 11.1):
 # remap paths so source/build paths are not embedded, and only copy the binary.
