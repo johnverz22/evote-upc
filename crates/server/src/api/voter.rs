@@ -174,9 +174,7 @@ async fn enroll_record(
     let sections: Vec<_> = refs
         .sections
         .iter()
-        .map(|(district, section)| {
-            serde_json::json!({ "district": district, "section": section })
-        })
+        .map(|(district, section)| serde_json::json!({ "district": district, "section": section }))
         .collect();
     Ok(Json(serde_json::json!({
         "voter": {
@@ -264,7 +262,9 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
             "expired"
         }
     };
-    let enrollment_open = election.as_ref().is_some_and(|e| e.status == "registration");
+    let enrollment_open = election
+        .as_ref()
+        .is_some_and(|e| e.status == "registration");
     let body = Json(serde_json::json!({
         "election": election.map(|e| e.name),
         "enrollment_open": enrollment_open,

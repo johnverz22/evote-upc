@@ -178,7 +178,9 @@ pub(crate) enum MatchRefusal {
     Closed,
     RateLimited(Duration),
     /// No record matches. Carries the election name for the form.
-    NoMatch { election: String },
+    NoMatch {
+        election: String,
+    },
     Store(StoreError),
 }
 

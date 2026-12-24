@@ -110,7 +110,11 @@ where
                     StatusCode::UNSUPPORTED_MEDIA_TYPE => "not_json",
                     _ => "bad_request",
                 };
-                Err(ApiError::new(status, code, "The request could not be read."))
+                Err(ApiError::new(
+                    status,
+                    code,
+                    "The request could not be read.",
+                ))
             }
         }
     }

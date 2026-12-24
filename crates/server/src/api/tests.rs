@@ -156,7 +156,13 @@ impl Phones {
 
     /// Unlocks and returns the device and voter cookies together.
     async fn unlock(&self, device: &str, pin: &str) -> String {
-        let response = post(&self.app, "/api/voter/unlock", device, json!({ "pin": pin })).await;
+        let response = post(
+            &self.app,
+            "/api/voter/unlock",
+            device,
+            json!({ "pin": pin }),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
         let voter = cookie_pair(&response, "evote_voter").unwrap();
         format!("{device}; {voter}")
@@ -436,12 +442,24 @@ async fn unlock_needs_an_open_position_and_the_right_pin() {
     assert_eq!(status["device"], "active");
     assert_eq!(status["unlocked"], false);
 
-    let early = post(&p.app, "/api/voter/unlock", &device, json!({ "pin": "4829" })).await;
+    let early = post(
+        &p.app,
+        "/api/voter/unlock",
+        &device,
+        json!({ "pin": "4829" }),
+    )
+    .await;
     assert_error(early, StatusCode::CONFLICT, "no_open_position").await;
 
     let position = open_with_position(&p.store, eid).await;
     let session = start_running(&p.controller, position).await;
-    let wrong = post(&p.app, "/api/voter/unlock", &device, json!({ "pin": "0000" })).await;
+    let wrong = post(
+        &p.app,
+        "/api/voter/unlock",
+        &device,
+        json!({ "pin": "0000" }),
+    )
+    .await;
     assert_error(wrong, StatusCode::UNPROCESSABLE_ENTITY, "wrong_pin").await;
 
     let cookies = p.unlock(&device, "4829").await;
@@ -493,7 +511,10 @@ async fn first_run_sign_in_me_and_logout() {
     assert_error(response, StatusCode::CONFLICT, "already_set_up").await;
 
     let signed_in = local(request(Method::GET, "/api/auth/me", &cookie, None));
-    assert_eq!(json_of(send(&app, signed_in).await).await["username"], "admin");
+    assert_eq!(
+        json_of(send(&app, signed_in).await).await["username"],
+        "admin"
+    );
 
     let logout = post_request("/api/auth/logout", &cookie, &json!({}));
     assert_eq!(send(&app, local(logout)).await.status(), StatusCode::OK);
