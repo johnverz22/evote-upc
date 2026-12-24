@@ -94,9 +94,15 @@ async fn main() -> anyhow::Result<()> {
 
     let tally = server::tally::TallyConfig { binary_hash };
 
+    // Operator sign-in over the API is for this machine unless switched on.
+    let operator_lan = std::env::var("EVOTE_OPERATOR_LAN").is_ok_and(|v| v == "1");
+    if operator_lan {
+        tracing::warn!("the operator API accepts other machines on the network");
+    }
+
     axum::serve(
         listener,
-        server::app_with_tally(controller, tally)
+        server::app_for_server(controller, tally, operator_lan)
             .into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async {

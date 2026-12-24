@@ -7,7 +7,7 @@ use std::{
 };
 
 use axum::{
-    Extension, Form,
+    Extension, Form, Json,
     extract::{ConnectInfo, FromRequestParts, Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     middleware::Next,
@@ -15,16 +15,16 @@ use axum::{
 };
 use election_core::{audit::sha256_hex, pin::validate_pin};
 use roll::{Voter, license_match_key, normalize_license, parse_birth_date_input, validate_voter};
-use serde::Deserialize;
-use store::{StagedCorrection, StoreError};
+use serde::{Deserialize, Serialize};
+use store::{DeviceRecord, NomineeRecord, StagedCorrection, StoreError};
 
 use crate::live;
 use crate::{
     AppState,
     enrollment::{
-        CookieCredentialStore, CredentialStore, DeviceAuthOutcome, ENROLL_COOKIE,
-        PIN_BUSY_RETRY_AFTER, PinHashBusy, UnlockOutcome, VOTER_COOKIE, authenticate_device,
-        device_label, now_unix_secs, set_cookie, unlock_attempt,
+        CookieCredentialStore, CredentialStore, DeviceAuthOutcome, ENROLL_COOKIE, EnrollmentTicket,
+        PIN_BUSY_RETRY_AFTER, PinHashBusy, UnlockOutcome, VOTER_COOKIE, VoterSession,
+        authenticate_device, device_label, now_unix_secs, set_cookie, unlock_attempt,
     },
     escape_html, operator_error_response, store_error_response, web,
 };
@@ -169,29 +169,33 @@ pub(crate) async fn enroll_match_page(State(state): State<AppState>) -> Response
 
 #[derive(Deserialize)]
 pub(crate) struct MatchForm {
-    license_number: String,
-    birth_date: String,
+    pub(crate) license_number: String,
+    pub(crate) birth_date: String,
 }
 
-pub(crate) async fn enroll_match_submit(
-    State(state): State<AppState>,
-    ClientIp(client_ip): ClientIp,
-    Form(form): Form<MatchForm>,
-) -> Response {
-    let live = match state.store.voter_election().await {
-        Ok(e) => e,
-        Err(err) => return store_error_response(err, "/enroll"),
-    };
+/// Why a license number and birthdate did not start an enrollment.
+pub(crate) enum MatchRefusal {
+    Closed,
+    RateLimited(Duration),
+    /// No record matches. Carries the election name for the form.
+    NoMatch { election: String },
+    Store(StoreError),
+}
+
+/// Matches a voter against the roll and issues an enrollment ticket.
+pub(crate) async fn match_voter(
+    state: &AppState,
+    client_ip: &str,
+    form: &MatchForm,
+) -> Result<String, MatchRefusal> {
+    let live = state
+        .store
+        .voter_election()
+        .await
+        .map_err(MatchRefusal::Store)?;
     // Enrollment closes when voting opens (`R` counts enrolled voters).
     let Some(election) = live.filter(|e| e.status == "registration") else {
-        return (
-            StatusCode::FORBIDDEN,
-            web::page(
-                "Voter Enrollment",
-                "<h1>Voter Enrollment</h1><p>Enrollment is not open.</p>",
-            ),
-        )
-            .into_response();
+        return Err(MatchRefusal::Closed);
     };
 
     // Voters type both values without dashes; dashes and spaces are accepted and
@@ -199,23 +203,21 @@ pub(crate) async fn enroll_match_submit(
     let normalized_license = license_match_key(&form.license_number);
     let license_hash = sha256_hex(normalized_license.as_bytes());
     let now = Instant::now();
-    if let Err(retry_after) = state.limits.check_match_at(&client_ip, &license_hash, now) {
-        return too_many_requests(retry_after);
-    }
+    state
+        .limits
+        .check_match_at(client_ip, &license_hash, now)
+        .map_err(MatchRefusal::RateLimited)?;
 
     let birth_input = parse_birth_date_input(&form.birth_date);
     let matched_voter = if normalized_license.is_empty() {
         None
     } else if let Some(birth_iso) = birth_input {
-        match state
+        state
             .store
             .find_voter_by_license(election.id, &normalized_license)
             .await
-        {
-            Ok(Some(voter)) if voter.voter.birth_date == birth_iso => Some(voter),
-            Ok(_) => None,
-            Err(err) => return store_error_response(err, "/enroll"),
-        }
+            .map_err(MatchRefusal::Store)?
+            .filter(|voter| voter.voter.birth_date == birth_iso)
     } else {
         None
     };
@@ -223,24 +225,46 @@ pub(crate) async fn enroll_match_submit(
     let Some(voter) = matched_voter else {
         state
             .limits
-            .record_match_failure_at(&client_ip, &license_hash, now);
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            render_enroll_match(&election.name, Some(MATCH_ERROR_MSG)),
-        )
-            .into_response();
+            .record_match_failure_at(client_ip, &license_hash, now);
+        return Err(MatchRefusal::NoMatch {
+            election: election.name,
+        });
     };
 
-    let birth_date = match store::parse_civil_date(&voter.voter.birth_date) {
-        Ok(d) => d,
-        Err(err) => return store_error_response(err, "/enroll"),
-    };
-    let ticket = state
+    let birth_date =
+        store::parse_civil_date(&voter.voter.birth_date).map_err(MatchRefusal::Store)?;
+    Ok(state
         .enroll_tickets
-        .issue(election.id, voter.id, birth_date);
-    let mut headers = HeaderMap::new();
-    set_cookie(&mut headers, web::set_cookie_header(ENROLL_COOKIE, &ticket));
-    (headers, Redirect::to("/enroll/confirm")).into_response()
+        .issue(election.id, voter.id, birth_date))
+}
+
+pub(crate) async fn enroll_match_submit(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Form(form): Form<MatchForm>,
+) -> Response {
+    match match_voter(&state, &client_ip, &form).await {
+        Ok(ticket) => {
+            let mut headers = HeaderMap::new();
+            set_cookie(&mut headers, web::set_cookie_header(ENROLL_COOKIE, &ticket));
+            (headers, Redirect::to("/enroll/confirm")).into_response()
+        }
+        Err(MatchRefusal::Closed) => (
+            StatusCode::FORBIDDEN,
+            web::page(
+                "Voter Enrollment",
+                "<h1>Voter Enrollment</h1><p>Enrollment is not open.</p>",
+            ),
+        )
+            .into_response(),
+        Err(MatchRefusal::RateLimited(retry_after)) => too_many_requests(retry_after),
+        Err(MatchRefusal::NoMatch { election }) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            render_enroll_match(&election, Some(MATCH_ERROR_MSG)),
+        )
+            .into_response(),
+        Err(MatchRefusal::Store(err)) => store_error_response(err, "/enroll"),
+    }
 }
 
 fn render_confirm_page(
@@ -336,31 +360,71 @@ fn render_confirm_page(
     web::page("Confirm Record", &body)
 }
 
+/// The roll record behind an enrollment ticket.
+pub(crate) struct TicketRecord {
+    pub(crate) token: String,
+    pub(crate) ticket: EnrollmentTicket,
+    pub(crate) voter: Voter,
+    /// Fields with a correction already waiting for the operator.
+    pub(crate) pending: Vec<String>,
+}
+
+/// A corrected record that did not pass validation.
+pub(crate) struct InvalidRecord {
+    pub(crate) candidate: Voter,
+    pub(crate) pending: Vec<String>,
+    pub(crate) errors: Vec<String>,
+}
+
+/// Why the confirm step did not go through.
+pub(crate) enum ConfirmRefusal {
+    /// No usable enrollment ticket: start again.
+    Expired,
+    Invalid(Box<InvalidRecord>),
+    Store(StoreError),
+}
+
+pub(crate) async fn ticket_record(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<TicketRecord, ConfirmRefusal> {
+    let token = web::cookie_value(headers, ENROLL_COOKIE).ok_or(ConfirmRefusal::Expired)?;
+    let ticket = state
+        .enroll_tickets
+        .get(&token)
+        .ok_or(ConfirmRefusal::Expired)?;
+    let record = state
+        .store
+        .voter_by_id(ticket.voter_id)
+        .await
+        .map_err(ConfirmRefusal::Store)?
+        .ok_or(ConfirmRefusal::Expired)?;
+    let pending = state
+        .store
+        .pending_correction_fields(ticket.voter_id)
+        .await
+        .map_err(ConfirmRefusal::Store)?;
+    Ok(TicketRecord {
+        token,
+        ticket,
+        voter: record.voter,
+        pending,
+    })
+}
+
 pub(crate) async fn enroll_confirm_page(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(token) = web::cookie_value(&headers, ENROLL_COOKIE) else {
-        return Redirect::to("/enroll").into_response();
-    };
-    let Some(ticket) = state.enroll_tickets.get(&token) else {
-        return Redirect::to("/enroll").into_response();
-    };
-    let voter = match state.store.voter_by_id(ticket.voter_id).await {
-        Ok(Some(v)) => v,
-        Ok(None) => return Redirect::to("/enroll").into_response(),
-        Err(err) => return store_error_response(err, "/enroll"),
-    };
-    let pending = match state.store.pending_correction_fields(ticket.voter_id).await {
-        Ok(p) => p,
-        Err(err) => return store_error_response(err, "/enroll"),
-    };
-    render_confirm_page(&voter.voter, &pending, &[]).into_response()
+    match ticket_record(&state, &headers).await {
+        Ok(record) => render_confirm_page(&record.voter, &record.pending, &[]).into_response(),
+        Err(refusal) => confirm_refusal_page(refusal),
+    }
 }
 
 #[derive(Deserialize)]
 pub(crate) struct ConfirmForm {
-    confirm: Option<String>,
+    pub(crate) confirm: Option<String>,
     first_name: Option<String>,
     middle_name: Option<String>,
     last_name: Option<String>,
@@ -371,40 +435,35 @@ pub(crate) struct ConfirmForm {
     section: Option<String>,
 }
 
-pub(crate) async fn enroll_confirm_submit(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Form(form): Form<ConfirmForm>,
-) -> Response {
-    let Some(token) = web::cookie_value(&headers, ENROLL_COOKIE) else {
-        return Redirect::to("/enroll").into_response();
-    };
-    let Some(ticket) = state.enroll_tickets.get(&token) else {
-        return Redirect::to("/enroll").into_response();
-    };
-    let voter_rec = match state.store.voter_by_id(ticket.voter_id).await {
-        Ok(Some(v)) => v,
-        Ok(None) => return Redirect::to("/enroll").into_response(),
-        Err(err) => return store_error_response(err, "/enroll"),
-    };
-    let pending = match state.store.pending_correction_fields(ticket.voter_id).await {
-        Ok(p) => p,
-        Err(err) => return store_error_response(err, "/enroll"),
-    };
-    let refs = match state.store.roll_reference_data().await {
-        Ok(r) => r,
-        Err(err) => return store_error_response(err, "/enroll"),
-    };
+/// Accepts the record as it stands, or stages the voter's corrections on the
+/// enrollment ticket.
+pub(crate) async fn confirm_record(
+    state: &AppState,
+    headers: &HeaderMap,
+    form: &ConfirmForm,
+) -> Result<(), ConfirmRefusal> {
+    let TicketRecord {
+        token,
+        ticket,
+        voter,
+        pending,
+    } = ticket_record(state, headers).await?;
+    let refs = state
+        .store
+        .roll_reference_data()
+        .await
+        .map_err(ConfirmRefusal::Store)?;
 
     if form.confirm.as_deref() == Some("ok") {
-        if !state.enroll_tickets.set_corrections(&token, Vec::new()) {
-            return Redirect::to("/enroll").into_response();
-        }
-        return Redirect::to("/enroll/pin").into_response();
+        return if state.enroll_tickets.set_corrections(&token, Vec::new()) {
+            Ok(())
+        } else {
+            Err(ConfirmRefusal::Expired)
+        };
     }
 
+    let roll = &voter;
     let is_pending = |field: &str| pending.iter().any(|p| p == field);
-    let roll = &voter_rec.voter;
 
     let candidate = Voter {
         first_name: if is_pending("first_name") {
@@ -479,8 +538,9 @@ pub(crate) async fn enroll_confirm_submit(
         .map(|e| format!("{}: {}", e.field, e.reason))
         .collect();
 
-    if candidate.license_number != roll.license_number && !candidate.license_number.is_empty() {
-        match state
+    if candidate.license_number != roll.license_number
+        && !candidate.license_number.is_empty()
+        && state
             .store
             .license_exists_in_election(
                 ticket.election_id,
@@ -488,19 +548,17 @@ pub(crate) async fn enroll_confirm_submit(
                 ticket.voter_id,
             )
             .await
-        {
-            Ok(true) => errors.push("license_number: already used in this election".to_owned()),
-            Ok(false) => {}
-            Err(err) => return store_error_response(err, "/enroll/confirm"),
-        }
+            .map_err(ConfirmRefusal::Store)?
+    {
+        errors.push("license_number: already used in this election".to_owned());
     }
 
     if !errors.is_empty() {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            render_confirm_page(&candidate, &pending, &errors),
-        )
-            .into_response();
+        return Err(ConfirmRefusal::Invalid(Box::new(InvalidRecord {
+            candidate,
+            pending,
+            errors,
+        })));
     }
 
     let mut staged = Vec::new();
@@ -542,10 +600,34 @@ pub(crate) async fn enroll_confirm_submit(
     push_if_changed("district", Some(&roll.district), Some(&candidate.district));
     push_if_changed("section", Some(&roll.section), Some(&candidate.section));
 
-    if !state.enroll_tickets.set_corrections(&token, staged) {
-        return Redirect::to("/enroll").into_response();
+    if state.enroll_tickets.set_corrections(&token, staged) {
+        Ok(())
+    } else {
+        Err(ConfirmRefusal::Expired)
     }
-    Redirect::to("/enroll/pin").into_response()
+}
+
+fn confirm_refusal_page(refusal: ConfirmRefusal) -> Response {
+    match refusal {
+        ConfirmRefusal::Expired => Redirect::to("/enroll").into_response(),
+        ConfirmRefusal::Invalid(invalid) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            render_confirm_page(&invalid.candidate, &invalid.pending, &invalid.errors),
+        )
+            .into_response(),
+        ConfirmRefusal::Store(err) => store_error_response(err, "/enroll"),
+    }
+}
+
+pub(crate) async fn enroll_confirm_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<ConfirmForm>,
+) -> Response {
+    match confirm_record(&state, &headers, &form).await {
+        Ok(()) => Redirect::to("/enroll/pin").into_response(),
+        Err(refusal) => confirm_refusal_page(refusal),
+    }
 }
 
 fn render_pin_page(error: Option<&str>) -> Html<String> {
@@ -584,35 +666,44 @@ pub(crate) struct PinSetupForm {
     pin_confirm: String,
 }
 
-pub(crate) async fn enroll_pin_submit(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Form(form): Form<PinSetupForm>,
-) -> Response {
-    let Some(token) = web::cookie_value(&headers, ENROLL_COOKIE) else {
-        return Redirect::to("/enroll").into_response();
-    };
-    let Some(ticket) = state.enroll_tickets.get(&token) else {
-        return Redirect::to("/enroll").into_response();
-    };
+/// Why the PIN step did not enroll the phone.
+pub(crate) enum PinRefusal {
+    Expired,
+    Invalid,
+    Busy,
+    /// The three below happen after the single-use ticket is consumed.
+    AlreadyEnrolled,
+    Closed,
+    Store(StoreError),
+}
+
+/// Enrolls this phone and returns the new device secret for its cookie.
+pub(crate) async fn complete_enrollment(
+    state: &AppState,
+    headers: &HeaderMap,
+    form: &PinSetupForm,
+) -> Result<String, PinRefusal> {
+    let token = web::cookie_value(headers, ENROLL_COOKIE).ok_or(PinRefusal::Expired)?;
+    let ticket = state
+        .enroll_tickets
+        .get(&token)
+        .ok_or(PinRefusal::Expired)?;
 
     if form.pin != form.pin_confirm || validate_pin(&form.pin, ticket.birth_date).is_err() {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            render_pin_page(Some(PIN_FORM_ERROR_MSG)),
-        )
-            .into_response();
+        return Err(PinRefusal::Invalid);
     }
 
-    let pin_hash = match state.pin_hasher.hash_pin(&form.pin).await {
-        Ok(h) => h,
-        Err(PinHashBusy) => return service_busy(),
-    };
+    let pin_hash = state
+        .pin_hasher
+        .hash_pin(&form.pin)
+        .await
+        .map_err(|PinHashBusy| PinRefusal::Busy)?;
 
     // Consume the single-use ticket only after PIN validation and hashing succeed.
-    let Some(ticket) = state.enroll_tickets.take(&token) else {
-        return Redirect::to("/enroll").into_response();
-    };
+    let ticket = state
+        .enroll_tickets
+        .take(&token)
+        .ok_or(PinRefusal::Expired)?;
 
     let secret = web::new_token();
     let token_hash = sha256_hex(secret.as_bytes());
@@ -621,9 +712,6 @@ pub(crate) async fn enroll_pin_submit(
             .get(header::USER_AGENT)
             .and_then(|v| v.to_str().ok()),
     );
-
-    let mut resp_headers = HeaderMap::new();
-    set_cookie(&mut resp_headers, web::clear_cookie_header(ENROLL_COOKIE));
 
     match state
         .store
@@ -637,11 +725,34 @@ pub(crate) async fn enroll_pin_submit(
         )
         .await
     {
-        Ok(_status) => {
+        Ok(_) => Ok(secret),
+        Err(StoreError::DeviceAlreadyLive) => Err(PinRefusal::AlreadyEnrolled),
+        Err(StoreError::ElectionState) => Err(PinRefusal::Closed),
+        Err(err) => Err(PinRefusal::Store(err)),
+    }
+}
+
+pub(crate) async fn enroll_pin_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<PinSetupForm>,
+) -> Response {
+    let outcome = complete_enrollment(&state, &headers, &form).await;
+    let mut resp_headers = HeaderMap::new();
+    set_cookie(&mut resp_headers, web::clear_cookie_header(ENROLL_COOKIE));
+    match outcome {
+        Ok(secret) => {
             set_cookie(&mut resp_headers, CookieCredentialStore.issue(&secret));
             (resp_headers, Redirect::to("/enroll/done")).into_response()
         }
-        Err(StoreError::DeviceAlreadyLive) => (
+        Err(PinRefusal::Expired) => Redirect::to("/enroll").into_response(),
+        Err(PinRefusal::Invalid) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            render_pin_page(Some(PIN_FORM_ERROR_MSG)),
+        )
+            .into_response(),
+        Err(PinRefusal::Busy) => service_busy(),
+        Err(PinRefusal::AlreadyEnrolled) => (
             StatusCode::CONFLICT,
             resp_headers,
             web::page(
@@ -650,7 +761,7 @@ pub(crate) async fn enroll_pin_submit(
             ),
         )
             .into_response(),
-        Err(StoreError::ElectionState) => (
+        Err(PinRefusal::Closed) => (
             StatusCode::FORBIDDEN,
             resp_headers,
             web::page(
@@ -659,7 +770,9 @@ pub(crate) async fn enroll_pin_submit(
             ),
         )
             .into_response(),
-        Err(err) => (resp_headers, store_error_response(err, "/enroll")).into_response(),
+        Err(PinRefusal::Store(err)) => {
+            (resp_headers, store_error_response(err, "/enroll")).into_response()
+        }
     }
 }
 
@@ -776,75 +889,165 @@ pub(crate) struct UnlockForm {
     pin: String,
 }
 
+/// Why this phone's device credential cannot be used.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeviceRefusal {
+    NotEnrolled,
+    Pending,
+    Locked,
+    Revoked,
+    /// Enrolled for another election, or older than the cap.
+    Stale,
+}
+
+/// Reads and checks the device credential of one request.
+pub(crate) async fn current_device(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Result<DeviceRecord, DeviceRefusal>, StoreError> {
+    let secret = CookieCredentialStore.read(headers);
+    let live_id = state.store.voter_election().await?.map(|e| e.id);
+    let outcome =
+        authenticate_device(&state.store, live_id, secret.as_deref(), now_unix_secs()).await?;
+    Ok(match outcome {
+        DeviceAuthOutcome::Valid(device) => Ok(device),
+        DeviceAuthOutcome::PendingApproval(_) => Err(DeviceRefusal::Pending),
+        DeviceAuthOutcome::Locked(_) => Err(DeviceRefusal::Locked),
+        DeviceAuthOutcome::Revoked => Err(DeviceRefusal::Revoked),
+        DeviceAuthOutcome::WrongElection | DeviceAuthOutcome::Expired => Err(DeviceRefusal::Stale),
+        DeviceAuthOutcome::Unknown => Err(DeviceRefusal::NotEnrolled),
+    })
+}
+
+/// `Set-Cookie` values that forget both the device and the unlock.
+pub(crate) fn forget_device_cookies() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    set_cookie(&mut headers, CookieCredentialStore.clear());
+    set_cookie(&mut headers, web::clear_cookie_header(VOTER_COOKIE));
+    headers
+}
+
+/// Why a PIN did not unlock voting.
+pub(crate) enum UnlockRefusal {
+    Device(DeviceRefusal),
+    NoOpenPosition,
+    WrongPin,
+    LockedOut,
+    RateLimited(Duration),
+    Busy,
+    /// The device was revoked while the PIN was being checked.
+    RevokedNow,
+    NotActive,
+    Store(StoreError),
+}
+
+/// Checks the PIN and returns a new voter session token.
+pub(crate) async fn unlock_voter(
+    state: &AppState,
+    client_ip: &str,
+    headers: &HeaderMap,
+    form: &UnlockForm,
+) -> Result<String, UnlockRefusal> {
+    let device = current_device(state, headers)
+        .await
+        .map_err(UnlockRefusal::Store)?
+        .map_err(UnlockRefusal::Device)?;
+
+    // A voter can unlock only while a session is open, and the unlock is bound
+    // to that session (M5 decision 15). Refused before any PIN work is done.
+    let position_session_id = state
+        .controller
+        .open_session_id()
+        .ok_or(UnlockRefusal::NoOpenPosition)?;
+
+    let outcome = unlock_attempt(
+        &state.store,
+        &state.pin_hasher,
+        &state.limits,
+        &state.device_locks,
+        device.id,
+        client_ip,
+        &form.pin,
+    )
+    .await
+    .map_err(UnlockRefusal::Store)?;
+
+    match outcome {
+        UnlockOutcome::Unlocked => {
+            let prev = web::cookie_value(headers, VOTER_COOKIE);
+            Ok(state.voter_sessions.create(
+                device.id,
+                device.voter_id,
+                device.election_id,
+                position_session_id,
+                prev.as_deref(),
+            ))
+        }
+        UnlockOutcome::WrongPin { locked: true, .. } | UnlockOutcome::Locked => {
+            Err(UnlockRefusal::LockedOut)
+        }
+        UnlockOutcome::WrongPin { locked: false, .. } => Err(UnlockRefusal::WrongPin),
+        UnlockOutcome::RateLimited(retry_after) => Err(UnlockRefusal::RateLimited(retry_after)),
+        UnlockOutcome::Busy => Err(UnlockRefusal::Busy),
+        UnlockOutcome::Revoked => Err(UnlockRefusal::RevokedNow),
+        UnlockOutcome::NotActive => Err(UnlockRefusal::NotActive),
+    }
+}
+
+fn locked_page() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        web::page(
+            "Device Locked",
+            "<h1>Device Locked</h1><p>Too many wrong PIN attempts. Please see the operator to clear the lockout.</p>",
+        ),
+    )
+        .into_response()
+}
+
 pub(crate) async fn vote_unlock_submit(
     State(state): State<AppState>,
     ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
     Form(form): Form<UnlockForm>,
 ) -> Response {
-    let creds = CookieCredentialStore;
-    let secret = creds.read(&headers);
-    let live_id = match state.store.voter_election().await {
-        Ok(e) => e.map(|e| e.id),
-        Err(err) => return store_error_response(err, "/vote/unlock"),
-    };
-    let device = match authenticate_device(
-        &state.store,
-        live_id,
-        secret.as_deref(),
-        now_unix_secs(),
-    )
-    .await
-    {
-        Ok(DeviceAuthOutcome::Valid(d)) => d,
-        Ok(DeviceAuthOutcome::PendingApproval(_)) => {
-            return (
-                StatusCode::FORBIDDEN,
-                web::page(
-                    "Waiting for Approval",
-                    "<h1>Waiting for Approval</h1><p>Your enrollment is waiting for operator approval.</p>",
-                ),
-            )
-                .into_response();
-        }
-        Ok(DeviceAuthOutcome::Locked(_)) => {
-            return (
-                StatusCode::FORBIDDEN,
-                web::page(
-                    "Device Locked",
-                    "<h1>Device Locked</h1><p>Too many wrong PIN attempts. Please see the operator to clear the lockout.</p>",
-                ),
-            )
-                .into_response();
-        }
-        Ok(DeviceAuthOutcome::Revoked) => {
+    let refusal = match unlock_voter(&state, &client_ip, &headers, &form).await {
+        Ok(session_tok) => {
             let mut resp_headers = HeaderMap::new();
-            set_cookie(&mut resp_headers, creds.clear());
-            set_cookie(&mut resp_headers, web::clear_cookie_header(VOTER_COOKIE));
-            return (
-                StatusCode::FORBIDDEN,
-                resp_headers,
-                web::page(
-                    "Device Revoked",
-                    "<h1>Device Revoked</h1><p>This device has been revoked. Please <a href=\"/enroll\">enroll again</a> or see the operator.</p>",
-                ),
-            )
-                .into_response();
+            set_cookie(
+                &mut resp_headers,
+                web::set_cookie_header(VOTER_COOKIE, &session_tok),
+            );
+            return (resp_headers, Redirect::to("/vote/ballot")).into_response();
         }
-        Ok(DeviceAuthOutcome::WrongElection | DeviceAuthOutcome::Expired) => {
-            let mut resp_headers = HeaderMap::new();
-            set_cookie(&mut resp_headers, creds.clear());
-            set_cookie(&mut resp_headers, web::clear_cookie_header(VOTER_COOKIE));
-            return (resp_headers, Redirect::to("/enroll")).into_response();
-        }
-        Ok(DeviceAuthOutcome::Unknown) => return Redirect::to("/enroll").into_response(),
-        Err(err) => return store_error_response(err, "/vote/unlock"),
+        Err(refusal) => refusal,
     };
-
-    // A voter can unlock only while a session is open, and the unlock is bound
-    // to that session (M5 decision 15). Refused before any PIN work is done.
-    let Some(position_session_id) = state.controller.open_session_id() else {
-        return (
+    match refusal {
+        UnlockRefusal::Device(DeviceRefusal::Pending) => (
+            StatusCode::FORBIDDEN,
+            web::page(
+                "Waiting for Approval",
+                "<h1>Waiting for Approval</h1><p>Your enrollment is waiting for operator approval.</p>",
+            ),
+        )
+            .into_response(),
+        UnlockRefusal::Device(DeviceRefusal::Locked) | UnlockRefusal::LockedOut => locked_page(),
+        UnlockRefusal::Device(DeviceRefusal::Revoked) => (
+            StatusCode::FORBIDDEN,
+            forget_device_cookies(),
+            web::page(
+                "Device Revoked",
+                "<h1>Device Revoked</h1><p>This device has been revoked. Please <a href=\"/enroll\">enroll again</a> or see the operator.</p>",
+            ),
+        )
+            .into_response(),
+        UnlockRefusal::Device(DeviceRefusal::Stale) => {
+            (forget_device_cookies(), Redirect::to("/enroll")).into_response()
+        }
+        UnlockRefusal::Device(DeviceRefusal::NotEnrolled) => {
+            Redirect::to("/enroll").into_response()
+        }
+        UnlockRefusal::NoOpenPosition => (
             StatusCode::CONFLICT,
             web::page(
                 "No position is open",
@@ -852,45 +1055,8 @@ pub(crate) async fn vote_unlock_submit(
                  <a href=\"/vote/unlock\">Try again</a></p>",
             ),
         )
-            .into_response();
-    };
-
-    match unlock_attempt(
-        &state.store,
-        &state.pin_hasher,
-        &state.limits,
-        &state.device_locks,
-        device.id,
-        &client_ip,
-        &form.pin,
-    )
-    .await
-    {
-        Ok(UnlockOutcome::Unlocked) => {
-            let prev = web::cookie_value(&headers, VOTER_COOKIE);
-            let session_tok = state.voter_sessions.create(
-                device.id,
-                device.voter_id,
-                device.election_id,
-                position_session_id,
-                prev.as_deref(),
-            );
-            let mut resp_headers = HeaderMap::new();
-            set_cookie(
-                &mut resp_headers,
-                web::set_cookie_header(VOTER_COOKIE, &session_tok),
-            );
-            (resp_headers, Redirect::to("/vote/ballot")).into_response()
-        }
-        Ok(UnlockOutcome::WrongPin { locked: true, .. } | UnlockOutcome::Locked) => (
-            StatusCode::FORBIDDEN,
-            web::page(
-                "Device Locked",
-                "<h1>Device Locked</h1><p>Too many wrong PIN attempts. Please see the operator to clear the lockout.</p>",
-            ),
-        )
             .into_response(),
-        Ok(UnlockOutcome::WrongPin { locked: false, .. }) => (
+        UnlockRefusal::WrongPin => (
             StatusCode::UNPROCESSABLE_ENTITY,
             render_unlock_page(
                 &live::live_block(&state.controller.live_snapshot(), false),
@@ -898,23 +1064,18 @@ pub(crate) async fn vote_unlock_submit(
             ),
         )
             .into_response(),
-        Ok(UnlockOutcome::RateLimited(retry_after)) => too_many_requests(retry_after),
-        Ok(UnlockOutcome::Busy) => service_busy(),
-        Ok(UnlockOutcome::Revoked) => {
-            let mut resp_headers = HeaderMap::new();
-            set_cookie(&mut resp_headers, creds.clear());
-            set_cookie(&mut resp_headers, web::clear_cookie_header(VOTER_COOKIE));
-            (
-                StatusCode::FORBIDDEN,
-                resp_headers,
-                web::page(
-                    "Device Revoked",
-                    "<h1>Device Revoked</h1><p>This device has been revoked.</p>",
-                ),
-            )
-                .into_response()
-        }
-        Ok(UnlockOutcome::NotActive) => (
+        UnlockRefusal::RateLimited(retry_after) => too_many_requests(retry_after),
+        UnlockRefusal::Busy => service_busy(),
+        UnlockRefusal::RevokedNow => (
+            StatusCode::FORBIDDEN,
+            forget_device_cookies(),
+            web::page(
+                "Device Revoked",
+                "<h1>Device Revoked</h1><p>This device has been revoked.</p>",
+            ),
+        )
+            .into_response(),
+        UnlockRefusal::NotActive => (
             StatusCode::FORBIDDEN,
             web::page(
                 "Not Active",
@@ -922,73 +1083,91 @@ pub(crate) async fn vote_unlock_submit(
             ),
         )
             .into_response(),
-        Err(err) => store_error_response(err, "/vote/unlock"),
+        UnlockRefusal::Store(err) => store_error_response(err, "/vote/unlock"),
     }
 }
 
-/// Guard middleware for `/vote/*` (excluding `/vote/unlock`): re-reads the
-/// device credential on every request and verifies the unlocked voter session.
+/// Why a request does not carry a usable unlock.
+pub(crate) enum GuardRefusal {
+    Device(DeviceRefusal),
+    NotUnlocked,
+    SessionEnded,
+    Store(StoreError),
+}
+
+impl GuardRefusal {
+    /// The cookies this refusal makes the phone forget.
+    pub(crate) fn cleared_cookies(&self) -> HeaderMap {
+        match self {
+            Self::Device(DeviceRefusal::Revoked | DeviceRefusal::Stale) => forget_device_cookies(),
+            Self::Device(DeviceRefusal::Pending | DeviceRefusal::Locked) | Self::SessionEnded => {
+                let mut headers = HeaderMap::new();
+                set_cookie(&mut headers, web::clear_cookie_header(VOTER_COOKIE));
+                headers
+            }
+            Self::Device(DeviceRefusal::NotEnrolled) | Self::NotUnlocked | Self::Store(_) => {
+                HeaderMap::new()
+            }
+        }
+    }
+}
+
+/// Re-reads the device credential and verifies the unlocked voter session.
+pub(crate) async fn check_voter_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<VoterSession, GuardRefusal> {
+    let voter_tok = web::cookie_value(headers, VOTER_COOKIE);
+    let forget = || {
+        if let Some(tok) = voter_tok.as_deref() {
+            state.voter_sessions.remove(tok);
+        }
+    };
+    let device = match current_device(state, headers)
+        .await
+        .map_err(GuardRefusal::Store)?
+    {
+        Ok(device) => device,
+        Err(refusal) => {
+            if refusal != DeviceRefusal::NotEnrolled {
+                forget();
+            }
+            return Err(GuardRefusal::Device(refusal));
+        }
+    };
+
+    let session = voter_tok
+        .as_deref()
+        .and_then(|tok| state.voter_sessions.authenticate(tok, device.id))
+        .ok_or(GuardRefusal::NotUnlocked)?;
+    // The unlock ends with the session it was bound to (S5, M5 decision 15).
+    if !state.controller.is_running(session.position_session_id) {
+        forget();
+        return Err(GuardRefusal::SessionEnded);
+    }
+    Ok(session)
+}
+
+/// Guard middleware for `/vote/*` (excluding `/vote/unlock`).
 pub(crate) async fn require_voter_session(
     State(state): State<AppState>,
     mut request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    let creds = CookieCredentialStore;
-    let secret = creds.read(request.headers());
-    let live_id = match state.store.voter_election().await {
-        Ok(e) => e.map(|e| e.id),
-        Err(err) => return store_error_response(err, "/vote/unlock"),
-    };
-    let device = match authenticate_device(
-        &state.store,
-        live_id,
-        secret.as_deref(),
-        now_unix_secs(),
-    )
-    .await
-    {
-        Ok(DeviceAuthOutcome::Valid(d)) => d,
-        Ok(
-            DeviceAuthOutcome::Revoked
-            | DeviceAuthOutcome::WrongElection
-            | DeviceAuthOutcome::Expired,
-        ) => {
-            if let Some(tok) = web::cookie_value(request.headers(), VOTER_COOKIE) {
-                state.voter_sessions.remove(&tok);
-            }
-            let mut resp_headers = HeaderMap::new();
-            set_cookie(&mut resp_headers, creds.clear());
-            set_cookie(&mut resp_headers, web::clear_cookie_header(VOTER_COOKIE));
-            return (resp_headers, Redirect::to("/enroll")).into_response();
+    let headers = request.headers().clone();
+    let voter_session = match check_voter_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(GuardRefusal::Store(err)) => return store_error_response(err, "/vote/unlock"),
+        Err(refusal) => {
+            let to = match refusal {
+                GuardRefusal::Device(
+                    DeviceRefusal::Revoked | DeviceRefusal::Stale | DeviceRefusal::NotEnrolled,
+                ) => "/enroll",
+                _ => "/vote/unlock",
+            };
+            return (refusal.cleared_cookies(), Redirect::to(to)).into_response();
         }
-        Ok(DeviceAuthOutcome::PendingApproval(_) | DeviceAuthOutcome::Locked(_)) => {
-            if let Some(tok) = web::cookie_value(request.headers(), VOTER_COOKIE) {
-                state.voter_sessions.remove(&tok);
-            }
-            let mut resp_headers = HeaderMap::new();
-            set_cookie(&mut resp_headers, web::clear_cookie_header(VOTER_COOKIE));
-            return (resp_headers, Redirect::to("/vote/unlock")).into_response();
-        }
-        Ok(DeviceAuthOutcome::Unknown) => return Redirect::to("/enroll").into_response(),
-        Err(err) => return store_error_response(err, "/vote/unlock"),
     };
-
-    let Some(voter_tok) = web::cookie_value(request.headers(), VOTER_COOKIE) else {
-        return Redirect::to("/vote/unlock").into_response();
-    };
-    let Some(voter_session) = state.voter_sessions.authenticate(&voter_tok, device.id) else {
-        return Redirect::to("/vote/unlock").into_response();
-    };
-    // The unlock ends with the session it was bound to (S5, M5 decision 15).
-    if !state
-        .controller
-        .is_running(voter_session.position_session_id)
-    {
-        state.voter_sessions.remove(&voter_tok);
-        let mut resp_headers = HeaderMap::new();
-        set_cookie(&mut resp_headers, web::clear_cookie_header(VOTER_COOKIE));
-        return (resp_headers, Redirect::to("/vote/unlock")).into_response();
-    }
 
     request.extensions_mut().insert(voter_session);
     next.run(request).await
@@ -1002,96 +1181,150 @@ pub(crate) async fn vote_page(State(state): State<AppState>) -> Html<String> {
     web::page("Voting", &format!("<h1>Voting</h1>{live}"))
 }
 
-/// Ballot page for the session bound to this unlocked voter.
-pub(crate) async fn vote_ballot_page(
-    State(state): State<AppState>,
-    Extension(voter_session): Extension<crate::enrollment::VoterSession>,
-) -> Response {
+/// What one voter's ballot shows.
+pub(crate) struct BallotData {
+    pub(crate) session_id: i64,
+    /// The session's public sealing key, hex.
+    pub(crate) public_key: String,
+    pub(crate) position_title: String,
+    pub(crate) stage: i64,
+    pub(crate) stage_label: String,
+    pub(crate) candidates: Vec<NomineeRecord>,
+}
+
+/// Why there is no ballot to show.
+pub(crate) enum BallotRefusal {
+    Paused,
+    NoPosition,
+    /// The unlock belongs to an earlier session.
+    OtherSession,
+    KeyUnavailable,
+    NoCandidates,
+    NotEligible,
+    Store(StoreError),
+}
+
+/// Loads the ballot for the session bound to this unlocked voter.
+pub(crate) async fn load_ballot(
+    state: &AppState,
+    voter_session: &VoterSession,
+) -> Result<BallotData, BallotRefusal> {
     let Some(open_id) = state.controller.open_session_id() else {
-        let snapshot = state.controller.live_snapshot();
-        if snapshot.state.phase == crate::controller::PublicPhase::Paused {
-            return web::page(
-                "Voting paused",
-                &format!(
-                    "<h1>Voting is paused</h1>{}",
-                    live::live_block(&snapshot, false)
-                ),
-            )
-            .into_response();
-        }
-        return web::page(
-            "No position is open",
-            "<h1>No position is open</h1><p>Wait for the next position to open.</p>",
-        )
-        .into_response();
+        let phase = state.controller.live_snapshot().state.phase;
+        return Err(if phase == crate::controller::PublicPhase::Paused {
+            BallotRefusal::Paused
+        } else {
+            BallotRefusal::NoPosition
+        });
     };
     if open_id != voter_session.position_session_id {
-        return Redirect::to("/vote/unlock").into_response();
+        return Err(BallotRefusal::OtherSession);
     }
-    let current = match state.store.unfinished_session().await {
-        Ok(Some(session)) if session.id == open_id => session,
-        Ok(_) => {
-            return web::page("No position is open", "<h1>No position is open</h1>")
-                .into_response();
-        }
-        Err(error) => return store_error_response(error, "/vote"),
-    };
-    let info = match state.store.ballot_page_info(current.id).await {
-        Ok(Some(info)) => info,
-        Ok(None) => {
-            return web::page(
-                "Ballot unavailable",
-                "<h1>Ballot unavailable</h1><p>The ballot key or position is unavailable.</p>",
-            )
-            .into_response();
-        }
-        Err(error) => return store_error_response(error, "/vote"),
-    };
-    let eligible = match state
+    let current = state
+        .store
+        .unfinished_session()
+        .await
+        .map_err(BallotRefusal::Store)?
+        .filter(|session| session.id == open_id)
+        .ok_or(BallotRefusal::NoPosition)?;
+    let info = state
+        .store
+        .ballot_page_info(current.id)
+        .await
+        .map_err(BallotRefusal::Store)?
+        .ok_or(BallotRefusal::KeyUnavailable)?;
+    if !state
         .store
         .voter_in_position_scope(current.position_id, voter_session.voter_id)
         .await
+        .map_err(BallotRefusal::Store)?
     {
-        Ok(eligible) => eligible,
-        Err(error) => return store_error_response(error, "/vote"),
-    };
-    if !eligible {
-        return web::page("Not eligible", "<h1>Not eligible for this position</h1>")
-            .into_response();
+        return Err(BallotRefusal::NotEligible);
     }
     let stage = if current.stage == election_core::session::Stage::Two.number() {
         election_core::session::Stage::Two
     } else {
         election_core::session::Stage::One
     };
-    let stage_label = match state.store.stage_names(current.election_id).await {
-        Ok(names) => names.unwrap_or_default().label_for(stage),
-        Err(error) => return store_error_response(error, "/vote"),
-    };
-    let candidates = match state
+    let stage_label = state
+        .store
+        .stage_names(current.election_id)
+        .await
+        .map_err(BallotRefusal::Store)?
+        .unwrap_or_default()
+        .label_for(stage);
+    let candidates = state
         .store
         .ballot_candidates(current.position_id, stage)
         .await
-    {
-        Ok(candidates) => candidates,
-        Err(error) => return store_error_response(error, "/vote"),
-    };
+        .map_err(BallotRefusal::Store)?;
     if candidates.is_empty() {
-        return web::page(
-            "Ballot unavailable",
-            "<h1>Ballot unavailable</h1><p>The candidate list is not available.</p>",
-        )
-        .into_response();
+        return Err(BallotRefusal::NoCandidates);
     }
+    Ok(BallotData {
+        session_id: current.id,
+        public_key: hex::encode(info.ballot_public_key),
+        position_title: info.position.title,
+        stage: current.stage,
+        stage_label,
+        candidates,
+    })
+}
+
+/// Ballot page for the session bound to this unlocked voter.
+pub(crate) async fn vote_ballot_page(
+    State(state): State<AppState>,
+    Extension(voter_session): Extension<VoterSession>,
+) -> Response {
+    let ballot = match load_ballot(&state, &voter_session).await {
+        Ok(ballot) => ballot,
+        Err(BallotRefusal::Paused) => {
+            return web::page(
+                "Voting paused",
+                &format!(
+                    "<h1>Voting is paused</h1>{}",
+                    live::live_block(&state.controller.live_snapshot(), false)
+                ),
+            )
+            .into_response();
+        }
+        Err(BallotRefusal::NoPosition) => {
+            return web::page(
+                "No position is open",
+                "<h1>No position is open</h1><p>Wait for the next position to open.</p>",
+            )
+            .into_response();
+        }
+        Err(BallotRefusal::OtherSession) => return Redirect::to("/vote/unlock").into_response(),
+        Err(BallotRefusal::KeyUnavailable) => {
+            return web::page(
+                "Ballot unavailable",
+                "<h1>Ballot unavailable</h1><p>The ballot key or position is unavailable.</p>",
+            )
+            .into_response();
+        }
+        Err(BallotRefusal::NoCandidates) => {
+            return web::page(
+                "Ballot unavailable",
+                "<h1>Ballot unavailable</h1><p>The candidate list is not available.</p>",
+            )
+            .into_response();
+        }
+        Err(BallotRefusal::NotEligible) => {
+            return web::page("Not eligible", "<h1>Not eligible for this position</h1>")
+                .into_response();
+        }
+        Err(BallotRefusal::Store(error)) => return store_error_response(error, "/vote"),
+    };
     let mut choices = String::new();
-    for nominee in &candidates {
+    for nominee in &ballot.candidates {
         choices.push_str(&format!(
             "<label class=\"choice\"><input type=\"radio\" name=\"choice\" value=\"{}\" data-name=\"{}\" required> <span class=\"choice-name\">{}</span><span class=\"choice-selected\" aria-hidden=\"true\">&#x2713; Selected</span></label>",
             nominee.id, escape_html(&nominee.display_name), escape_html(&nominee.display_name)
         ));
     }
     choices.push_str("<label class=\"choice choice-abstain\"><input type=\"radio\" name=\"choice\" value=\"0\" data-name=\"Abstain\" required> <span class=\"choice-name\">Abstain (choose nobody)</span><span class=\"choice-selected\" aria-hidden=\"true\">&#x2713; Selected</span></label>");
-    let key = hex::encode(info.ballot_public_key);
+    let key = &ballot.public_key;
     let body = format!(
         "<div id=\"ballot\" data-session=\"{}\" data-public-key=\"{key}\" data-csrf=\"{{{{csrf}}}}\">\
          <p class=\"eyebrow\">Ballot, {}</p><h1>{}</h1>{}<div id=\"ballot-content\">\
@@ -1106,9 +1339,9 @@ pub(crate) async fn vote_ballot_page(
          <script src=\"/assets/nacl-fast.min.js\" defer></script><script src=\"/assets/blake2b.js\" defer></script>\
          <script src=\"/assets/seal.js\" defer></script>\
          <script src=\"/assets/ballot.js\" defer></script>",
-        current.id,
-        escape_html(&stage_label),
-        escape_html(&info.position.title),
+        ballot.session_id,
+        escape_html(&ballot.stage_label),
+        escape_html(&ballot.position_title),
         live::live_block_for_ballot(&state.controller.live_snapshot())
     );
     web::page("Ballot", &body).into_response()
@@ -1124,26 +1357,73 @@ pub(crate) struct SubmitForm {
 
 /// `Retry-After` for a 503 on the submit path: 1 to 3 seconds, jittered so a
 /// crowd of retrying phones does not return in step (M6 decision 14).
-fn submit_retry_after() -> HeaderValue {
+pub(crate) fn submit_retry_after() -> u8 {
     let mut byte = [0_u8; 1];
-    let seconds = if getrandom::fill(&mut byte).is_ok() {
+    if getrandom::fill(&mut byte).is_ok() {
         1 + (byte[0] % 3)
     } else {
         2
-    };
-    HeaderValue::from(u16::from(seconds))
+    }
 }
 
-fn submit_busy() -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        [(header::RETRY_AFTER, submit_retry_after())],
-        "The server is busy. Please try again.",
-    )
-        .into_response()
+/// What a phone keeps after a recorded ballot.
+#[derive(Serialize)]
+pub(crate) struct Receipt {
+    pub(crate) inclusion_code: String,
+    pub(crate) qr_svg: String,
 }
 
-/// `POST /vote/submit`: one sealed ballot from an unlocked, eligible voter.
+/// Why a ballot was not receipted.
+pub(crate) enum SubmitRefusal {
+    Closed,
+    Malformed,
+    NotEligible,
+    AlreadyVoted,
+    CodeRefused,
+    Store(StoreError),
+}
+
+impl SubmitRefusal {
+    /// Whether nothing was recorded and the same code may be sent again.
+    pub(crate) fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Store(
+                StoreError::Busy | StoreError::SubmitFailed(_) | StoreError::SpoolFailed(_)
+            )
+        )
+    }
+
+    /// The status and the words for the voter.
+    pub(crate) fn describe(&self) -> (StatusCode, &'static str) {
+        match self {
+            Self::Closed => (
+                StatusCode::GONE,
+                "Voting for this position has closed. Your ballot was not recorded.",
+            ),
+            Self::Malformed => (StatusCode::BAD_REQUEST, "Malformed ballot."),
+            Self::NotEligible => (
+                StatusCode::FORBIDDEN,
+                "You are not eligible to vote in this position.",
+            ),
+            Self::AlreadyVoted => (
+                StatusCode::CONFLICT,
+                "A ballot has already been recorded for you in this session.",
+            ),
+            Self::CodeRefused => (
+                StatusCode::BAD_REQUEST,
+                "This ballot cannot be accepted. Ask a helper at the desk.",
+            ),
+            Self::Store(_) if self.is_retryable() => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The server is busy. Please try again.",
+            ),
+            Self::Store(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong."),
+        }
+    }
+}
+
+/// Records one sealed ballot from an unlocked, eligible voter.
 ///
 /// Order of checks (M6 decision 5): the permit first (a cheap refusal once the
 /// session is closing), then the form, then the voter's scope, then the
@@ -1151,47 +1431,38 @@ fn submit_busy() -> Response {
 /// receipt is returned only after the spool entry and the participation
 /// row are durable, and the voter session ends in the same request (decision
 /// 13). Nothing here logs the body, the code or the voter.
-pub(crate) async fn vote_submit(
-    State(state): State<AppState>,
-    Extension(voter_session): Extension<crate::enrollment::VoterSession>,
-    headers: HeaderMap,
-    Form(form): Form<SubmitForm>,
-) -> Response {
-    let Some(permit) = state.controller.admit_submit() else {
-        return closed_response();
-    };
+pub(crate) async fn record_ballot(
+    state: &AppState,
+    voter_session: &VoterSession,
+    headers: &HeaderMap,
+    form: &SubmitForm,
+) -> Result<Receipt, SubmitRefusal> {
+    let permit = state
+        .controller
+        .admit_submit()
+        .ok_or(SubmitRefusal::Closed)?;
     if permit.session_id() != voter_session.position_session_id {
-        return closed_response();
+        return Err(SubmitRefusal::Closed);
     }
-    let Some(code) =
-        decode_hex::<{ election_core::ballot::INCLUSION_CODE_LEN }>(&form.inclusion_code)
-    else {
-        return (StatusCode::BAD_REQUEST, "Malformed ballot.").into_response();
-    };
-    let Some(sealed) = decode_hex::<{ election_core::ballot::SEALED_LEN }>(&form.sealed_payload)
-    else {
-        return (StatusCode::BAD_REQUEST, "Malformed ballot.").into_response();
-    };
+    let code = decode_hex::<{ election_core::ballot::INCLUSION_CODE_LEN }>(&form.inclusion_code)
+        .ok_or(SubmitRefusal::Malformed)?;
+    let sealed = decode_hex::<{ election_core::ballot::SEALED_LEN }>(&form.sealed_payload)
+        .ok_or(SubmitRefusal::Malformed)?;
 
-    let session = match state.store.unfinished_session().await {
-        Ok(Some(session)) if session.id == permit.session_id() => session,
-        Ok(_) => return closed_response(),
-        Err(error) => return submit_store_error(&error),
-    };
-    match state
+    let session = state
+        .store
+        .unfinished_session()
+        .await
+        .map_err(SubmitRefusal::Store)?
+        .filter(|session| session.id == permit.session_id())
+        .ok_or(SubmitRefusal::Closed)?;
+    if !state
         .store
         .voter_in_position_scope(session.position_id, voter_session.voter_id)
         .await
+        .map_err(SubmitRefusal::Store)?
     {
-        Ok(true) => {}
-        Ok(false) => {
-            return (
-                StatusCode::FORBIDDEN,
-                "You are not eligible to vote in this position.",
-            )
-                .into_response();
-        }
-        Err(error) => return submit_store_error(&error),
+        return Err(SubmitRefusal::NotEligible);
     }
 
     let item = store::SubmitItem {
@@ -1203,43 +1474,56 @@ pub(crate) async fn vote_submit(
         // finished with the submit (M5 decision 4).
         may_commit: Box::new(move || permit.may_commit()),
     };
-    match state.store.submit_ballot(item).await {
-        Ok(store::SubmitOutcome::Receipt) => {
+    match state
+        .store
+        .submit_ballot(item)
+        .await
+        .map_err(SubmitRefusal::Store)?
+    {
+        store::SubmitOutcome::Receipt => {
             // The voter session ends in the same request that returns the
             // receipt; the device credential stays (decision 13).
-            if let Some(token) = web::cookie_value(&headers, VOTER_COOKIE) {
+            if let Some(token) = web::cookie_value(headers, VOTER_COOKIE) {
                 state.voter_sessions.remove(&token);
             }
+            let inclusion_code = hex::encode(code);
+            let qr_svg = receipt_qr_svg(&receipt_qr_payload(&inclusion_code));
+            Ok(Receipt {
+                inclusion_code,
+                qr_svg,
+            })
+        }
+        store::SubmitOutcome::AlreadyVoted => Err(SubmitRefusal::AlreadyVoted),
+        store::SubmitOutcome::Closed => Err(SubmitRefusal::Closed),
+        store::SubmitOutcome::CodeRefused => Err(SubmitRefusal::CodeRefused),
+    }
+}
+
+/// `POST /vote/submit`.
+pub(crate) async fn vote_submit(
+    State(state): State<AppState>,
+    Extension(voter_session): Extension<VoterSession>,
+    headers: HeaderMap,
+    Form(form): Form<SubmitForm>,
+) -> Response {
+    match record_ballot(&state, &voter_session, &headers, &form).await {
+        Ok(receipt) => {
             let mut response_headers = HeaderMap::new();
             set_cookie(
                 &mut response_headers,
                 web::clear_cookie_header(VOTER_COOKIE),
             );
-            response_headers.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            );
-            let inclusion_code = hex::encode(code);
-            let receipt_data = receipt_qr_payload(&inclusion_code);
-            let qr_svg = receipt_qr_svg(&receipt_data);
-            let receipt = serde_json::json!({
-                "inclusion_code": inclusion_code,
-                "qr_svg": qr_svg,
-            });
-            (StatusCode::OK, response_headers, receipt.to_string()).into_response()
+            (response_headers, Json(receipt)).into_response()
         }
-        Ok(store::SubmitOutcome::AlreadyVoted) => (
-            StatusCode::CONFLICT,
-            "A ballot has already been recorded for you in this session.",
-        )
-            .into_response(),
-        Ok(store::SubmitOutcome::Closed) => closed_response(),
-        Ok(store::SubmitOutcome::CodeRefused) => (
-            StatusCode::BAD_REQUEST,
-            "This ballot cannot be accepted. Ask a helper at the desk.",
-        )
-            .into_response(),
-        Err(error) => submit_store_error(&error),
+        Err(refusal) => {
+            let described = refusal.describe();
+            if refusal.is_retryable() {
+                let wait = HeaderValue::from(u16::from(submit_retry_after()));
+                ([(header::RETRY_AFTER, wait)], described).into_response()
+            } else {
+                described.into_response()
+            }
+        }
     }
 }
 
@@ -1258,25 +1542,6 @@ fn receipt_qr_svg(payload: &str) -> String {
                 .build()
         })
         .unwrap_or_default()
-}
-
-fn closed_response() -> Response {
-    (
-        StatusCode::GONE,
-        "Voting for this position has closed. Your ballot was not recorded.",
-    )
-        .into_response()
-}
-
-/// A store failure on the submit path. Nothing was recorded and no receipt was
-/// issued, so the browser may retry with the same code.
-fn submit_store_error(error: &StoreError) -> Response {
-    match error {
-        StoreError::Busy | StoreError::SubmitFailed(_) | StoreError::SpoolFailed(_) => {
-            submit_busy()
-        }
-        _ => (StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.").into_response(),
-    }
 }
 
 /// Reads exactly `N` bytes from a lowercase or uppercase hex string.

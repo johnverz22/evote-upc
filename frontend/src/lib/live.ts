@@ -11,13 +11,11 @@ export interface LiveState {
   stage: 1 | 2 | null;
   stage_label: string | null;
   remaining_ms: number;
-  ballot_delay_max_seconds: number;
   result: unknown;
 }
 
-// Task T2.2 moves these under /api.
-const STATE_URL = "/session/state";
-const EVENTS_URL = "/session/events";
+const STATE_URL = "/api/session/state";
+const EVENTS_URL = "/api/session/events";
 
 /**
  * Live session state over SSE. While the stream is down it polls every 5 to 15

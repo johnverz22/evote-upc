@@ -34,10 +34,10 @@ Each task removes its code, routes, tests and docs together and leaves `check.sh
 
 ## Phase 2: JSON API
 
-- [ ] T2.1 Error type `{code, message}` and `/api` router; unknown `/api` paths return 404 JSON.
-- [ ] T2.2 Public: session state and events (move from `/session/*`, update `frontend/src/lib/live.ts`), results, published ballots.
-- [ ] T2.3 Voter: enroll match, confirm, pin, status, unlock, ballot, submit. Port submit and secrecy tests.
-- [ ] T2.4 Sign-in: first-run `setup-operator` (loopback only), login, logout, me. Operator routes loopback only unless a setting allows LAN. Same-origin check instead of CSRF token.
+- [~] T2.1 Error type `{code, message}` and `/api` router; unknown `/api` paths return 404 JSON.
+- [~] T2.2 Public: session state and events (move from `/session/*`, update `frontend/src/lib/live.ts`), results, published ballots.
+- [~] T2.3 Voter: enroll match, confirm, pin, status, unlock, ballot, submit. Port submit and secrecy tests.
+- [~] T2.4 Sign-in: first-run `setup-operator` (loopback only), login, logout, me. Operator routes loopback only unless a setting allows LAN. Same-origin check instead of CSRF token.
 - [ ] T2.5 Setup: elections, positions, nominees, roll and import, corrections, enrollments, open, close.
 - [ ] T2.6 Live: console, start, close, extend, resume, void, vacate, top3, tie, publish.
 - [ ] T2.7 `POST /api/verify`: counted, recorded but open, or not found. Never the choice; no logging.

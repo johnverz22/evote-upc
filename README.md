@@ -22,6 +22,8 @@ cargo run -p server          # http://127.0.0.1:8080/health (data in ./data, ove
 ./scripts/fuzz-roll.sh                                    # fuzz CSV and Excel import parsers
 ```
 
+The JSON API's operator routes (`/api/auth/*`) answer only to a browser on the server laptop, at `127.0.0.1` or `localhost`. `EVOTE_OPERATOR_LAN=1` lets other machines sign in; creating the first account always needs the laptop. The older `/operator/*` pages are not restricted this way. Under Docker the server does not see the host as loopback, so the operator API needs that setting there.
+
 There are no backups for now (migration plan). A failed laptop or disk loses the election; between positions, stop the server and copy the data folder.
 
 Excel files use `calamine` for reading and `rust_xlsxwriter` for templates and export; the Axum reception forms use `serde` form decoding. Versions are shared through `[workspace.dependencies]`.

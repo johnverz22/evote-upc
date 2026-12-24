@@ -593,6 +593,18 @@ impl VoterSessionStore {
         Some(session.clone())
     }
 
+    /// Like [`Self::authenticate`], without counting as activity, so that a
+    /// page polling its status cannot keep an unlock alive.
+    pub(crate) fn peek(&self, token: &str, device_id: i64) -> Option<VoterSession> {
+        if !web::is_valid_token(token) {
+            return None;
+        }
+        let map = self.sessions.read().expect("voter session lock poisoned");
+        map.get(&sha256_hex(token.as_bytes()))
+            .filter(|s| s.device_id == device_id && s.last_seen.elapsed() <= IDLE_TIMEOUT)
+            .cloned()
+    }
+
     pub(crate) fn remove(&self, token: &str) {
         if !web::is_valid_token(token) {
             return;

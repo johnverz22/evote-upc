@@ -17,6 +17,7 @@ use serde::Deserialize;
 use store::{ElectionScope, PositionInput, Store, StoreError};
 
 mod actions;
+mod api;
 pub mod approve;
 mod audit_route;
 pub mod clock;
@@ -74,6 +75,8 @@ pub(crate) struct AppState {
     pub(crate) sse_slots: live::StreamSlots,
     pub(crate) tally: Arc<tally::TallyConfig>,
     pub(crate) receipt_check_limiter: limits::RequestLimiter,
+    /// Lets the operator API answer beyond this machine.
+    pub(crate) operator_lan: bool,
 }
 
 impl FromRef<AppState> for Store {
@@ -123,6 +126,19 @@ pub fn app_with_tally(controller: SessionController, config: tally::TallyConfig)
     router(state)
 }
 
+/// Like [`app_with_tally`], with the setting that lets the operator API answer
+/// other machines on the network (`EVOTE_OPERATOR_LAN`).
+pub fn app_for_server(
+    controller: SessionController,
+    config: tally::TallyConfig,
+    operator_lan: bool,
+) -> Router {
+    let mut state = AppState::new(controller);
+    state.tally = Arc::new(config);
+    state.operator_lan = operator_lan;
+    router(state)
+}
+
 impl AppState {
     fn new(controller: SessionController) -> Self {
         Self {
@@ -140,6 +156,7 @@ impl AppState {
                 limits::RECEIPT_CHECK_MAX,
                 limits::RECEIPT_CHECK_WINDOW,
             ),
+            operator_lan: false,
         }
     }
 }
@@ -419,14 +436,20 @@ fn router(state: AppState) -> Router {
         .merge(protected_voter)
         .layer(middleware::from_fn(voter_web::no_store_headers));
 
-    Router::new()
+    // The pages use a CSRF token; the API, merged outside that layer, checks
+    // the origin instead.
+    let pages = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/favicon.ico", get(favicon))
         .route("/assets/{*path}", get(asset))
         .route("/operator/login", get(login_page).post(login_submit))
         .merge(protected_operator)
         .merge(voter_routes)
-        .layer(middleware::from_fn(web::csrf))
+        .layer(middleware::from_fn(web::csrf));
+
+    pages
+        .merge(api::router(&state))
+        .fallback(api::fallback)
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }

@@ -8,9 +8,10 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   // `/assets/` already serves the old embedded files.
   build: { assetsDir: "static" },
-  // The Host header is kept, so the server's same-origin check still passes.
+  // `changeOrigin: false` keeps the Host header, so the server's same-origin
+  // and loopback checks still pass.
   server: {
-    proxy: { "/api": server, "/session": server },
+    proxy: { "/api": { target: server, changeOrigin: false } },
     fs: { allow: [".."] },
   },
 });

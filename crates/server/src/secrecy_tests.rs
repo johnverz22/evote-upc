@@ -237,7 +237,7 @@ pub(crate) async fn audit_text(store: &store::Store) -> String {
         .join("\n")
 }
 
-fn invented_voters() -> Vec<String> {
+pub(crate) fn invented_voters() -> Vec<String> {
     [
         "LIC-100",
         "LIC-200",

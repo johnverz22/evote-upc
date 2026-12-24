@@ -27,8 +27,8 @@ fn sealed_hex(fill: &str) -> String {
 
 /// A spool that keeps nothing and fails on demand.
 #[derive(Clone, Default)]
-struct FlakySpool {
-    fail: Arc<AtomicBool>,
+pub(crate) struct FlakySpool {
+    pub(crate) fail: Arc<AtomicBool>,
 }
 
 impl store::SpoolFiles for FlakySpool {
