@@ -100,6 +100,7 @@ export interface Position {
   s2_seconds: number;
   state: string;
   nominee_count: number;
+  has_session: boolean;
 }
 
 export interface Preset {

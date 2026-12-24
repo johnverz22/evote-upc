@@ -272,6 +272,7 @@ fn position_view(p: PositionRecord) -> Position {
         s2_seconds: p.s2_seconds,
         state: p.state,
         nominee_count: p.nominee_count,
+        has_session: p.has_session,
     }
 }
 

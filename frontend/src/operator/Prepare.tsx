@@ -7,6 +7,7 @@ import { Dialog } from "../ui/Dialog";
 import { Field } from "../ui/Field";
 import { Section, Select, submitter } from "./parts";
 import Positions from "./Positions";
+import ReferenceData from "./References";
 import SignUps from "./SignUps";
 import { useAction } from "./useAction";
 import { useElection } from "./useElection";
@@ -51,6 +52,7 @@ export default function Prepare() {
         <>
           <Positions base={base} detail={d} />
           <Voters base={base} count={d.roll_voters} />
+          <ReferenceData />
           <SignUps base={base} detail={d} />
           {election.status === "draft" && (
             <Button className="w-full" disabled={busy} onClick={() => run(`${base}/registration`)}>

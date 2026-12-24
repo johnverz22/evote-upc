@@ -33,6 +33,7 @@ export default function Live() {
   });
   const { busy, run } = useAction();
   const [picked, setPicked] = useState<number | null>(null);
+  const [vacating, setVacating] = useState<ConsolePosition | null>(null);
 
   const error = list.error ?? console.error ?? detail.error;
   const failed = error && (
@@ -111,10 +112,67 @@ export default function Live() {
               ),
             },
             { header: "Status", cell: (p) => p.state_label },
+            {
+              header: "Actions",
+              cell: (p) =>
+                p.state === "elected" ? (
+                  <Button variant="secondary" onClick={() => setVacating(p)}>
+                    Vacate
+                  </Button>
+                ) : null,
+            },
           ]}
         />
       </div>
+      <VacateDialog base={base} position={vacating} onClose={() => setVacating(null)} />
     </>
+  );
+}
+
+function VacateDialog({
+  base,
+  position,
+  onClose,
+}: {
+  base: string;
+  position: ConsolePosition | null;
+  onClose: () => void;
+}) {
+  const { busy, run } = useAction();
+  const [reason, setReason] = useState("");
+  const [allowPrevious, setAllowPrevious] = useState(false);
+  return (
+    <Dialog
+      open={position !== null}
+      title={`Vacate ${position?.title ?? ""}`}
+      onClose={onClose}
+      actions={
+        <>
+          <Button variant="secondary" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            disabled={busy || !reason.trim()}
+            onClick={async () => {
+              if (position && (await run(`${base}/positions/${position.id}/vacate`, { reason, allow_previous_holder: allowPrevious }))) {
+                setReason("");
+                setAllowPrevious(false);
+                onClose();
+              }
+            }}
+          >
+            Vacate
+          </Button>
+        </>
+      }
+    >
+      <p>The seat is declared empty. The result is kept and marked vacated; a new round of the same position is created for stage 1.</p>
+      <Field label="Reason (required)" value={reason} onChange={(e) => setReason(e.target.value)} />
+      <label className="flex min-h-10 items-center gap-2">
+        <input type="checkbox" checked={allowPrevious} onChange={(e) => setAllowPrevious(e.target.checked)} />
+        Allow the previous holder to stand again
+      </label>
+    </Dialog>
   );
 }
 

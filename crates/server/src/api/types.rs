@@ -111,6 +111,8 @@ wire! {
         s2_seconds: i64,
         state: String,
         nominee_count: i64,
+        /// Editing is locked once the position has run a session.
+        has_session: bool,
     }
 
     struct Preset { preset: String, title: String, }

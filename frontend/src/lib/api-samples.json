@@ -111,7 +111,8 @@
         "s1_seconds": 1,
         "s2_seconds": 1,
         "state": "s1_open",
-        "nominee_count": 1
+        "nominee_count": 1,
+        "has_session": true
       }
     ],
     "presets": [
