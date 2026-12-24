@@ -317,6 +317,25 @@ wire! {
         audit: Vec<AuditRow>,
     }
 
+    struct AuditEntry {
+        id: i64,
+        at: String,
+        actor: String,
+        action: String,
+        detail: String,
+    }
+
+    /// One page of the audit log. `chain` is `verified` or `broken`.
+    struct AuditView {
+        chain: String,
+        entries: u64,
+        head_hash: String,
+        broken_at: Option<i64>,
+        actions: Vec<String>,
+        rows: Vec<AuditEntry>,
+        has_older: bool,
+    }
+
     struct SecondsBody { seconds: i64, }
 
     struct VacateBody {
@@ -457,6 +476,7 @@ mod tests {
             Enrollments,
             Settings,
             Console,
+            AuditView,
             SecondsBody,
             VacateBody,
             Started,

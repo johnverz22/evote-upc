@@ -129,6 +129,13 @@ export default function Result({ base, counted }: { base: string; counted: boole
           Publish
         </Button>
       )}
+      {counted && (
+        <p>
+          <a className="underline" href={`${base}/evidence.json`} download>
+            Download evidence (JSON)
+          </a>
+        </p>
+      )}
     </Card>
   );
 }

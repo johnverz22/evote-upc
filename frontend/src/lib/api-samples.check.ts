@@ -28,6 +28,7 @@ import type {
   Enrollments,
   Settings,
   Console,
+  AuditView,
   SecondsBody,
   VacateBody,
   Started,
@@ -76,6 +77,7 @@ interface Samples {
   Enrollments: Enrollments;
   Settings: Settings;
   Console: Console;
+  AuditView: AuditView;
   SecondsBody: SecondsBody;
   VacateBody: VacateBody;
   Started: Started;

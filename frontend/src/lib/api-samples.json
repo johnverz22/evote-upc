@@ -329,6 +329,23 @@
       }
     ]
   },
+  "AuditView": {
+    "chain": "verified",
+    "entries": 1,
+    "head_hash": "text",
+    "broken_at": null,
+    "actions": ["text"],
+    "rows": [
+      {
+        "id": 1,
+        "at": "text",
+        "actor": "text",
+        "action": "text",
+        "detail": "text"
+      }
+    ],
+    "has_older": true
+  },
   "SecondsBody": {
     "seconds": 1
   },

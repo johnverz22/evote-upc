@@ -20,6 +20,7 @@ pub(super) fn router() -> Router<AppState> {
         .route("/api/session/events", get(events))
         .route("/api/results", get(results))
         .route("/api/results/{session_id}/ballots", get(ballots))
+        .route("/api/results/{session_id}/ballots.txt", get(ballots_txt))
 }
 
 async fn events(State(state): State<AppState>) -> Response {
@@ -73,4 +74,39 @@ async fn ballots(
         hashes,
     })
     .into_response())
+}
+
+/// `GET /api/results/{session_id}/ballots.txt`: the published inclusion
+/// hashes as plain text — the Merkle root, the count, then one hash per
+/// line. No ballot and no voter.
+async fn ballots_txt(
+    State(state): State<AppState>,
+    session_id: Result<Path<i64>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let not_found = || {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "There is no published ballot list for that session.",
+        )
+    };
+    let Path(session_id) = session_id.map_err(|_| not_found())?;
+    let list = state
+        .store
+        .published_ballots(session_id)
+        .await?
+        .ok_or_else(not_found)?;
+    let mut out = format!("{}\n{}\n", to_hex(&list.root), list.count);
+    for hash in &list.hashes {
+        out.push_str(&to_hex(hash));
+        out.push('\n');
+    }
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        out,
+    )
+        .into_response())
 }

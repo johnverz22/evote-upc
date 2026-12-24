@@ -28,6 +28,11 @@ export function ResultCard({ result }: { result: PublicResult }) {
         </tbody>
       </table>
       <p className="text-muted">Abstain {result.abstain}, invalid {result.invalid}</p>
+      <p>
+        <a className="underline" href={`/api/results/${result.id}/ballots.txt`} download>
+          Published ballot list (.txt)
+        </a>
+      </p>
     </Card>
   );
 }

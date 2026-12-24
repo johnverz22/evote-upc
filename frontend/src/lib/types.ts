@@ -310,6 +310,25 @@ export interface AuditRow {
   action: string;
 }
 
+export interface AuditEntry {
+  id: number;
+  at: string;
+  actor: string;
+  action: string;
+  detail: string;
+}
+
+/** One page of the audit log. `chain` is `verified` or `broken`. */
+export interface AuditView {
+  chain: string;
+  entries: number;
+  head_hash: string;
+  broken_at: number | null;
+  actions: string[];
+  rows: AuditEntry[];
+  has_older: boolean;
+}
+
 /** The Live screen. It never holds a vote count. */
 export interface Console {
   election: ElectionRow;

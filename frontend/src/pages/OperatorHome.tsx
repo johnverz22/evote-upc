@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { NavLink, Navigate, Route, Routes } from "react-router";
 import { api, ApiError } from "../lib/api";
 import type { Account } from "../lib/types";
+import Audit from "../operator/Audit";
 import Live from "../operator/Live";
 import { PrintSheet, QrPage } from "../operator/Paper";
 import Prepare from "../operator/Prepare";
@@ -13,6 +14,7 @@ const TABS = [
   ["prepare", "Prepare"],
   ["run", "Run"],
   ["verify", "Check receipt"],
+  ["audit", "Audit"],
 ] as const;
 
 export default function OperatorHome() {
@@ -72,6 +74,7 @@ export default function OperatorHome() {
           <Route path="qr" element={<QrPage />} />
           <Route path="print" element={<PrintSheet />} />
           <Route path="verify" element={<Verify />} />
+          <Route path="audit" element={<Audit />} />
         </Routes>
       </main>
     </>

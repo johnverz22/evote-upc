@@ -3,12 +3,14 @@
 
 use axum::{
     Json, Router,
-    extract::{Multipart, State, multipart::MultipartRejection},
-    http::{HeaderMap, StatusCode},
+    extract::{Multipart, Query, State, multipart::MultipartRejection},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use election_core::setup::{COMMON_POSITIONS, StageNames, suggested_title};
 use roll::{RowStatus, Voter};
+use serde::Deserialize;
 use store::{ElectionScope, ElectionSummary, PositionInput, PositionRecord, StoreError};
 
 use crate::api::types::*;
@@ -32,7 +34,13 @@ pub(super) fn router() -> Router<AppState> {
             "/api/operator/elections/{id}/print",
             get(crate::printed::print_json),
         )
-        .route("/api/operator/elections/{id}/qr", get(qr));
+        .route("/api/operator/elections/{id}/qr", get(qr))
+        .route("/api/operator/audit", get(audit))
+        .route("/api/operator/audit/chain.json", get(chain_json))
+        .route(
+            "/api/operator/elections/{id}/sessions/{session_id}/evidence.json",
+            get(evidence_json),
+        );
 
     let positions = Router::new()
         .route(
@@ -930,4 +938,140 @@ async fn save_settings(
         .await
         .map_err(refused)?;
     done()
+}
+
+// Audit log, exports and evidence (the old `/operator/audit` and download
+// routes, as JSON API endpoints).
+
+const AUDIT_PAGE: u32 = 50;
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    action: Option<String>,
+    before: Option<i64>,
+}
+
+async fn audit(State(state): State<AppState>, Query(query): Query<AuditQuery>) -> Api<AuditView> {
+    let action = query
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty());
+    let (status, rows, actions) = tokio::try_join!(
+        state.store.audit_status(),
+        state.store.audit_page(action, query.before, AUDIT_PAGE),
+        state.store.audit_actions(),
+    )?;
+    let (chain, entries, head_hash, broken_at) = match status {
+        store::AuditStatus::Verified { entries, head_hash } => {
+            ("verified".to_owned(), entries, head_hash, None)
+        }
+        store::AuditStatus::Broken { first_bad_id } => {
+            ("broken".to_owned(), 0, String::new(), Some(first_bad_id))
+        }
+    };
+    Ok(Json(AuditView {
+        chain,
+        entries,
+        head_hash,
+        broken_at,
+        actions,
+        has_older: rows.len() as u32 == AUDIT_PAGE,
+        rows: rows
+            .into_iter()
+            .map(|r| AuditEntry {
+                id: r.id,
+                at: r.at,
+                actor: r.actor,
+                action: r.action,
+                detail: r.detail,
+            })
+            .collect(),
+    }))
+}
+
+fn attachment(name: &str, body: Vec<u8>) -> Response {
+    let mut response = body.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    if let Ok(value) = header::HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+/// `GET /api/operator/audit/chain.json`: the whole audit chain as a JSON
+/// array. The `audit_exported` entry is written first and names the head
+/// from before it.
+async fn chain_json(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let before = state.store.audit_entries().await?;
+    let head = before.last().map_or_else(
+        || election_core::audit::GENESIS_HASH.to_owned(),
+        |e| e.hash.clone(),
+    );
+    let entries_in_file = before.len() as u64 + 1;
+    state
+        .store
+        .record_export(
+            "operator",
+            "audit_exported",
+            &format!("entries={entries_in_file}; head={head}"),
+        )
+        .await?;
+    let entries = state.store.audit_entries().await?;
+    let mut out = String::from("[");
+    for (index, entry) in entries.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"id\":{},\"at\":{},\"actor\":{},\"action\":{},\"detail\":{},\
+             \"prev_hash\":{},\"hash\":{}}}",
+            entry.id,
+            crate::live::json_string(&entry.at),
+            crate::live::json_string(&entry.actor),
+            crate::live::json_string(&entry.action),
+            crate::live::json_string(&entry.detail),
+            crate::live::json_string(&entry.prev_hash),
+            crate::live::json_string(&entry.hash),
+        ));
+    }
+    out.push(']');
+    Ok(attachment("audit-chain.json", out.into_bytes()))
+}
+
+/// `GET .../evidence.json`: the stored package, byte for byte. 404 unless
+/// the session is tallied and belongs to the election.
+async fn evidence_json(
+    State(state): State<AppState>,
+    ApiPath((id, session_id)): ApiPath<(i64, i64)>,
+) -> Result<Response, ApiError> {
+    match state.store.session_election_id(session_id).await? {
+        Some(election_id) if election_id == id => {}
+        _ => return Err(not_found("session")),
+    }
+    let tally = state
+        .store
+        .stored_tally(session_id)
+        .await?
+        .ok_or_else(|| not_found("tally"))?;
+    state
+        .store
+        .record_export(
+            "operator",
+            "evidence_exported",
+            &format!("session={session_id}"),
+        )
+        .await?;
+    Ok(attachment(
+        &format!("evidence-session-{session_id}.json"),
+        tally.package,
+    ))
 }
