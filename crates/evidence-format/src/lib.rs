@@ -384,8 +384,11 @@ mod tests {
     #[test]
     fn shape_check_catches_each_structural_fault() {
         let mut body = sample();
-        body.format_version = 2;
-        assert_eq!(body.check_shape(), Err(ShapeError::UnsupportedVersion(2)));
+        body.format_version = FORMAT_VERSION + 1;
+        assert_eq!(
+            body.check_shape(),
+            Err(ShapeError::UnsupportedVersion(FORMAT_VERSION + 1))
+        );
 
         let mut body = sample();
         body.stage = 3;

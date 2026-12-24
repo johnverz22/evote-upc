@@ -2834,12 +2834,14 @@ async fn migration_0012_drops_the_stamp_and_keeps_participation_append_only() {
     .await
     .unwrap();
     assert!(keys.is_empty(), "{keys:?}");
-    for table in ["tallies", "approvals"] {
-        let columns: Vec<(String,)> =
-            sqlx::query_as(&format!("SELECT name FROM pragma_table_info('{table}')"))
-                .fetch_all(&mut conn)
-                .await
-                .unwrap();
+    for (table, sql) in [
+        ("tallies", "SELECT name FROM pragma_table_info('tallies')"),
+        (
+            "approvals",
+            "SELECT name FROM pragma_table_info('approvals')",
+        ),
+    ] {
+        let columns: Vec<(String,)> = sqlx::query_as(sql).fetch_all(&mut conn).await.unwrap();
         assert!(columns.iter().all(|(name,)| name != "signature"), "{table}");
     }
     for sql in [

@@ -27,7 +27,7 @@ Each task removes its code, routes, tests and docs together and leaves `check.sh
 - [x] T1.1 Remove backups: `backup.rs`, `restore.rs`, `backup_tests.rs`, the `backup-keygen` and `restore` commands, `EVOTE_BACKUP_DIR`, the backup start-up gate (`startup.rs`, `controller.rs`), recipient import, checkpoint step CP5.
 - [x] T1.2 Remove the participation stamp: stamp key, `receipt_stamp` column (new migration), stamp check route, receipt and QR (`EVOTE2:<code>`). A retried submit returns the same code.
 - [x] T1.3 Per-session ballot key: generate when a session starts, publish the public half to the ballot page, delete the private half in the transaction that saves the tally or voids the round, `PRAGMA secure_delete=ON`. Test: after counting, no private key remains; a failed count keeps it.
-- [~] T1.4 Remove signing and operator keys: `keygen`, key imports, passphrase forms, `EVOTE_KEY_DIR`, signatures on approvals and evidence. Drop unused crates (`age`, `ed25519-dalek`, `rpassword` if unused).
+- [x] T1.4 Remove signing and operator keys: `keygen`, key imports, passphrase forms, `EVOTE_KEY_DIR`, signatures on approvals and evidence. Drop unused crates (`age`, `ed25519-dalek`, `rpassword` if unused).
 - [ ] T1.5 After close, run reconciliation and count automatically. Failure leaves the session closed and retryable. No counts visible while open.
 - [ ] T1.6 Typed reasons only for void, vacate and roll corrections.
 - [ ] T1.7 Squash migrations into one clean schema (no existing data to keep).
