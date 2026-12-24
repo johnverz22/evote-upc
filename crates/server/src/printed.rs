@@ -6,7 +6,6 @@
 //! and no inline style.
 
 use crate::api::{ApiError, ApiPath};
-use serde_json::{Value, json};
 use axum::{
     Json,
     extract::{Path, State},
@@ -16,6 +15,7 @@ use axum::{
 use election_core::domain::NomineeId;
 use election_core::session::Stage;
 use maud::{DOCTYPE, html};
+use serde_json::{Value, json};
 use store::PrintPositionFacts;
 
 use crate::publish::parse_counts;
