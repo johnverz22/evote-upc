@@ -3,6 +3,7 @@ import { NavLink, Navigate, Route, Routes } from "react-router";
 import { api, ApiError } from "../lib/api";
 import type { Account } from "../lib/types";
 import Live from "../operator/Live";
+import Prepare from "../operator/Prepare";
 import SignIn from "../operator/SignIn";
 import { Button } from "../ui/Button";
 
@@ -75,7 +76,7 @@ export default function OperatorHome() {
         <Routes>
           <Route index element={<Navigate to="run" replace />} />
           <Route path="run" element={<Live />} />
-          <Route path="prepare" element={later("Prepare the election")} />
+          <Route path="prepare" element={<Prepare />} />
           <Route path="verify" element={later("Check a receipt")} />
         </Routes>
       </main>

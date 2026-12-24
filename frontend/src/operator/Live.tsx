@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
+import { Link } from "react-router";
 import { api } from "../lib/api";
 import type { Console, ConsolePosition, ElectionDetail, ElectionList, LiveSession } from "../lib/types";
 import { Button } from "../ui/Button";
@@ -73,7 +74,7 @@ export default function Live() {
       )}
       {data.election.status !== "open" && (
         <p className="rounded-lg bg-surface px-4 py-3">
-          Voting is not open. <a className="underline" href="/operator/login">Open it on the current pages</a>.
+          Voting is not open. <Link className="underline" to="/operator/prepare">Open it under Prepare</Link>.
         </p>
       )}
       <div className="grid items-start gap-4 lg:grid-cols-[2fr_1fr]">
