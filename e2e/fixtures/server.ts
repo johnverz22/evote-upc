@@ -4,7 +4,6 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { buildServerCommand, isElfOnDarwin, resolveBinaryPath } from '../helpers/binary.js';
-import { runOperatorInit } from '../helpers/pty.js';
 
 export const DEFAULT_OPERATOR = {
   username: 'op_test',
@@ -30,6 +29,17 @@ async function getFreePort(): Promise<number> {
       }
     });
   });
+}
+
+async function initializeOperator(baseUrl: string, username: string, password: string): Promise<void> {
+  const res = await fetch(`${baseUrl}/api/auth/setup-operator`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: baseUrl },
+    body: JSON.stringify({ username, password }),
+  });
+  if (!res.ok) {
+    throw new Error(`operator setup failed: HTTP ${res.status()} ${await res.text()}`);
+  }
 }
 
 export class EvoteServer {
@@ -70,16 +80,10 @@ export class EvoteServer {
       ...opts,
     });
 
-    if (srv.opts.autoInitOperator) {
-      await runOperatorInit({
-        binaryPath,
-        dataDir,
-        username: DEFAULT_OPERATOR.username,
-        password: DEFAULT_OPERATOR.password,
-      });
-    }
-
     await srv.start();
+    if (srv.opts.autoInitOperator) {
+      await initializeOperator(srv.baseUrl, DEFAULT_OPERATOR.username, DEFAULT_OPERATOR.password);
+    }
     return srv;
   }
 

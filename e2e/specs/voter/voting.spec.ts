@@ -1,5 +1,5 @@
 import { test, expect } from '../../fixtures/test.js';
-import { getCsrfToken, openElectionNow, seedElection } from '../../fixtures/operator.js';
+import { openElectionNow, seedElection, startSession } from '../../fixtures/operator.js';
 import { VoterPage } from '../../pages/voter.page.js';
 
 test.describe('Voter ballot & live console', () => {
@@ -8,7 +8,7 @@ test.describe('Voter ballot & live console', () => {
       guardOptions: { allowConsoleErrors: [/status of 4(03|09|10)/] },
     });
 
-    test('VO-19, VO-20, VO-21, VO-22, VO-24, VO-29 & OP-21: Ballot flow, back/change, empty block, double-vote block, receipt lock, live console @p0', async ({
+    test('VO-19, VO-20, VO-21, VO-22, VO-24, VO-29 & OP-21: Ballot flow, change, double-vote block, receipt, live console @p0', async ({
       operatorPage,
       createPhone,
       server,
@@ -23,66 +23,51 @@ test.describe('Voter ballot & live console', () => {
       const voter = new VoterPage(phone.page, server.baseUrl);
       await voter.enroll(seeded.voters[0], '7391');
       await openElectionNow(operatorPage, server, seeded.electionId);
-
-      // Start session
-      const csrf = await getCsrfToken(operatorPage);
-      const startRes = await operatorPage.request.post(
-        `${server.baseUrl}/operator/elections/${seeded.electionId}/positions/${seeded.positionId}/start`,
-        {
-          headers: { origin: server.baseUrl },
-          form: { seconds: '60', csrf },
-          maxRedirects: 0,
-        }
-      );
-      expect([200, 302, 303]).toContain(startRes.status());
+      await startSession(operatorPage, server, seeded.electionId, seeded.positionId, 60);
 
       await voter.unlock('7391');
-      await expect(phone.page).toHaveURL(/\/vote\/ballot$/);
+      await voter.waitForBallot();
 
-      // VO-22: Nothing selected -> review blocked
-      await phone.page.getByRole('button', { name: 'Review my choice' }).click();
-      await expect(phone.page.getByRole('button', { name: 'Yes, submit my ballot' })).toBeHidden();
+      // VO-22: Nothing selected -> review does not open.
+      await phone.page.getByRole('button', { name: 'Continue', exact: true }).click();
+      await expect(phone.page.getByText('Choose a name or Abstain first.')).toBeVisible();
+      await expect(phone.page.getByRole('dialog')).toBeHidden();
 
-      // VO-21: Pick first nominee, review, then "No, go back and change"
+      // VO-21: Pick first nominee, review, then change back before sending.
       const radios = phone.page.locator('input[name="choice"]:not([value="0"])');
-      await radios.nth(0).check({ force: true });
-      await phone.page.getByRole('button', { name: 'Review my choice' }).click();
-      await expect(phone.page.getByRole('button', { name: 'Yes, submit my ballot' })).toBeVisible();
-      await phone.page.getByRole('button', { name: 'No, go back and change' }).click();
+      await voter.choose(0);
+      await voter.review();
+      await phone.page.getByRole('dialog').getByRole('button', { name: 'Change', exact: true }).click();
       await expect(radios.nth(0)).toBeChecked();
 
-      // Change to second nominee and submit (VO-20)
-      await radios.nth(1).check({ force: true });
-      await phone.page.getByRole('button', { name: 'Review my choice' }).click();
-      await phone.page.getByRole('button', { name: 'Yes, submit my ballot' }).click();
+      // Change to second nominee and submit (VO-20).
+      const receipt = await voter.castBallot(1);
+      expect(receipt.inclusionCode.length).toBeGreaterThan(4);
 
-      await expect(phone.page.locator('#receipt-done')).toBeVisible();
-      const code = (await phone.page.locator('#receipt-code').textContent())?.trim() || '';
-      expect(code.length).toBeGreaterThan(4);
-
-      // OP-21: Live console shows turnout (1) and NO nominee names/counts
-      await operatorPage.goto(`${server.baseUrl}/operator/elections/${seeded.electionId}/console`);
-      const consoleBody = await operatorPage.locator('body').textContent();
-      expect(consoleBody).toContain('1');
-      const liveRes = await operatorPage.request.get(
-        `${server.baseUrl}/operator/elections/${seeded.electionId}/console/live`
-      );
+      // OP-21: Live console shows turnout (1) and the public live state holds no nominee names.
+      await operatorPage.goto(`${server.baseUrl}/operator/run`);
+      await expect(operatorPage.locator('body')).toContainText('1 of 1 have voted');
+      const liveRes = await operatorPage.request.get(`${server.baseUrl}/api/session/state`);
+      expect(liveRes.status()).toBe(200);
       const liveText = await liveRes.text();
       for (const name of seeded.nomineeNames) {
         expect(liveText).not.toContain(name);
       }
 
-      // VO-29: "I am finished" returns to unlock and clears receipt from DOM
-      await phone.page.locator('#receipt-done').click();
-      await expect(phone.page).toHaveURL(/\/vote\/unlock$/);
+      // VO-29: Done closes the receipt and returns to unlock for the same session.
+      await voter.dismissReceipt();
+      await voter.waitForUnlock();
 
-      // VO-24: Unlocking again & visiting /vote/ballot shows already recorded
+      // VO-24: A second attempt for the same position is refused and says it was recorded.
       await voter.unlock('7391');
-      await phone.page.goto(`${server.baseUrl}/vote/ballot`);
-      await expect(phone.page.locator('body')).toContainText(/already|recorded/i);
+      await voter.waitForBallot();
+      await voter.choose(0);
+      await voter.review();
+      await phone.page.getByRole('dialog').getByRole('button', { name: 'Send my vote' }).click();
+      await expect(phone.page.getByRole('alert')).toContainText(/already been recorded/i);
     });
 
-    test('VO-26: Session closes while ballot is open -> submit refused (410)', async ({
+    test('VO-26: Session closes while ballot is open -> submission is blocked', async ({
       operatorPage,
       createPhone,
       server,
@@ -97,24 +82,21 @@ test.describe('Voter ballot & live console', () => {
       const voter = new VoterPage(phone.page, server.baseUrl);
       await voter.enroll(seeded.voters[0], '7391');
       await openElectionNow(operatorPage, server, seeded.electionId);
-
-      const csrf = await getCsrfToken(operatorPage);
-      await operatorPage.request.post(
-        `${server.baseUrl}/operator/elections/${seeded.electionId}/positions/${seeded.positionId}/start`,
-        { headers: { origin: server.baseUrl }, form: { seconds: '60', csrf }, maxRedirects: 0 }
-      );
+      await startSession(operatorPage, server, seeded.electionId, seeded.positionId, 60);
 
       await voter.unlock('7391');
-      await expect(phone.page).toHaveURL(/\/vote\/ballot$/);
-      await phone.page.locator('input[name="choice"]:not([value="0"])').first().check({ force: true });
-      await phone.page.getByRole('button', { name: 'Review my choice' }).click();
+      await voter.waitForBallot();
+      await voter.choose(0);
+      await voter.review();
 
-      // Operator closes session before voter confirms submit
-      await operatorPage.goto(`${server.baseUrl}/operator/elections/${seeded.electionId}/console`);
-      await operatorPage.locator('form[action$="/close"] button').click();
+      // Operator closes the session before the voter confirms.
+      await operatorPage.goto(`${server.baseUrl}/operator/run`);
+      await expect(operatorPage.locator('body')).toContainText('0 of 1 have voted');
+      await operatorPage.getByRole('button', { name: 'Close voting', exact: true }).click();
 
-      await phone.page.getByRole('button', { name: 'Yes, submit my ballot' }).click();
-      await expect(phone.page.locator('body')).toContainText(/closed|not recorded/i);
+      await expect(phone.page.getByRole('button', { name: 'Continue', exact: true })).toBeDisabled();
+      await expect(phone.page.getByRole('dialog')).toBeHidden();
+      await expect(phone.page.getByRole('alert')).toContainText(/paused/i);
     });
   });
 });

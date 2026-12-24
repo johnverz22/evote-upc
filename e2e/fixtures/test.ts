@@ -40,11 +40,11 @@ export const test = base.extend<EvoteFixtures>({
     });
     const page = await context.newPage();
     const g = attachPageGuards(page, server.baseUrl, guardOptions);
-    await page.goto(`${server.baseUrl}/operator/login`);
-    await page.getByLabel('Username').fill(DEFAULT_OPERATOR.username);
-    await page.getByLabel('Password').fill(DEFAULT_OPERATOR.password);
-    await page.getByRole('button', { name: 'Sign in' }).click();
-    await page.waitForURL('**/operator/elections');
+    await page.goto(`${server.baseUrl}/operator`);
+    await page.getByLabel('Username', { exact: true }).fill(DEFAULT_OPERATOR.username);
+    await page.getByLabel('Password', { exact: true }).fill(DEFAULT_OPERATOR.password);
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await page.waitForURL('**/operator/run');
 
     await use(page);
     await g.assertClean();

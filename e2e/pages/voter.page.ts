@@ -1,6 +1,7 @@
 import { expect, Page } from '@playwright/test';
 import { TestVoter } from '../fixtures/roll.js';
 
+/** Drives the single-address React voter app by its visible state, not URLs. */
 export class VoterPage {
   constructor(private readonly page: Page, private readonly baseUrl: string) {}
 
@@ -9,57 +10,82 @@ export class VoterPage {
   }
 
   async match(licenseNumber: string, birthdate: string): Promise<void> {
-    await this.page.locator('input[name="license_number"]').fill(licenseNumber);
-    await this.page.locator('input[name="birth_date"]').fill(birthdate);
-    await this.page.getByRole('button', { name: 'Continue' }).click();
+    await this.page.getByLabel(/License number/).fill(licenseNumber);
+    await this.page.getByLabel(/Birthdate/).fill(birthdate);
+    await this.page.getByRole('button', { name: 'Continue', exact: true }).click();
   }
 
   async confirmUnchanged(): Promise<void> {
-    await expect(this.page).toHaveURL(/\/enroll\/confirm$/);
-    await this.page.getByRole('button', { name: 'Correct, continue' }).click();
+    await expect(this.page.getByRole('heading', { name: 'Is this you?' })).toBeVisible();
   }
 
   async setPin(pin: string, confirmPin = pin): Promise<void> {
-    await expect(this.page).toHaveURL(/\/enroll\/pin$/);
+    await expect(this.page.getByRole('heading', { name: 'Is this you?' })).toBeVisible();
     await this.page.locator('input[name="pin"]').fill(pin);
     await this.page.locator('input[name="pin_confirm"]').fill(confirmPin);
-    await this.page.getByRole('button', { name: 'Complete Enrollment' }).click();
+    await this.page.getByRole('button', { name: 'Save and finish' }).click();
   }
 
   async enroll(voter: TestVoter, pin = '7391'): Promise<void> {
     await this.gotoHome();
-    await expect(this.page).toHaveURL(/\/enroll$/);
-    await this.match(voter.licenseNumber, voter.birthdate);
+    await expect(this.page.getByRole('heading', { name: 'Sign up to vote' })).toBeVisible();
+    await this.match(voter.licenseNumber.replaceAll('-', ''), voter.birthdate.replaceAll('-', ''));
     await this.confirmUnchanged();
     await this.setPin(pin);
-    await expect(this.page).toHaveURL(/\/enroll\/done$/);
+    await this.waitUntilSignedUp();
+  }
+
+  async waitUntilSignedUp(): Promise<void> {
+    await expect(
+      this.page.getByRole('heading', { name: /You are signed up|Waiting for approval/ }),
+    ).toBeVisible();
   }
 
   async unlock(pin = '7391'): Promise<void> {
-    await this.page.goto(`${this.baseUrl}/vote/unlock`);
-    await this.page.locator('input[name="pin"]').fill(pin);
-    await this.page.getByRole('button', { name: 'Unlock' }).click();
+    await expect(this.page.getByRole('heading', { name: 'Enter your PIN' })).toBeVisible();
+    await this.page.getByLabel('PIN', { exact: true }).fill(pin);
+    await this.page.getByRole('button', { name: 'Show my ballot' }).click();
   }
 
-  async castBallot(choiceIndexOrAbstain: number | 'abstain'): Promise<{ inclusionCode: string }> {
-    if (!this.page.url().endsWith('/vote/ballot')) {
-      await this.page.locator('a[href="/vote/ballot"]').click();
-    }
-    await expect(this.page).toHaveURL(/\/vote\/ballot$/);
+  async waitForUnlock(): Promise<void> {
+    await expect(this.page.getByRole('heading', { name: 'Enter your PIN' })).toBeVisible();
+  }
 
+  async waitForBallot(): Promise<void> {
+    await expect(this.page.getByRole('heading', { level: 1 })).toBeVisible();
+    await expect(this.page.getByRole('button', { name: 'Continue', exact: true })).toBeVisible();
+  }
+
+  async choose(choiceIndexOrAbstain: number | 'abstain'): Promise<void> {
     if (choiceIndexOrAbstain === 'abstain') {
       await this.page.locator('input[name="choice"][value="0"]').check({ force: true });
     } else {
-      const radios = this.page.locator('input[name="choice"]:not([value="0"])');
-      await radios.nth(choiceIndexOrAbstain).check({ force: true });
+      await this.page
+        .locator('input[name="choice"]:not([value="0"])')
+        .nth(choiceIndexOrAbstain)
+        .check({ force: true });
     }
+  }
 
-    await this.page.getByRole('button', { name: 'Review my choice' }).click();
-    await expect(this.page.getByRole('button', { name: 'Yes, submit my ballot' })).toBeVisible();
-    await this.page.getByRole('button', { name: 'Yes, submit my ballot' }).click();
+  async review(): Promise<void> {
+    await this.page.getByRole('button', { name: 'Continue', exact: true }).click();
+    await expect(this.page.getByRole('dialog')).toBeVisible();
+  }
 
-    await expect(this.page.locator('#receipt-done')).toBeVisible();
-    const inclusionCode = (await this.page.locator('#receipt-code').textContent())?.trim() || '';
+  async castBallot(choiceIndexOrAbstain: number | 'abstain'): Promise<{ inclusionCode: string }> {
+    await this.choose(choiceIndexOrAbstain);
+    await this.review();
+    await this.page.getByRole('button', { name: 'Send my vote' }).click();
+    await expect(this.page.getByRole('heading', { name: 'Your vote is in' })).toBeVisible();
+    await expect(this.page.getByAltText('Receipt QR code')).toBeVisible();
+    const inclusionCode =
+      (await this.page.locator('img[alt="Receipt QR code"] + p').textContent())?.replace(/\s/g, '') ?? '';
+    expect(inclusionCode.length).toBeGreaterThan(4);
     return { inclusionCode };
+  }
+
+  async dismissReceipt(): Promise<void> {
+    await this.page.getByRole('button', { name: 'Done', exact: true }).click();
+    await expect(this.page.getByRole('heading', { name: 'Your vote is in' })).toBeHidden();
   }
 }

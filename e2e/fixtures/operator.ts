@@ -8,7 +8,7 @@ export interface SeedOptions {
   s1Seconds?: number;
   s2Seconds?: number;
   approveEnrollments?: boolean;
-  /** Opens voting at the end of seeding. Off by default: enroll phones first, then call openElectionNow. */
+  /** Opens voting at the end of seeding. Off by default: enroll phones first, then open. */
   openElection?: boolean;
   confirmStartup?: boolean;
 }
@@ -20,61 +20,177 @@ export interface SeededElection {
   nomineeNames: string[];
 }
 
-export async function getCsrfToken(page: Page): Promise<string> {
-  // Every page carries the token in the body's hx-headers; a hidden input is
-  // only injected into pages that actually contain a post form.
-  const hxHeaders = await page.locator('body').getAttribute('hx-headers');
-  const token = hxHeaders
-    ? (JSON.parse(hxHeaders)['X-CSRF-Token'] as string | undefined)
-    : undefined;
-  if (token) return token;
-  const input = await page.locator('input[name="csrf"]').first().inputValue();
-  if (!input) throw new Error('No CSRF token found on page');
-  return input;
+export interface StartedSession {
+  session_id: number | null;
+  unopposed: boolean;
 }
 
-async function postForm(
+export interface ConsoleResponse {
+  election: { id: number; status: string };
+  session: { id: number; position_id: number; phase: string; suspended: boolean } | null;
+  positions: {
+    id: number;
+    title: string;
+    state: string;
+    closed_session: number | null;
+    counted: boolean;
+  }[];
+}
+
+export interface ReviewResponse {
+  stage: number;
+  published: boolean;
+  counts: { nominee_id: number; name: string; votes: number }[];
+  abstain: number;
+  invalid: number;
+}
+
+async function parse<T>(res: Awaited<ReturnType<Page['request']['post']>>, what: string): Promise<T> {
+  if (!res.ok()) {
+    throw new Error(`${what} failed: HTTP ${res.status()} ${await res.text()}`);
+  }
+  return (await res.json()) as T;
+}
+
+async function getJson<T>(page: Page, server: EvoteServer, path: string): Promise<T> {
+  const res = await page.request.get(`${server.baseUrl}${path}`);
+  return parse<T>(res, `GET ${path}`);
+}
+
+async function postJson<T>(
   page: Page,
-  baseUrl: string,
-  route: string,
-  csrf: string,
-  form: Record<string, string>
-) {
-  const res = await page.request.post(`${baseUrl}${route}`, {
-    headers: { origin: baseUrl },
-    form: { ...form, csrf },
-    maxRedirects: 0,
-  });
-  return res;
-}
-
-/**
- * Opens voting through the operator route. Enrollment closes at open and the
- * registered-voter count `R` counts enrolled voters only, so at least one phone
- * must be enrolled (and none waiting for approval) before this call.
- */
-export async function openElectionNow(
-  operatorPage: Page,
   server: EvoteServer,
-  electionId: number
-): Promise<void> {
-  const baseUrl = server.baseUrl;
-  await operatorPage.goto(`${baseUrl}/operator/elections`);
-  const csrf = await getCsrfToken(operatorPage);
-  const openRes = await postForm(operatorPage, baseUrl, `/operator/elections/${electionId}/open`, csrf, {
-    reason: 'E2E test election opening',
+  path: string,
+  body: unknown = {},
+): Promise<T> {
+  const res = await page.request.post(`${server.baseUrl}${path}`, {
+    data: body,
+    headers: { origin: server.baseUrl },
   });
-  expect([200, 302, 303]).toContain(openRes.status());
+  return parse<T>(res, `POST ${path}`);
+}
+
+export async function confirmClockNow(page: Page, server: EvoteServer): Promise<void> {
+  await postJson(page, server, '/api/operator/clock/confirm');
+}
+
+export async function openElectionNow(
+  page: Page,
+  server: EvoteServer,
+  electionId: number,
+): Promise<void> {
+  const result = await page.request.post(
+    `${server.baseUrl}/api/operator/elections/${electionId}/open`,
+    { data: {}, headers: { origin: server.baseUrl } },
+  );
+  expect(result.status(), await result.text()).toBe(200);
+}
+
+export async function startSession(
+  page: Page,
+  server: EvoteServer,
+  electionId: number,
+  positionId: number,
+  seconds: number,
+): Promise<StartedSession> {
+  return postJson<StartedSession>(
+    page,
+    server,
+    `/api/operator/elections/${electionId}/positions/${positionId}/start`,
+    { seconds },
+  );
+}
+
+export async function consoleState(
+  page: Page,
+  server: EvoteServer,
+  electionId: number,
+): Promise<ConsoleResponse> {
+  return getJson<ConsoleResponse>(page, server, `/api/operator/elections/${electionId}/console`);
+}
+
+export async function closeCurrentSession(
+  page: Page,
+  server: EvoteServer,
+  electionId: number,
+): Promise<number> {
+  const state = await consoleState(page, server, electionId);
+  if (!state.session) throw new Error('No open session to close');
+  const sessionId = state.session.id;
+  await postJson(
+    page,
+    server,
+    `/api/operator/elections/${electionId}/sessions/${sessionId}/close`,
+  );
+  return sessionId;
+}
+
+export async function reviewSession(
+  page: Page,
+  server: EvoteServer,
+  electionId: number,
+  sessionId: number,
+): Promise<ReviewResponse> {
+  return getJson<ReviewResponse>(
+    page,
+    server,
+    `/api/operator/elections/${electionId}/sessions/${sessionId}/review`,
+  );
+}
+
+export async function waitForCount(
+  page: Page,
+  server: EvoteServer,
+  electionId: number,
+  sessionId: number,
+  timeout = 30_000,
+): Promise<ReviewResponse> {
+  let latest: ReviewResponse | null = null;
+  await expect
+    .poll(
+      async () => {
+        latest = await reviewSession(page, server, electionId, sessionId);
+        return latest.counts.length > 0;
+      },
+      { timeout },
+    )
+    .toBe(true);
+  return latest!;
+}
+
+export async function publishSession(
+  page: Page,
+  server: EvoteServer,
+  electionId: number,
+  sessionId: number,
+): Promise<void> {
+  await postJson(
+    page,
+    server,
+    `/api/operator/elections/${electionId}/sessions/${sessionId}/publish`,
+  );
+}
+
+export async function countedAndPublished(
+  page: Page,
+  server: EvoteServer,
+  electionId: number,
+  sessionId: number,
+): Promise<ReviewResponse> {
+  await waitForCount(page, server, electionId, sessionId);
+  await publishSession(page, server, electionId, sessionId);
+  return reviewSession(page, server, electionId, sessionId);
 }
 
 /**
- * Fast-path election setup through authenticated HTTP calls using the operator's
- * session cookie and CSRF token.
+ * Fast-path election setup through the authenticated JSON API. Enrollment
+ * closes at open and `R` counts enrolled voters only, so `openElection` stays
+ * off until the phones the test needs have enrolled.
  */
 export async function seedElection(
-  operatorPage: Page,
+  page: Page,
   server: EvoteServer,
-  opts: SeedOptions = {}
+  opts: SeedOptions = {},
 ): Promise<SeededElection> {
   const {
     voterCount = 60,
@@ -86,74 +202,55 @@ export async function seedElection(
     confirmStartup = true,
   } = opts;
 
-  const baseUrl = server.baseUrl;
-  await operatorPage.goto(`${baseUrl}/operator/elections`);
-  const csrf = await getCsrfToken(operatorPage);
+  if (confirmStartup) await confirmClockNow(page, server);
 
-  if (confirmStartup) {
-    const r = await postForm(operatorPage, baseUrl, '/operator/startup/confirm', csrf, {});
-    expect([200, 302, 303]).toContain(r.status());
-  }
-
-  // Settings
-  const settingsForm: Record<string, string> = {
-    s1_default_seconds: String(s1Seconds),
-    s2_default_seconds: String(s2Seconds),
-  };
-  if (approveEnrollments) {
-    settingsForm.approve_enrollments = 'true';
-  }
-  const sRes = await postForm(operatorPage, baseUrl, '/operator/settings', csrf, settingsForm);
-  expect([200, 302, 303]).toContain(sRes.status());
-
-  // Step 1: Create draft election via wizard
-  const eRes = await postForm(operatorPage, baseUrl, '/operator/elections/new', csrf, {
-    name: 'Test General Election',
-    date: '2026-12-07',
-    scope: 'national',
-    district: '',
-    section: '',
+  const settings = await getJson<Record<string, unknown>>(page, server, '/api/operator/settings');
+  await postJson(page, server, '/api/operator/settings', {
+    ...settings,
+    s1_default_seconds: s1Seconds,
+    s2_default_seconds: s2Seconds,
+    approve_enrollments: approveEnrollments,
   });
-  expect([200, 302, 303]).toContain(eRes.status());
 
-  const loc = eRes.headers()['location'] || '';
-  const electionId = Number(loc.match(/\/operator\/elections\/(\d+)\/setup\/positions/)?.[1]);
-  if (!electionId) throw new Error(`Could not determine electionId from location "${loc}"`);
-
-  // Step 2: Add position via wizard
-  const pRes = await postForm(
-    operatorPage,
-    baseUrl,
-    `/operator/elections/${electionId}/setup/positions`,
-    csrf,
-    { preset0: 'true' }
+  const { id: electionId } = await postJson<{ id: number }>(
+    page,
+    server,
+    '/api/operator/elections',
+    {
+      name: 'Test General Election',
+      date: '2026-12-07',
+      scope: 'national',
+      district: null,
+      new_district: null,
+      section: null,
+      new_section: null,
+    },
   );
-  expect([200, 302, 303]).toContain(pRes.status());
 
-  await operatorPage.goto(`${baseUrl}/operator/elections/${electionId}/positions`);
-  const nomHref = await operatorPage
-    .locator('a[href*="/nominees"]')
-    .last()
-    .getAttribute('href');
-  const positionId = Number(nomHref?.match(/\/positions\/(\d+)\/nominees/)?.[1]);
-  if (!positionId) throw new Error(`Could not determine positionId from ${nomHref}`);
-
-  // Seed license levels so roll rows with Student/Non-Professional/Professional are valid
+  const refs = await getJson<{ license_levels: string[] }>(
+    page,
+    server,
+    '/api/operator/references',
+  );
   for (const level of ['Student', 'Non-Professional', 'Professional']) {
-    const lRes = await postForm(operatorPage, baseUrl, '/operator/roll/references', csrf, {
-      action: 'level',
-      name: level,
-    });
-    expect([200, 302, 303]).toContain(lRes.status());
+    if (!refs.license_levels.some((name) => name.toLowerCase() === level.toLowerCase())) {
+      await postJson(page, server, '/api/operator/references', {
+        action: 'level',
+        name: level,
+        district: null,
+        old_name: null,
+        levels: null,
+      });
+    }
   }
 
-  // Step 3: Import roll Excel workbook
   const voters = generateRoll(voterCount);
-  const importRes = await operatorPage.request.post(
-    `${baseUrl}/operator/elections/${electionId}/roll/import-xlsx/commit`,
+  const importRes = await page.request.post(
+    `${server.baseUrl}/api/operator/elections/${electionId}/roll/import/commit`,
     {
-      headers: { origin: baseUrl, 'x-csrf-token': csrf },
+      headers: { origin: server.baseUrl },
       multipart: {
+        update_matches: 'false',
         confirm_new_references: 'true',
         file: {
           name: 'roll.xlsx',
@@ -161,101 +258,54 @@ export async function seedElection(
           buffer: rollToXlsx(voters),
         },
       },
-      maxRedirects: 0,
-    }
+    },
   );
-  expect([200, 302, 303]).toContain(importRes.status());
+  await parse(importRes, 'roll import');
 
-  // Step 5: Start enrollment
-  const regRes = await postForm(
-    operatorPage,
-    baseUrl,
-    `/operator/elections/${electionId}/setup/enrollment`,
-    csrf,
-    {}
-  );
-  expect([200, 302, 303]).toContain(regRes.status());
-
-  // Step 6: Set stage names and duration
-  const launchRes = await postForm(
-    operatorPage,
-    baseUrl,
-    `/operator/elections/${electionId}/setup/launch`,
-    csrf,
+  const { id: positionId } = await postJson<{ id: number }>(
+    page,
+    server,
+    `/api/operator/elections/${electionId}/positions`,
     {
-      stage1_name: 'Nomination',
-      stage2_name: 'Election',
-      seconds: String(s1Seconds),
-    }
+      title: 'Test Position',
+      scope: 'national',
+      district: null,
+      section: null,
+      min_license_rank: null,
+      min_age: null,
+      max_age: null,
+      sex_rule: 'any',
+      s1_seconds: s1Seconds,
+      s2_seconds: s2Seconds,
+    },
   );
-  expect([200, 302, 303]).toContain(launchRes.status());
 
-  // Add nominees from roll
-  await operatorPage.goto(`${baseUrl}/operator/elections/${electionId}/positions/${positionId}/nominees`);
+  const nomineePool = await getJson<{
+    voters: { id: number; name: string; qualified: boolean }[];
+  }>(page, server, `/api/operator/elections/${electionId}/positions/${positionId}/nominees`);
   const nomineeNames: string[] = [];
-  const optionLocators = operatorPage.locator('select[name="voter_id"] option');
-  const available = await optionLocators.count();
-  const toAdd = Math.min(nomineeCount, available);
-  for (let i = 0; i < toAdd; i++) {
-    const opt = optionLocators.nth(i);
-    const voterId = await opt.getAttribute('value');
-    const text = (await opt.textContent()) || '';
-    nomineeNames.push(text.split(' (')[0].trim());
-    if (voterId) {
-      const nRes = await postForm(
-        operatorPage,
-        baseUrl,
-        `/operator/elections/${electionId}/positions/${positionId}/nominees/roll`,
-        csrf,
-        { voter_id: voterId, confirm_exception: 'yes' }
-      );
-      expect([200, 302, 303]).toContain(nRes.status());
-    }
-  }
-
-  // Mark position ready
-  const readyRes = await postForm(
-    operatorPage,
-    baseUrl,
-    `/operator/elections/${electionId}/positions/${positionId}/ready`,
-    csrf,
-    {}
-  );
-  expect([200, 302, 303]).toContain(readyRes.status());
-
-  if (openElection) {
-    const openRes = await postForm(
-      operatorPage,
-      baseUrl,
-      `/operator/elections/${electionId}/open`,
-      csrf,
-      { reason: 'E2E test election opening' }
+  for (const voter of nomineePool.voters.slice(0, Math.min(nomineeCount, nomineePool.voters.length))) {
+    await postJson(
+      page,
+      server,
+      `/api/operator/elections/${electionId}/positions/${positionId}/nominees/roll`,
+      { voter_id: voter.id, confirm_exception: !voter.qualified },
     );
-    expect([200, 302, 303]).toContain(openRes.status());
+    nomineeNames.push(voter.name);
   }
+
+  await postJson(
+    page,
+    server,
+    `/api/operator/elections/${electionId}/positions/${positionId}/ready`,
+  );
+  await postJson(
+    page,
+    server,
+    `/api/operator/elections/${electionId}/registration`,
+  );
+
+  if (openElection) await openElectionNow(page, server, electionId);
 
   return { electionId, positionId, voters, nomineeNames };
-}
-
-/**
- * T1.5: a closed session is counted automatically, and its tally page shows
- * "Count the ballots" until the count lands. Reload until "Show result"
- * appears; the page is left on the tally for the caller to publish.
- */
-export async function openCountedTally(
-  operatorPage: Page,
-  baseUrl: string,
-  electionId: number,
-  sessionId: number
-): Promise<void> {
-  const tallyUrl = `${baseUrl}/operator/elections/${electionId}/sessions/${sessionId}/tally`;
-  await expect
-    .poll(
-      async () => {
-        await operatorPage.goto(tallyUrl);
-        return operatorPage.getByRole('button', { name: 'Show result' }).count();
-      },
-      { timeout: 30_000 }
-    )
-    .toBe(1);
 }
