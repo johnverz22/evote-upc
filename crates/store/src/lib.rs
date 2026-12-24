@@ -24,8 +24,7 @@ pub use error::StoreError;
 use roll::{ReferenceData, Voter};
 pub use sessions::{
     ApprovalWrite, BallotLocation, CloseTrigger, EvidenceFacts, PrintFacts, PrintPositionFacts,
-    PrintVacancy,
-    PublishCheck, PublishDecision, PublishResult, PublishedBallots, PublishedResult,
+    PrintVacancy, PublishCheck, PublishDecision, PublishResult, PublishedBallots, PublishedResult,
     R5_NOTE_MAX_CHARS, ReconciliationReport, SealedBallot, SealedSession, SessionFacts,
     SessionRecord, SpoolState, StartedSession, StartupReport, StoredApproval, StoredTally,
     StoredTieDecision, TallyOverviewRow, TallyWrite, TieDecisionWrite, VacancyRecord,

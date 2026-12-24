@@ -24,8 +24,8 @@ use crate::session::{AuthenticatedOperator, SESSION_COOKIE};
 use crate::web;
 
 pub(super) fn router(state: &AppState) -> Router<AppState> {
-    let laptop_signed_in = operate::laptop_router()
-        .route_layer(middleware::from_fn(allow_this_machine));
+    let laptop_signed_in =
+        operate::laptop_router().route_layer(middleware::from_fn(allow_this_machine));
     let signed_in = Router::new()
         .route("/api/auth/logout", post(logout))
         .merge(setup::router())

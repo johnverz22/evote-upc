@@ -741,20 +741,16 @@ impl Store {
     ///
     /// [`StoreError::Busy`] when the writer queue is full, a spool error, or a
     /// database error.
-    pub async fn find_ballot(
-        &self,
-        hash: &[u8; 32],
-    ) -> Result<Option<BallotLocation>, StoreError> {
+    pub async fn find_ballot(&self, hash: &[u8; 32]) -> Result<Option<BallotLocation>, StoreError> {
         // The spool first: the writer moves a ballot to `ballots.db` before it
         // deletes the segment, so a batch between the two reads cannot hide it.
         let mut session_id = self.writer.spooled_session(*hash).await?;
         if session_id.is_none() {
-            let row: Option<(i64,)> = sqlx::query_as(
-                "SELECT position_session_id FROM ballots WHERE inclusion_hash = ?",
-            )
-            .bind(hash.as_slice())
-            .fetch_optional(&self.ballots_read)
-            .await?;
+            let row: Option<(i64,)> =
+                sqlx::query_as("SELECT position_session_id FROM ballots WHERE inclusion_hash = ?")
+                    .bind(hash.as_slice())
+                    .fetch_optional(&self.ballots_read)
+                    .await?;
             session_id = row.map(|(id,)| id);
         }
         let Some(session_id) = session_id else {
@@ -771,15 +767,17 @@ impl Store {
         .bind(session_id)
         .fetch_optional(&self.main_read)
         .await?;
-        Ok(row.and_then(|(election_id, position_title, stage, counted, voided)| {
-            let stage = Stage::from_number(stage)?;
-            (!voided).then_some(BallotLocation {
-                election_id,
-                position_title,
-                stage,
-                counted,
-            })
-        }))
+        Ok(
+            row.and_then(|(election_id, position_title, stage, counted, voided)| {
+                let stage = Stage::from_number(stage)?;
+                (!voided).then_some(BallotLocation {
+                    election_id,
+                    position_title,
+                    stage,
+                    counted,
+                })
+            }),
+        )
     }
 
     /// The published ballot list of one session (M7.5-B): `None` unless the

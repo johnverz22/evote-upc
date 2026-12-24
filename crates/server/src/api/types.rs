@@ -428,13 +428,49 @@ mod tests {
             };
         }
         check!(
-            OkBody, Created, Account, VoterStatus, EnrollRecord, Ballot, PublishedList,
-            ElectionList, ElectionBody, ElectionDetail, StagesBody, PositionBody, PresetBody,
-            OrderBody, Nominees, RollNomineeBody, OutsideNomineeBody, Roll, ImportPreview,
-            ImportDone, References, ReferenceBody, Corrections, ReasonBody, Enrollments,
-            Settings, Console, SecondsBody, VacateBody, Started, Reconciliation, NoteBody,
-            Acknowledged, Review, Top3Body, TieBody, VerifyBody, Verification,
+            OkBody,
+            Created,
+            Account,
+            VoterStatus,
+            EnrollRecord,
+            Ballot,
+            PublishedList,
+            ElectionList,
+            ElectionBody,
+            ElectionDetail,
+            StagesBody,
+            PositionBody,
+            PresetBody,
+            OrderBody,
+            Nominees,
+            RollNomineeBody,
+            OutsideNomineeBody,
+            Roll,
+            ImportPreview,
+            ImportDone,
+            References,
+            ReferenceBody,
+            Corrections,
+            ReasonBody,
+            Enrollments,
+            Settings,
+            Console,
+            SecondsBody,
+            VacateBody,
+            Started,
+            Reconciliation,
+            NoteBody,
+            Acknowledged,
+            Review,
+            Top3Body,
+            TieBody,
+            VerifyBody,
+            Verification,
         );
-        assert_eq!(checked, samples.as_object().unwrap().len(), "a sample has no type");
+        assert_eq!(
+            checked,
+            samples.as_object().unwrap().len(),
+            "a sample has no type"
+        );
     }
 }

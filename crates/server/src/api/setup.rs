@@ -22,15 +22,30 @@ pub(super) fn router() -> Router<AppState> {
         .route("/api/operator/elections", get(list).post(create))
         .route(ELECTION, get(detail).post(update))
         .route("/api/operator/elections/{id}/stages", post(stages))
-        .route("/api/operator/elections/{id}/registration", post(registration))
+        .route(
+            "/api/operator/elections/{id}/registration",
+            post(registration),
+        )
         .route("/api/operator/elections/{id}/open", post(open))
         .route("/api/operator/elections/{id}/close", post(close));
 
     let positions = Router::new()
-        .route("/api/operator/elections/{id}/positions", post(create_position))
-        .route("/api/operator/elections/{id}/positions/preset", post(add_preset))
-        .route("/api/operator/elections/{id}/positions/order", post(reorder))
-        .route("/api/operator/elections/{id}/positions/{position_id}", post(update_position))
+        .route(
+            "/api/operator/elections/{id}/positions",
+            post(create_position),
+        )
+        .route(
+            "/api/operator/elections/{id}/positions/preset",
+            post(add_preset),
+        )
+        .route(
+            "/api/operator/elections/{id}/positions/order",
+            post(reorder),
+        )
+        .route(
+            "/api/operator/elections/{id}/positions/{position_id}",
+            post(update_position),
+        )
         .route(
             "/api/operator/elections/{id}/positions/{position_id}/remove",
             post(remove_position),
@@ -57,13 +72,34 @@ pub(super) fn router() -> Router<AppState> {
         );
 
     let voters = Router::new()
-        .route("/api/operator/elections/{id}/roll", get(roll_list).post(add_voter))
-        .route("/api/operator/elections/{id}/roll.csv", get(crate::export_csv))
-        .route("/api/operator/elections/{id}/roll.xlsx", get(crate::export_excel))
-        .route("/api/operator/roll/template.xlsx", get(crate::excel_template))
-        .route("/api/operator/elections/{id}/roll/import/preview", post(import_preview))
-        .route("/api/operator/elections/{id}/roll/import/commit", post(import_commit))
-        .route("/api/operator/references", get(references).post(edit_reference))
+        .route(
+            "/api/operator/elections/{id}/roll",
+            get(roll_list).post(add_voter),
+        )
+        .route(
+            "/api/operator/elections/{id}/roll.csv",
+            get(crate::export_csv),
+        )
+        .route(
+            "/api/operator/elections/{id}/roll.xlsx",
+            get(crate::export_excel),
+        )
+        .route(
+            "/api/operator/roll/template.xlsx",
+            get(crate::excel_template),
+        )
+        .route(
+            "/api/operator/elections/{id}/roll/import/preview",
+            post(import_preview),
+        )
+        .route(
+            "/api/operator/elections/{id}/roll/import/commit",
+            post(import_commit),
+        )
+        .route(
+            "/api/operator/references",
+            get(references).post(edit_reference),
+        )
         .route("/api/operator/elections/{id}/corrections", get(corrections))
         .route(
             "/api/operator/elections/{id}/corrections/{correction_id}/approve",
@@ -321,9 +357,10 @@ async fn close(State(state): State<AppState>, ApiPath(id): ApiPath<i64>) -> Api<
 }
 
 fn position_input(body: PositionBody) -> Result<PositionInput, ApiError> {
-    let scope = crate::election_scope(&body.scope, body.district, body.section).ok_or_else(|| {
-        ApiError::new(StatusCode::BAD_REQUEST, "invalid", "Invalid position scope")
-    })?;
+    let scope =
+        crate::election_scope(&body.scope, body.district, body.section).ok_or_else(|| {
+            ApiError::new(StatusCode::BAD_REQUEST, "invalid", "Invalid position scope")
+        })?;
     Ok(PositionInput {
         title: body.title,
         scope,
@@ -574,15 +611,13 @@ async fn upload(
     election_id: i64,
     multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Upload, ApiError> {
-    let invalid = |message: String| {
-        ApiError::new(StatusCode::BAD_REQUEST, "invalid_workbook", message)
-    };
+    let invalid =
+        |message: String| ApiError::new(StatusCode::BAD_REQUEST, "invalid_workbook", message);
     election(state, election_id).await?;
     let mut multipart = multipart.map_err(|_| invalid("invalid multipart form".to_owned()))?;
-    let (bytes, update_matches, confirm_new_references) =
-        crate::read_excel_upload(&mut multipart)
-            .await
-            .map_err(invalid)?;
+    let (bytes, update_matches, confirm_new_references) = crate::read_excel_upload(&mut multipart)
+        .await
+        .map_err(invalid)?;
     let rows = roll::read_excel(&bytes)
         .map_err(|error| invalid(format!("Workbook could not be read: {error:?}")))?;
     let rows = crate::classify_rows(
@@ -648,7 +683,12 @@ async fn import_commit(
     }
     let (new, changed) = state
         .store
-        .commit_roll(id, valid, upload.update_matches, upload.confirm_new_references)
+        .commit_roll(
+            id,
+            valid,
+            upload.update_matches,
+            upload.confirm_new_references,
+        )
         .await
         .map_err(refused)?;
     Ok(Json(ImportDone { new, changed }))
@@ -700,10 +740,7 @@ async fn edit_reference(
     done()
 }
 
-async fn corrections(
-    State(state): State<AppState>,
-    ApiPath(id): ApiPath<i64>,
-) -> Api<Corrections> {
+async fn corrections(State(state): State<AppState>, ApiPath(id): ApiPath<i64>) -> Api<Corrections> {
     election(&state, id).await?;
     let rows = state.store.corrections(id).await?;
     Ok(Json(Corrections {

@@ -39,7 +39,10 @@ macro_rules! session_path {
 
 macro_rules! position_path {
     ($tail:literal) => {
-        concat!("/api/operator/elections/{id}/positions/{position_id}/", $tail)
+        concat!(
+            "/api/operator/elections/{id}/positions/{position_id}/",
+            $tail
+        )
     };
 }
 
@@ -57,7 +60,10 @@ pub(super) fn router() -> Router<AppState> {
         .route(session_path!("publish"), post(publish))
         .route(session_path!("reconciliation"), get(reconciliation))
         .route(session_path!("reconciliation/run"), post(reconcile))
-        .route(session_path!("reconciliation/acknowledge"), post(acknowledge))
+        .route(
+            session_path!("reconciliation/acknowledge"),
+            post(acknowledge),
+        )
         .route(session_path!("reconciliation/note"), post(note))
 }
 
@@ -401,17 +407,11 @@ async fn reconciliation(
 ) -> Api<Reconciliation> {
     owned(&state, id, session_id).await?;
     let spool = state.store.spool_state(session_id, false).await?;
-    let report = state
-        .store
-        .reconciliation_report(session_id, spool)
-        .await?;
+    let report = state.store.reconciliation_report(session_id, spool).await?;
     let result = &report.result;
     let flag_count = result.audit_counts().1;
-    let acknowledged = flag_count > 0
-        && state
-            .store
-            .r4_acknowledged(session_id, flag_count)
-            .await?;
+    let acknowledged =
+        flag_count > 0 && state.store.r4_acknowledged(session_id, flag_count).await?;
     let flags = match &result.r4 {
         R4::Pass => Vec::new(),
         R4::Flagged(list) => list
@@ -579,8 +579,8 @@ async fn review(
                 .stage2_candidates(facts.position_id)
                 .await?
                 .ok_or_else(|| conflict("not_ready", "The position has no top-3 approval."))?;
-            let stage2 = stage2_tally(&tally.counts_json, registered, &approved)
-                .map_err(approve_error)?;
+            let stage2 =
+                stage2_tally(&tally.counts_json, registered, &approved).map_err(approve_error)?;
             match stage2.decision() {
                 Stage2Decision::Tie(tied) => Some(
                     tied.iter()
@@ -636,9 +636,14 @@ async fn tie(
     ApiJson(body): ApiJson<TieBody>,
 ) -> Api<OkBody> {
     owned(&state, id, session_id).await?;
-    run_tie_decision(&state.store, session_id, NomineeId(body.winner), TIE_DECIDED)
-        .await
-        .map_err(approve_error)?;
+    run_tie_decision(
+        &state.store,
+        session_id,
+        NomineeId(body.winner),
+        TIE_DECIDED,
+    )
+    .await
+    .map_err(approve_error)?;
     release(&state, session_id, "released after tie decision")
         .await
         .map_err(publish_error)?;
