@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>E-Vote</title>
+    <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.1.11"></script>
+    <link rel="stylesheet" href="ui.css" />
+    <style type="text/tailwindcss">
+      @theme inline {
+        --color-primary: var(--p);
+        --color-on: var(--op);
+        --color-secondary: var(--s);
+        --color-bg: var(--bg);
+        --color-surface: var(--sf);
+        --color-ink: var(--tx);
+        --color-muted: var(--mu);
+        --color-line: var(--bd);
+        --color-divider: var(--dv);
+        --color-ok: var(--ok);
+        --color-okbg: var(--okb);
+        --color-warn: var(--wn);
+        --color-warnbg: var(--wnb);
+        --color-err: var(--er);
+      }
+    </style>
+  </head>
+  <body>
+    <header class="appbar">
+      <div><span>E-Vote</span></div>
+    </header>
+    <main class="mx-auto max-w-md md:max-w-xl lg:max-w-2xl space-y-4 px-4 py-6">
+      <section data-s id="enroll" class="space-y-4">
+        <div>
+          <h1>Sign up to vote</h1>
+          <p class="text-muted">Step 1 of 2</p>
+        </div>
+        <label class="field"
+          >License number (no dashes)<input
+            class="inp"
+            type="text"
+            value="AB12345" /></label
+        ><label class="field"
+          >Birthdate (YYYYMMDD)<input
+            class="inp"
+            type="text"
+            value="19500327" /></label
+        ><a class="btn w-full text-lg" href="#confirm">Continue</a>
+      </section>
+      <section data-s id="confirm" class="space-y-4">
+        <div>
+          <h1>Is this you?</h1>
+          <p class="text-muted">Step 2 of 2</p>
+        </div>
+        <div class="card">
+          <b class="block text-xl">Juan Dela Cruz</b>
+          <p>District 2, Section A, Professional</p>
+          <details class="acc mt-3">
+            <summary><span>Something is wrong</span></summary>
+            <div>
+              <label class="field"
+                >Name<input
+                  class="inp"
+                  type="text"
+                  value="Juan Dela Cruz" /></label
+              ><label class="field"
+                >District<input
+                  class="inp"
+                  type="text"
+                  value="District 2" /></label
+              ><label class="field"
+                >Section<input class="inp" type="text" value="Section A"
+              /></label>
+            </div>
+          </details>
+        </div>
+        <label class="field"
+          >Make a 4-digit PIN<input
+            class="inp"
+            type="password"
+            value="" /></label
+        ><label class="field"
+          >Type it again<input class="inp" type="password" value="" /></label
+        ><a class="btn w-full text-lg" href="#wait">Save and finish</a>
+      </section>
+      <section data-s id="unlock" class="space-y-4">
+        <div>
+          <h1>Enter your PIN</h1>
+          <p class="text-muted">President is open for voting</p>
+        </div>
+        <label class="field"
+          >PIN<input class="inp" type="password" value="" /></label
+        ><a class="btn w-full text-lg" href="#ballot">Show my ballot</a>
+      </section>
+      <section data-s id="wait" class="space-y-4">
+        <div class="card space-y-2 py-12 text-center">
+          <h1>You are signed up</h1>
+          <p>Keep this page open. The ballot appears when voting starts.</p>
+        </div>
+      </section>
+      <section data-s id="ballot" class="space-y-4">
+        <div>
+          <h1>President</h1>
+          <p class="text-muted">Tap one name. 04:12 left.</p>
+        </div>
+        <fieldset class="space-y-3">
+          <legend class="sr-only">Choose one</legend>
+          <label
+            class="group flex cursor-pointer items-center gap-4 rounded-lg border-2 border-divider p-4 has-checked:border-secondary has-checked:bg-surface"
+            ><input type="radio" name="c" class="peer sr-only" /><span
+              class="h-5 w-8 shrink-0 rounded-[50%] border-2 border-line peer-checked:border-ink peer-checked:bg-ink peer-focus-visible:outline-3 peer-focus-visible:outline-secondary"
+            ></span
+            ><span class="grow"
+              ><b class="block text-lg">Maria Santos</b
+              ><span class="text-muted">District 1</span></span
+            ><span
+              class="hidden font-semibold text-secondary group-has-checked:inline"
+              >✓ Selected</span
+            ></label
+          ><label
+            class="group flex cursor-pointer items-center gap-4 rounded-lg border-2 border-divider p-4 has-checked:border-secondary has-checked:bg-surface"
+            ><input type="radio" name="c" class="peer sr-only" /><span
+              class="h-5 w-8 shrink-0 rounded-[50%] border-2 border-line peer-checked:border-ink peer-checked:bg-ink peer-focus-visible:outline-3 peer-focus-visible:outline-secondary"
+            ></span
+            ><span class="grow"
+              ><b class="block text-lg">Jose Reyes</b
+              ><span class="text-muted">District 3</span></span
+            ><span
+              class="hidden font-semibold text-secondary group-has-checked:inline"
+              >✓ Selected</span
+            ></label
+          ><label
+            class="group flex cursor-pointer items-center gap-4 rounded-lg border-2 border-divider p-4 has-checked:border-secondary has-checked:bg-surface"
+            ><input type="radio" name="c" class="peer sr-only" /><span
+              class="h-5 w-8 shrink-0 rounded-[50%] border-2 border-line peer-checked:border-ink peer-checked:bg-ink peer-focus-visible:outline-3 peer-focus-visible:outline-secondary"
+            ></span
+            ><span class="grow"
+              ><b class="block text-lg">Ana Lim</b
+              ><span class="text-muted">District 2</span></span
+            ><span
+              class="hidden font-semibold text-secondary group-has-checked:inline"
+              >✓ Selected</span
+            ></label
+          ><label
+            class="group flex cursor-pointer items-center gap-4 rounded-lg border-2 border-divider p-4 has-checked:border-secondary has-checked:bg-surface"
+            ><input type="radio" name="c" class="peer sr-only" /><span
+              class="h-5 w-8 shrink-0 rounded-[50%] border-2 border-line peer-checked:border-ink peer-checked:bg-ink peer-focus-visible:outline-3 peer-focus-visible:outline-secondary"
+            ></span
+            ><span class="grow"
+              ><b class="block text-lg">Abstain</b
+              ><span class="text-muted">Choose nobody</span></span
+            ><span
+              class="hidden font-semibold text-secondary group-has-checked:inline"
+              >✓ Selected</span
+            ></label
+          >
+        </fieldset>
+        <button class="btn w-full text-lg" onclick="ask.showModal()">
+          Continue
+        </button>
+        <dialog
+          id="ask"
+          class="m-auto w-[min(24rem,92vw)] rounded-lg border border-line bg-bg p-6 text-ink backdrop:bg-black/60"
+        >
+          <p class="text-muted">You chose</p>
+          <p class="text-2xl font-bold" id="who">Maria Santos</p>
+          <p class="my-3">You cannot change this after sending.</p>
+          <div class="grid gap-2">
+            <a onclick="ask.close()" class="btn" href="#receipt">Send my vote</a
+            ><button class="alt" onclick="ask.close()">Change</button>
+          </div>
+        </dialog>
+      </section>
+      <section data-s id="receipt" class="space-y-4">
+        <div>
+          <h1>Your vote is in</h1>
+          <p class="text-muted">
+            Screenshot this screen if you want to check it later.
+          </p>
+        </div>
+        <div class="card border-dashed text-center">
+          <div
+            class="mx-auto grid size-40 place-items-center border-4 border-ink text-muted"
+          >
+            QR code
+          </div>
+          <p class="mt-4 text-2xl font-bold tracking-wider">7KQ4-M2XD-9HRA</p>
+        </div>
+        <a class="btn w-full text-lg" href="#wait">Done</a>
+      </section>
+    </main>
+    <label class="preview"
+      >Preview<select>
+        <option value="enroll">1. Sign up</option>
+        <option value="confirm">2. PIN</option>
+        <option value="unlock">Unlock</option>
+        <option value="wait">Waiting</option>
+        <option value="ballot">Vote</option>
+        <option value="receipt">Done</option>
+      </select></label
+    >
+    <script>
+      const s = [...document.querySelectorAll("[data-s]")],
+        pick = document.querySelector(".preview select"),
+        show = () => {
+          const h = location.hash.slice(1) || s[0].id;
+          s.forEach((e) => (e.hidden = e.id !== h));
+          document.querySelectorAll(".tabs a").forEach((a) => {
+            const on = a.dataset.for.split(" ").includes(h);
+            on
+              ? a.setAttribute("aria-current", "page")
+              : a.removeAttribute("aria-current");
+          });
+          pick.value = h;
+          scrollTo(0, 0);
+        };
+      pick.onchange = () => (location.hash = pick.value);
+      onhashchange = show;
+      show();
+      addEventListener("load", () => setTimeout(() => scrollTo(0, 0)));
+    </script>
+    <script>
+      document.addEventListener("change", (e) => {
+        if (e.target.name === "c")
+          who.textContent = e.target
+            .closest("label")
+            .querySelector("b").textContent;
+      });
+    </script>
+  </body>
+</html>

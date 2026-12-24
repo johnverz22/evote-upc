@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>E-Vote Operator</title>
+    <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.1.11"></script>
+    <link rel="stylesheet" href="ui.css" />
+    <style type="text/tailwindcss">
+      @theme inline {
+        --color-primary: var(--p);
+        --color-on: var(--op);
+        --color-secondary: var(--s);
+        --color-bg: var(--bg);
+        --color-surface: var(--sf);
+        --color-ink: var(--tx);
+        --color-muted: var(--mu);
+        --color-line: var(--bd);
+        --color-divider: var(--dv);
+        --color-ok: var(--ok);
+        --color-okbg: var(--okb);
+        --color-warn: var(--wn);
+        --color-warnbg: var(--wnb);
+        --color-err: var(--er);
+      }
+    </style>
+  </head>
+  <body>
+    <header class="appbar">
+      <div>
+        <span>E-Vote Operator</span>
+        <nav class="tabs">
+          <a href="#prepare" data-for="prepare">Prepare</a
+          ><a href="#start" data-for="start open done">Run</a
+          ><a href="#verify" data-for="verify">Check receipt</a>
+        </nav>
+      </div>
+    </header>
+    <main
+      class="mx-auto max-w-md md:max-w-3xl lg:max-w-5xl space-y-4 px-4 py-6"
+    >
+      <section data-s id="prepare" class="space-y-4">
+        <div>
+          <h1>Prepare the election</h1>
+          <p class="text-muted">Finish these, then open voting.</p>
+        </div>
+        <details class="acc">
+          <summary>
+            <span>1. Event</span><span class="badge ok">✓ Saved</span>
+          </summary>
+          <div>
+            <label class="field"
+              >Event name<input
+                class="inp"
+                type="text"
+                value="2027 Chapter Election" /></label
+            ><label class="field"
+              >Voting date<input
+                class="inp"
+                type="date"
+                value="2027-01-15" /></label
+            ><label class="field"
+              >Minutes per round<input
+                class="inp"
+                type="number"
+                value="5" /></label
+            ><button class="btn">Save</button>
+          </div>
+        </details>
+        <details class="acc">
+          <summary>
+            <span>2. Positions and nominees</span
+            ><span class="badge ok">✓ 3 positions</span>
+          </summary>
+          <div>
+            <div class="overflow-x-auto rounded-lg border border-divider">
+              <table class="w-full text-left">
+                <tr class="bg-surface">
+                  <th class="p-3">Position</th>
+                  <th class="p-3">Status</th>
+                </tr>
+                <tr class="border-t border-divider">
+                  <td class="p-3">President</td>
+                  <td class="p-3"><b>Ready</b></td>
+                </tr>
+                <tr class="border-t border-divider">
+                  <td class="p-3">Vice President</td>
+                  <td class="p-3">Waiting</td>
+                </tr>
+                <tr class="border-t border-divider">
+                  <td class="p-3">District 2 Director</td>
+                  <td class="p-3">Waiting</td>
+                </tr>
+              </table>
+            </div>
+            <button class="alt">Add position</button>
+          </div>
+        </details>
+        <details class="acc">
+          <summary>
+            <span>3. Voter list</span><span class="badge ok">✓ 180 voters</span>
+          </summary>
+          <div>
+            <button class="btn">Import file</button>
+            <button class="alt">Download template</button>
+          </div>
+        </details>
+        <details class="acc" open>
+          <summary>
+            <span>4. Phone sign-ups</span
+            ><span class="badge warn">142 of 180, 1 to review</span>
+          </summary>
+          <div>
+            <p><b>Juan Dela Cruz</b>: Section A → B</p>
+            <label class="field"
+              >Reason (required)<input
+                class="inp"
+                type="text"
+                value="" /></label
+            ><button class="btn">Approve</button>
+            <button class="alt">Reject</button>
+          </div>
+        </details>
+        <a class="btn w-full text-lg" href="#start">Open voting</a>
+        <p class="text-muted">This closes sign-ups.</p>
+      </section>
+      <section data-s id="start" class="space-y-4">
+        <div>
+          <h1>Next: President</h1>
+          <p class="text-muted">Time check: 24 Dec 2026, 9:41 AM</p>
+        </div>
+        <div class="grid items-start gap-4 lg:grid-cols-[2fr_1fr]">
+          <div class="card space-y-4 text-center">
+            <p>142 voters signed up</p>
+            <a class="btn w-full text-lg" href="#open">Start voting</a>
+          </div>
+          <div class="overflow-x-auto rounded-lg border border-divider">
+            <table class="w-full text-left">
+              <tr class="bg-surface">
+                <th class="p-3">Position</th>
+                <th class="p-3">Status</th>
+              </tr>
+              <tr class="border-t border-divider">
+                <td class="p-3">President</td>
+                <td class="p-3"><b>Ready</b></td>
+              </tr>
+              <tr class="border-t border-divider">
+                <td class="p-3">Vice President</td>
+                <td class="p-3">Waiting</td>
+              </tr>
+              <tr class="border-t border-divider">
+                <td class="p-3">District 2 Director</td>
+                <td class="p-3">Waiting</td>
+              </tr>
+            </table>
+          </div>
+        </div>
+      </section>
+      <section data-s id="open" class="space-y-4">
+        <div>
+          <h1>President</h1>
+          <p class="text-muted">Voting is open</p>
+        </div>
+        <div class="grid items-start gap-4 lg:grid-cols-[2fr_1fr]">
+          <div class="card space-y-4 text-center">
+            <p class="text-6xl font-bold tabular-nums">04:12</p>
+            <p>96 of 142 have voted</p>
+            <div
+              class="bar"
+              role="progressbar"
+              aria-valuenow="68"
+              aria-valuemin="0"
+              aria-valuemax="100"
+            >
+              <i style="width: 68%"></i>
+            </div>
+            <a class="btn w-full text-lg" href="#done">Close voting</a>
+            <details class="acc">
+              <summary><span>More</span></summary>
+              <div>
+                <button class="alt">Add time</button
+                ><label class="field"
+                  >Reason to void (required)<input
+                    class="inp"
+                    type="text"
+                    value="" /></label
+                ><button class="alt text-err">Void round</button>
+              </div>
+            </details>
+          </div>
+          <div class="overflow-x-auto rounded-lg border border-divider">
+            <table class="w-full text-left">
+              <tr class="bg-surface">
+                <th class="p-3">Position</th>
+                <th class="p-3">Status</th>
+              </tr>
+              <tr class="border-t border-divider">
+                <td class="p-3">President</td>
+                <td class="p-3"><b>Voting</b></td>
+              </tr>
+              <tr class="border-t border-divider">
+                <td class="p-3">Vice President</td>
+                <td class="p-3">Waiting</td>
+              </tr>
+              <tr class="border-t border-divider">
+                <td class="p-3">District 2 Director</td>
+                <td class="p-3">Waiting</td>
+              </tr>
+            </table>
+          </div>
+        </div>
+      </section>
+      <section data-s id="done" class="space-y-4">
+        <div>
+          <h1>President</h1>
+          <p class="text-muted">Counted, all checks passed</p>
+        </div>
+        <div class="grid items-start gap-4 lg:grid-cols-[2fr_1fr]">
+          <div class="card space-y-4 text-center">
+            <div class="overflow-x-auto rounded-lg border border-divider">
+              <table class="w-full text-left">
+                <tr class="bg-surface">
+                  <th class="p-3">Nominee</th>
+                  <th class="p-3">Votes</th>
+                </tr>
+                <tr class="border-t border-divider">
+                  <td class="p-3">Maria Santos</td>
+                  <td class="p-3">98</td>
+                </tr>
+                <tr class="border-t border-divider">
+                  <td class="p-3">Jose Reyes</td>
+                  <td class="p-3">29</td>
+                </tr>
+                <tr class="border-t border-divider">
+                  <td class="p-3">Ana Lim</td>
+                  <td class="p-3">12</td>
+                </tr>
+                <tr class="border-t border-divider">
+                  <td class="p-3">Abstain</td>
+                  <td class="p-3">3</td>
+                </tr>
+              </table>
+            </div>
+            <p class="text-xl font-bold">Maria Santos is elected</p>
+            <a class="btn w-full text-lg" href="#start">Publish and continue</a>
+          </div>
+          <div class="overflow-x-auto rounded-lg border border-divider">
+            <table class="w-full text-left">
+              <tr class="bg-surface">
+                <th class="p-3">Position</th>
+                <th class="p-3">Status</th>
+              </tr>
+              <tr class="border-t border-divider">
+                <td class="p-3">President</td>
+                <td class="p-3"><b>Counted</b></td>
+              </tr>
+              <tr class="border-t border-divider">
+                <td class="p-3">Vice President</td>
+                <td class="p-3">Waiting</td>
+              </tr>
+              <tr class="border-t border-divider">
+                <td class="p-3">District 2 Director</td>
+                <td class="p-3">Waiting</td>
+              </tr>
+            </table>
+          </div>
+        </div>
+      </section>
+      <section data-s id="verify" class="space-y-4">
+        <div>
+          <h1>Check a receipt</h1>
+          <p class="text-muted">The voter’s choice is never shown.</p>
+        </div>
+        <button class="btn w-full">Scan QR code</button
+        ><label class="field"
+          >Or type the code<input
+            class="inp"
+            type="text"
+            value="7KQ4-M2XD-9HRA" /></label
+        ><button class="alt w-full">Check</button>
+        <p class="note ok">Counted: President, stage 1</p>
+      </section>
+    </main>
+    <label class="preview"
+      >Preview<select>
+        <option value="prepare">Prepare</option>
+        <option value="start">Run: ready</option>
+        <option value="open">Run: open</option>
+        <option value="done">Run: result</option>
+        <option value="verify">Check receipt</option>
+      </select></label
+    >
+    <script>
+      const s = [...document.querySelectorAll("[data-s]")],
+        pick = document.querySelector(".preview select"),
+        show = () => {
+          const h = location.hash.slice(1) || s[0].id;
+          s.forEach((e) => (e.hidden = e.id !== h));
+          document.querySelectorAll(".tabs a").forEach((a) => {
+            const on = a.dataset.for.split(" ").includes(h);
+            on
+              ? a.setAttribute("aria-current", "page")
+              : a.removeAttribute("aria-current");
+          });
+          pick.value = h;
+          scrollTo(0, 0);
+        };
+      pick.onchange = () => (location.hash = pick.value);
+      onhashchange = show;
+      show();
+      addEventListener("load", () => setTimeout(() => scrollTo(0, 0)));
+    </script>
+  </body>
+</html>

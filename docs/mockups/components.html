@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>E-Vote components</title>
+    <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.1.11"></script>
+    <link rel="stylesheet" href="ui.css" />
+    <style type="text/tailwindcss">
+      @theme inline {
+        --color-primary: var(--p);
+        --color-on: var(--op);
+        --color-secondary: var(--s);
+        --color-bg: var(--bg);
+        --color-surface: var(--sf);
+        --color-ink: var(--tx);
+        --color-muted: var(--mu);
+        --color-line: var(--bd);
+        --color-divider: var(--dv);
+        --color-ok: var(--ok);
+        --color-okbg: var(--okb);
+        --color-warn: var(--wn);
+        --color-warnbg: var(--wnb);
+        --color-err: var(--er);
+      }
+    </style>
+  </head>
+  <body>
+    <header class="appbar">
+      <div><span>E-Vote components</span></div>
+    </header>
+    <main class="mx-auto max-w-xl space-y-4 px-4 py-6">
+      <section data-s id="all" class="space-y-4">
+        <h1>Components</h1>
+        <h2>Buttons</h2>
+        <div class="flex flex-wrap gap-2">
+          <button class="btn">Primary action</button
+          ><button class="alt">Secondary</button>
+        </div>
+        <h2>Fields</h2>
+        <label class="field"
+          >Text<input class="inp" type="text" value="AB12345" /></label
+        ><label class="field"
+          >Date<input class="inp" type="date" value="2027-01-15" /></label
+        ><label class="field"
+          >Number<input class="inp" type="number" value="5" /></label
+        ><label class="field"
+          >Password<input class="inp" type="password" value="1234"
+        /></label>
+        <h2>Collapsible</h2>
+        <details class="acc" open>
+          <summary>
+            <span>Voter list</span><span class="badge ok">✓ 180 voters</span>
+          </summary>
+          <div>Content</div>
+        </details>
+        <h2>Badges and notes</h2>
+        <div class="flex gap-2">
+          <span class="badge">Waiting</span><span class="badge ok">Ready</span
+          ><span class="badge warn">To review</span>
+        </div>
+        <p class="note ok">Counted</p>
+        <p class="note warn">Still open</p>
+        <p class="note err">Not found</p>
+        <h2>Progress</h2>
+        <div
+          class="bar"
+          role="progressbar"
+          aria-valuenow="68"
+          aria-valuemin="0"
+          aria-valuemax="100"
+        >
+          <i style="width: 68%"></i>
+        </div>
+        <h2>Ballot choice</h2>
+        <label
+          class="group flex cursor-pointer items-center gap-4 rounded-lg border-2 border-divider p-4 has-checked:border-secondary has-checked:bg-surface"
+          ><input type="radio" name="c" class="peer sr-only" /><span
+            class="h-5 w-8 shrink-0 rounded-[50%] border-2 border-line peer-checked:border-ink peer-checked:bg-ink peer-focus-visible:outline-3 peer-focus-visible:outline-secondary"
+          ></span
+          ><span class="grow"
+            ><b class="block text-lg">Maria Santos</b
+            ><span class="text-muted">District 1</span></span
+          ><span
+            class="hidden font-semibold text-secondary group-has-checked:inline"
+            >✓ Selected</span
+          ></label
+        >
+      </section>
+    </main>
+    <script>
+      const s = [...document.querySelectorAll("[data-s]")],
+        pick = document.querySelector(".preview select"),
+        show = () => {
+          const h = location.hash.slice(1) || s[0].id;
+          s.forEach((e) => (e.hidden = e.id !== h));
+          document.querySelectorAll(".tabs a").forEach((a) => {
+            const on = a.dataset.for.split(" ").includes(h);
+            on
+              ? a.setAttribute("aria-current", "page")
+              : a.removeAttribute("aria-current");
+          });
+          scrollTo(0, 0);
+        };
+      onhashchange = show;
+      show();
+      addEventListener("load", () => setTimeout(() => scrollTo(0, 0)));
+    </script>
+  </body>
+</html>
