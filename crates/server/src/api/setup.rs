@@ -27,7 +27,12 @@ pub(super) fn router() -> Router<AppState> {
             post(registration),
         )
         .route("/api/operator/elections/{id}/open", post(open))
-        .route("/api/operator/elections/{id}/close", post(close));
+        .route("/api/operator/elections/{id}/close", post(close))
+        .route(
+            "/api/operator/elections/{id}/print",
+            get(crate::printed::print_json),
+        )
+        .route("/api/operator/elections/{id}/qr", get(qr));
 
     let positions = Router::new()
         .route(
@@ -692,6 +697,18 @@ async fn import_commit(
         .await
         .map_err(refused)?;
     Ok(Json(ImportDone { new, changed }))
+}
+
+/// The address phones open, and its QR code.
+async fn qr(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<i64>,
+    headers: HeaderMap,
+) -> Api<serde_json::Value> {
+    election(&state, id).await?;
+    let url = voter_url(&state.store, &headers).await?;
+    let svg = crate::voter_web::receipt_qr_svg(&url);
+    Ok(Json(serde_json::json!({ "url": url, "svg": svg })))
 }
 
 async fn references(State(state): State<AppState>) -> Api<References> {

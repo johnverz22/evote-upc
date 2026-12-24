@@ -77,6 +77,10 @@ export default function Live() {
           Voting is not open. <Link className="underline" to="/operator/prepare">Open it under Prepare</Link>.
         </p>
       )}
+      <p className="flex gap-4">
+        <Link className="underline" to="/operator/print">Print sheet</Link>
+        <Link className="underline" to="/display" target="_blank">Venue display</Link>
+      </p>
       <div className="grid items-start gap-4 lg:grid-cols-[2fr_1fr]">
         {session ? (
           <Open base={base} session={session} />

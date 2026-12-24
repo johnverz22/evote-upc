@@ -1535,7 +1535,7 @@ fn receipt_qr_payload(inclusion_code: &str) -> String {
 }
 
 /// The receipt QR as inline SVG, or empty when it cannot be drawn.
-fn receipt_qr_svg(payload: &str) -> String {
+pub(crate) fn receipt_qr_svg(payload: &str) -> String {
     qrcode::QrCode::new(payload.as_bytes())
         .ok()
         .map(|qr| {

@@ -9,6 +9,9 @@ import { ToastProvider } from "./ui/Toast";
 const VoterHome = lazy(() => import("./pages/VoterHome"));
 const OperatorHome = lazy(() => import("./pages/OperatorHome"));
 
+const Results = lazy(() => import("./pages/Results"));
+const Display = lazy(() => import("./pages/Display"));
+
 const queryClient = new QueryClient();
 
 // The server keeps the app under `/app` while the old pages own `/` (until T7).
@@ -23,6 +26,8 @@ createRoot(document.getElementById("root")!).render(
           <Suspense fallback={<p className="p-4">Loading…</p>}>
             <Routes>
               <Route path="/" element={<VoterHome />} />
+              <Route path="/results" element={<Results />} />
+              <Route path="/display" element={<Display />} />
               <Route path="/operator/*" element={<OperatorHome />} />
               <Route path="*" element={<p className="p-4">Page not found.</p>} />
             </Routes>

@@ -3,6 +3,7 @@ import { NavLink, Navigate, Route, Routes } from "react-router";
 import { api, ApiError } from "../lib/api";
 import type { Account } from "../lib/types";
 import Live from "../operator/Live";
+import { PrintSheet, QrPage } from "../operator/Paper";
 import Prepare from "../operator/Prepare";
 import SignIn from "../operator/SignIn";
 import Verify from "../operator/Verify";
@@ -42,7 +43,7 @@ export default function OperatorHome() {
   };
   return (
     <>
-      <header className="border-b border-divider">
+      <header className="border-b border-divider print:hidden">
         <div className="mx-auto flex min-h-16 max-w-5xl flex-wrap items-center justify-between gap-2 px-4 py-2">
           <span className="font-bold text-primary">E-Vote Operator</span>
           <nav className="flex gap-1 rounded-xl bg-surface p-1">
@@ -68,6 +69,8 @@ export default function OperatorHome() {
           <Route index element={<Navigate to="run" replace />} />
           <Route path="run" element={<Live />} />
           <Route path="prepare" element={<Prepare />} />
+          <Route path="qr" element={<QrPage />} />
+          <Route path="print" element={<PrintSheet />} />
           <Route path="verify" element={<Verify />} />
         </Routes>
       </main>

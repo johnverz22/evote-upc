@@ -5,7 +5,10 @@
 //! gathers the facts, this file only renders them, escaped, with no script
 //! and no inline style.
 
+use crate::api::{ApiError, ApiPath};
+use serde_json::{Value, json};
 use axum::{
+    Json,
     extract::{Path, State},
     http::StatusCode,
     response::{Html, IntoResponse, Response},
@@ -244,6 +247,59 @@ pub(crate) async fn print_page(
         }
     };
     Html(page.into_string()).into_response()
+}
+
+/// The print sheet's figures for the React app.
+pub(crate) async fn print_json(
+    State(state): State<AppState>,
+    ApiPath(election_id): ApiPath<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let source = state.store.print_facts(election_id).await?.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "There is no such election.",
+        )
+    })?;
+    let names = state
+        .store
+        .stage_names(election_id)
+        .await?
+        .unwrap_or_default();
+    let positions: Vec<Value> = source
+        .positions
+        .iter()
+        .map(print_position)
+        .map(|position| {
+            let stages: Vec<Value> = position
+                .stages
+                .iter()
+                .map(|stage| {
+                    json!({
+                        "label": names.label_for(stage.stage),
+                        "rows": stage.rows,
+                        "abstain": stage.abstain,
+                        "invalid": stage.invalid,
+                        "winner": stage.winner,
+                        "merkle_root": stage.merkle_root,
+                        "ballot_count": stage.ballot_count,
+                    })
+                })
+                .collect();
+            json!({
+                "title": position.title,
+                "stages": stages,
+                "vacancy_history": position.vacancy_history,
+                "r5_notes": position.r5_notes,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "election_name": source.election_name,
+        "positions": positions,
+        "audit_head_hash": source.audit_head_hash,
+        "binary_hash": state.tally.binary_hash,
+    })))
 }
 
 #[cfg(test)]

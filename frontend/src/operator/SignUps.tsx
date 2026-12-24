@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
+import { Link } from "react-router";
 import { api } from "../lib/api";
 import type { Corrections, ElectionDetail, Enrollments, Settings } from "../lib/types";
 import { Button } from "../ui/Button";
@@ -21,6 +22,7 @@ export default function SignUps({ base, detail }: { base: string; detail: Electi
   return (
     <Section title="4. Phone sign-ups" status={`${detail.enrolled_voters} of ${detail.roll_voters}, ${waiting.length + detail.pending_approvals} to review`}>
       {error && <p role="alert" className="text-err">{error.message}</p>}
+      <p><Link className="underline" to="/operator/qr">Show the QR code</Link></p>
       {phones.data && <p>Voters open <b className="break-all">{phones.data.voter_url}</b></p>}
       {s && (
         <form
