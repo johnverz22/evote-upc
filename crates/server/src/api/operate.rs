@@ -14,6 +14,7 @@ use election_core::rules::{PositionState, Stage1Tally, Stage2Decision};
 use election_core::session::Stage;
 use store::{PublishCheck, SessionRecord};
 
+use crate::AppState;
 use crate::api::setup::{election, election_row, position, typed_reason};
 use crate::api::types::*;
 use crate::api::{ApiError, ApiJson, ApiPath};
@@ -24,7 +25,6 @@ use crate::publish::{PublishError, parse_counts, release};
 use crate::reconcile_route::{r1_text, r2_text, r3_text, r4_reason_text};
 use crate::session::AuthenticatedOperator;
 use crate::tally::{TallyError, run_tally};
-use crate::AppState;
 use crate::tie::{TIE_DECIDED, run_tie_decision, stage2_tally};
 
 const AUDIT_ROWS: u32 = 10;
