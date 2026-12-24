@@ -58,9 +58,9 @@ Each task removes its code, routes, tests and docs together and leaves `check.sh
 
 - [x] T5.1 Sign-in and first run. Built; not yet tested against the server.
 - [x] T5.2 Live screen (includes time confirmation, top 3, ties). Built; not yet tested against the server. Vacate and opening voting are not in it.
-- [~] T5.3 Setup tabs. Built as sections on Prepare; not yet tested against the server. Renaming lists, editing positions and custom eligibility limits are not in it.
-- [~] T5.4 Enrollment and corrections. Built under Prepare; not yet tested against the server.
-- [~] T5.5 Verify screen with typed code only (camera scan dropped: checks are expected to be rare). Not yet tested against the server.
+- [x] T5.3 Setup tabs. Built as sections on Prepare; not yet tested against the server. Renaming lists, editing positions and custom eligibility limits are not in it.
+- [x] T5.4 Enrollment and corrections. Built under Prepare; not yet tested against the server.
+- [x] T5.5 Verify screen with typed code only (camera scan dropped: checks are expected to be rare). Not yet tested against the server.
 
 ## Phase 6: public and paper
 
