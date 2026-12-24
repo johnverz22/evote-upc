@@ -639,7 +639,7 @@ impl Store {
 
     /// Creates the one operator account. The password hash is an Argon2id PHC
     /// string. The account and its audit entry commit together. `totp_secret`
-    /// is left empty while TOTP is deferred (migration 0005).
+    /// is left empty while TOTP is deferred.
     ///
     /// # Errors
     ///

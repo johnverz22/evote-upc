@@ -607,7 +607,7 @@ async fn elect_unopposed(conn: &mut SqliteConnection, position_id: i64) -> Resul
 /// Writes the tally, the evidence package and one counts-only audit
 /// entry, and deletes the session's private ballot key, in one transaction
 /// (M7.1, T1.3). Write-once: a second tally of the same
-/// session is refused, and the triggers of migration 0007 enforce it again.
+/// session is refused, and the schema triggers enforce it again.
 async fn record_tally(
     conn: &mut SqliteConnection,
     session_id: i64,

@@ -131,8 +131,8 @@ Each voter needs their **own cookie jar** — the voter session cookie is `HttpO
 3. **Verify secrecy on console:** while a session runs, the console shows **turnout only** — never candidate counts while voting is open. The session panel shows the position title, stage, a live countdown, and "N of R registered voters have taken part" with a progress bar.
 4. **Close session:** Click **Close now** (or let the timer expire).
 5. **Reconciliation:** Open the session's **Reconciliation** page and click **Run again** — expect `r1=pass; r2=pass; r3=pass; r4=pass`.
-6. **Tally:** Open the session's **Tally** page and click **Count the ballots**.
-7. **Publish:** Enter a typed reason and click **Publish**.
+6. **Count:** The count runs by itself at close. Choose **Counts and publish** on the console.
+7. **Publish:** Click **Show result**.
 8. **Verify public views & audit:**
    - `/display` (venue projector screen): shows the published winner.
    - `/results`: shows published results.

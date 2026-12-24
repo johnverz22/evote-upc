@@ -50,16 +50,16 @@ Review or edit the optional, advisory nominee requirements for each position: **
 Inside an open election, the election tab bar gives access to **Console**, **Positions**, **Roll**, **Enrollment**, **Corrections**, **Results**, and **Print**.
 
 1. **Start a position:** On **Console**, click **Start** next to a position.
-2. **Confirm nominees:** Add nominees from the eligible roll pool or add an outside person with a typed reason, confirm the session duration, and click **Confirm nominees and start**.
+2. **Confirm nominees:** Add nominees from the eligible roll pool or add an outside person, confirm the session duration, and click **Confirm nominees and start**.
 3. **Monitor live turnout:** While a session is open, the console displays turnout counts and remaining time only — candidate tallies are never shown during voting.
 4. **End or adjust a session:** Let the timer expire or click **Close now**. You can also **Extend** an open session or **Resume** a session that was paused by a server restart.
-5. **Special actions (require a typed reason):** **Void** a session, **Elect unopposed** when only one nominee exists, or **Vacate** a position to run a vacancy round using the frozen `R`.
+5. **Special actions:** **Void** a session and **Vacate** a position (to run a vacancy round using the frozen `R`) need a typed reason, as does approving or rejecting a roll correction. **Elect unopposed**, when only one nominee exists, is a single button.
 
 ## 4. Reconciliation, Tally, and Publishing
 
 1. **Reconciliation:** After closing a session, open **Reconciliation** and click **Run again** to verify checks `r1` through `r4` pass.
-2. **Tally:** On the server machine, open **Tally** and click **Count the ballots**.
+2. **Count:** The ballots are counted automatically when a session closes. On the server machine, choose **Counts and publish** on the console. If the automatic count failed, the session stays closed and the page offers **Count the ballots** to try again, naming the check that failed.
    - Stage 1 elects a nominee outright when integer `3 * N >= 2 * R`.
    - If Stage 1 elects nobody, open **Top 3** to select the Stage 2 finalists (or **Tie** if tied) and start Stage 2 from the console.
-3. **Publish:** On the tally page, enter a **Reason** and click **Publish**. Published results appear immediately on `/results` and the projector screen `/display`.
+3. **Publish:** On the same page, click **Show result**. Published results appear immediately on `/results` and the projector screen `/display`.
 4. **Print & Audit:** Open the **Print** tab for a paper tally sheet with Merkle roots, the audit head hash, and the binary hash. Visit **Audit log** to confirm `Audit chain verified`.
