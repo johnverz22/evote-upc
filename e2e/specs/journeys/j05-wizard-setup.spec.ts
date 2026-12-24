@@ -1,5 +1,6 @@
 import { test, expect } from '../../fixtures/test.js';
 import { rollToXlsx, generateRoll } from '../../fixtures/roll.js';
+import { openCountedTally } from '../../fixtures/operator.js';
 import { VoterPage } from '../../pages/voter.page.js';
 
 test.describe('Guided setup wizard journey J-05 @p0', () => {
@@ -191,9 +192,7 @@ test.describe('Guided setup wizard journey J-05 @p0', () => {
 
     const recHref = await operatorPage.locator('a[href*="/reconciliation"]').first().getAttribute('href');
     const sessionId = Number(recHref?.match(/\/sessions\/(\d+)\/reconciliation/)?.[1]);
-    await operatorPage.goto(
-      `${server.baseUrl}/operator/elections/${electionId}/sessions/${sessionId}/tally`
-    );
+    await openCountedTally(operatorPage, server.baseUrl, electionId, sessionId);
     await operatorPage.getByRole('button', { name: 'Show result' }).click();
 
     // The count ran at close; Show result publishes it (1 of 1 = 100% >= 2/3 -> Elected in Stage 1).

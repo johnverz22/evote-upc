@@ -236,3 +236,26 @@ export async function seedElection(
 
   return { electionId, positionId, voters, nomineeNames };
 }
+
+/**
+ * T1.5: a closed session is counted automatically, and its tally page shows
+ * "Count the ballots" until the count lands. Reload until "Show result"
+ * appears; the page is left on the tally for the caller to publish.
+ */
+export async function openCountedTally(
+  operatorPage: Page,
+  baseUrl: string,
+  electionId: number,
+  sessionId: number
+): Promise<void> {
+  const tallyUrl = `${baseUrl}/operator/elections/${electionId}/sessions/${sessionId}/tally`;
+  await expect
+    .poll(
+      async () => {
+        await operatorPage.goto(tallyUrl);
+        return operatorPage.getByRole('button', { name: 'Show result' }).count();
+      },
+      { timeout: 30_000 }
+    )
+    .toBe(1);
+}

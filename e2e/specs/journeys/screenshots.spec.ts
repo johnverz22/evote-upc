@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { Page } from '@playwright/test';
 import { test, expect } from '../../fixtures/test.js';
 import { DEFAULT_OPERATOR, EvoteServer } from '../../fixtures/server.js';
-import { getCsrfToken, openElectionNow, seedElection } from '../../fixtures/operator.js';
+import { getCsrfToken, openCountedTally, openElectionNow, seedElection } from '../../fixtures/operator.js';
 import { VoterPage } from '../../pages/voter.page.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -180,9 +180,7 @@ test.describe('Screenshot tour of every page', () => {
     await shot(op, 'operator-reconciliation');
     await op.getByRole('button', { name: 'Run again' }).click();
 
-    await op.goto(
-      `${base}/operator/elections/${electionId}/sessions/${sessionId}/tally`
-    );
+    await openCountedTally(op, base, electionId, sessionId);
     await shot(op, 'operator-tally');
     await op.getByRole('button', { name: 'Show result' }).click();
 

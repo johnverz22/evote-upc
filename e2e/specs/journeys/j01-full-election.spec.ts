@@ -1,5 +1,5 @@
 import { test, expect } from '../../fixtures/test.js';
-import { getCsrfToken, openElectionNow, seedElection } from '../../fixtures/operator.js';
+import { getCsrfToken, openCountedTally, openElectionNow, seedElection } from '../../fixtures/operator.js';
 import { VoterPage } from '../../pages/voter.page.js';
 import { assertSecrecyInvariants } from '../../helpers/secrecy.js';
 
@@ -77,9 +77,7 @@ test.describe('Golden journey J-01 @p0', () => {
     await operatorPage.goto(`${server.baseUrl}/results`);
     await expect(operatorPage.locator('body')).not.toContainText(seeded.nomineeNames[0]);
 
-    await operatorPage.goto(
-      `${server.baseUrl}/operator/elections/${seeded.electionId}/sessions/${sessionId}/tally`
-    );
+    await openCountedTally(operatorPage, server.baseUrl, seeded.electionId, sessionId);
     await operatorPage.getByRole('button', { name: 'Show result' }).click();
 
     // VO-34: Public results & display show the auto-released result with 17, 5, 3 votes

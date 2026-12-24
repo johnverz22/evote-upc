@@ -1,5 +1,5 @@
 import { test, expect } from '../../fixtures/test.js';
-import { getCsrfToken, openElectionNow, seedElection } from '../../fixtures/operator.js';
+import { getCsrfToken, openCountedTally, openElectionNow, seedElection } from '../../fixtures/operator.js';
 import { VoterPage } from '../../pages/voter.page.js';
 
 test.describe('Live Watchable Demo', () => {
@@ -68,9 +68,7 @@ test.describe('Live Watchable Demo', () => {
     const sessionId = Number(recHref?.match(/\/sessions\/(\d+)\/reconciliation/)?.[1]);
     expect(sessionId).toBeGreaterThan(0);
 
-    await operatorPage.goto(
-      `${server.baseUrl}/operator/elections/${seeded.electionId}/sessions/${sessionId}/tally`
-    );
+    await openCountedTally(operatorPage, server.baseUrl, seeded.electionId, sessionId);
     await operatorPage.getByRole('button', { name: 'Show result' }).click();
     await operatorPage.waitForTimeout(pauseMs);
 
