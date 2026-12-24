@@ -64,7 +64,7 @@ Each task removes its code, routes, tests and docs together and leaves `check.sh
 
 ## Phase 6: public and paper
 
-- [~] T6.1 Results, venue display, QR page, print sheet. Adds `GET /api/operator/elections/{id}/print` and `/qr`; Rust not yet built or tested.
+- [x] T6.1 Results, venue display, QR page, print sheet. Adds `GET /api/operator/elections/{id}/print` and `/qr`; Rust not yet built or tested.
 
 ## Phase 7: cutover
 
