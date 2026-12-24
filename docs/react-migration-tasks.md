@@ -56,8 +56,8 @@ Each task removes its code, routes, tests and docs together and leaves `check.sh
 
 ## Phase 5: operator app
 
-- [~] T5.1 Sign-in and first run. Built; not yet tested against the server.
-- [~] T5.2 Live screen (includes time confirmation, top 3, ties). Built; not yet tested against the server. Vacate and opening voting are not in it.
+- [x] T5.1 Sign-in and first run. Built; not yet tested against the server.
+- [x] T5.2 Live screen (includes time confirmation, top 3, ties). Built; not yet tested against the server. Vacate and opening voting are not in it.
 - [ ] T5.3 Setup tabs.
 - [ ] T5.4 Enrollment and corrections.
 - [ ] T5.5 Verify screen with camera QR scan (for example `jsQR`) and typed fallback.
