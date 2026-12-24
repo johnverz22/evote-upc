@@ -5,6 +5,7 @@ import type { Account } from "../lib/types";
 import Live from "../operator/Live";
 import Prepare from "../operator/Prepare";
 import SignIn from "../operator/SignIn";
+import Verify from "../operator/Verify";
 import { Button } from "../ui/Button";
 
 const TABS = [
@@ -39,16 +40,6 @@ export default function OperatorHome() {
     await api("/api/auth/logout", {}).catch(() => null);
     await client.resetQueries();
   };
-  // The screens not yet built stay on the server-rendered pages.
-  const later = (title: string) => (
-    <div className="grid gap-2">
-      <h1 className="text-2xl font-bold">{title}</h1>
-      <p>
-        Not built yet. <a className="underline" href="/operator/login">Use the current pages</a>.
-      </p>
-    </div>
-  );
-
   return (
     <>
       <header className="border-b border-divider">
@@ -77,7 +68,7 @@ export default function OperatorHome() {
           <Route index element={<Navigate to="run" replace />} />
           <Route path="run" element={<Live />} />
           <Route path="prepare" element={<Prepare />} />
-          <Route path="verify" element={later("Check a receipt")} />
+          <Route path="verify" element={<Verify />} />
         </Routes>
       </main>
     </>

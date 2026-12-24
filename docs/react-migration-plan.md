@@ -28,8 +28,8 @@ Replace the htmx/maud pages with a React app, keep the Rust server as a compiled
 
 A **Verify** screen answers one question: was this ballot counted? It never shows who the voter chose.
 
-1. The voter shows the receipt QR or a screenshot of it.
-2. The operator scans it with the laptop camera, or types the inclusion code.
+1. The voter shows the receipt or a screenshot of it.
+2. The operator types the inclusion code (no camera scan: checks are expected to be rare).
 3. The screen shows **Counted** with position and stage, **Recorded, position still open**, or **Not found**.
 
 The lookup writes nothing to the logs and replaces the public receipt check pages. Published results stay public. Because the server holds the ballot key, a receipt code plus the database could reveal a choice; deleting the key after each count closes this, at the cost of no later recount from ballots.
