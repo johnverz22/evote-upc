@@ -20,8 +20,6 @@ argon2 = { version = "0.6", features = ["password-hash"] }
 axum = { version = "0.8", features = ["multipart"] }
 getrandom = "0.4"
 hex = "0.4"
-# HTML components for server pages: escaped by default (UI plan decision 3).
-maud = "0.27"
 crypto_box = { version = "0.9", features = ["seal"] }
 proptest = "1"
 # Setup wizard QR code, drawn server-side as SVG (UI plan decision 15).

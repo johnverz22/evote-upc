@@ -6,7 +6,6 @@ const server = "http://127.0.0.1:8080";
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
-  // `/assets/` already serves the old embedded files.
   build: { assetsDir: "static" },
   // `changeOrigin: false` keeps the Host header, so the server's same-origin
   // and loopback checks still pass.

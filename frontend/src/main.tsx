@@ -14,14 +14,10 @@ const Display = lazy(() => import("./pages/Display"));
 
 const queryClient = new QueryClient();
 
-// The server keeps the app under `/app` while the old pages own `/` (until T7).
-// The dev server serves it at the root.
-const basename = /^\/app(\/|$)/.test(window.location.pathname) ? "/app" : "/";
-
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <BrowserRouter basename={basename}>
+      <BrowserRouter>
         <ToastProvider>
           <Suspense fallback={<p className="p-4">Loading…</p>}>
             <Routes>

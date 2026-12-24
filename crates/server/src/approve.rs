@@ -1,30 +1,22 @@
-//! The top-3 review (`docs/implementation-tasks.md` M7.4, decisions 10 and 11).
+//! The top-3 review rules (`docs/implementation-tasks.md` M7.4, decisions
+//! 10 and 11).
 //!
 //! After a stage 1 tally is published without a two-thirds winner, the
 //! operator proposes the list that advances. `election-core`
 //! (`Stage1Tally::top3_proposal` and `Top3Proposal::finalize`) decides what is
 //! a legal list; this file collects the operator's choice, runs those two
-//! calls and hands the result to the store. The page is loopback only for the
-//! same reason as the tally page.
+//! calls and hands the result to the store. The operator API calls
+//! [`run_approval`].
 
 use std::collections::{BTreeMap, HashMap};
 
-use axum::{
-    Form,
-    extract::{Path, State},
-    http::StatusCode,
-    response::{IntoResponse, Redirect, Response},
-};
 use election_core::domain::NomineeId;
 use election_core::rules::{Stage1Tally, TallyError, Top3Error, Top3Review};
 use election_core::session::Stage;
 use evidence_format::{Approval, Candidate, Disqualification};
-use maud::{Markup, html};
 use store::{ApprovalWrite, Store, StoreError};
 
 use crate::publish::parse_counts;
-use crate::tally_route::LoopbackPeer;
-use crate::{AppState, operator_error_response, operator_message_response, ui};
 
 /// The rules record why a nominee was disqualified or how a tie was settled.
 /// The operator confirms instead of typing, so these fixed words are stored.
@@ -248,183 +240,6 @@ pub async fn run_approval(
         .approve_top3(session_id, write)
         .await
         .map_err(not_ready)
-}
-
-fn href(election_id: i64, session_id: i64) -> String {
-    format!("/operator/elections/{election_id}/sessions/{session_id}/top3")
-}
-
-fn console_href(election_id: i64) -> String {
-    format!("/operator/elections/{election_id}/console")
-}
-
-fn refusal(status: StatusCode, message: &str, back: &str) -> Response {
-    operator_message_response(status, message, back)
-}
-
-/// `GET .../sessions/{session_id}/top3`.
-pub(crate) async fn page(
-    _peer: LoopbackPeer,
-    State(state): State<AppState>,
-    Path((election_id, session_id)): Path<(i64, i64)>,
-) -> Response {
-    let console = console_href(election_id);
-    let election = match state.store.elections().await {
-        Ok(rows) => rows.into_iter().find(|e| e.id == election_id),
-        Err(error) => return operator_error_response(error, &console),
-    };
-    let Some(election) = election else {
-        return refusal(StatusCode::NOT_FOUND, "Not found.", "/operator/elections");
-    };
-    match state.store.session_election_id(session_id).await {
-        Ok(Some(id)) if id == election_id => {}
-        Ok(_) => return refusal(StatusCode::NOT_FOUND, "Not found.", &console),
-        Err(error) => return operator_error_response(error, &console),
-    }
-    let facts = match state.store.session_facts(session_id).await {
-        Ok(facts) => facts,
-        Err(StoreError::InvalidReference(reason)) => {
-            return refusal(StatusCode::CONFLICT, &reason, &console);
-        }
-        Err(error) => return operator_error_response(error, &console),
-    };
-    if facts.stage != Stage::One
-        || facts.position_state != election_core::rules::PositionState::Top3Review
-    {
-        return refusal(
-            StatusCode::CONFLICT,
-            "This position is not waiting for a top-3 review.",
-            &console,
-        );
-    }
-    let (Some(tally), Some(registered)) = (
-        match state.store.stored_tally(session_id).await {
-            Ok(tally) => tally.filter(|tally| tally.published),
-            Err(error) => return operator_error_response(error, &console),
-        },
-        facts.registered_count,
-    ) else {
-        return refusal(
-            StatusCode::CONFLICT,
-            "The stage 1 tally is not published.",
-            &console,
-        );
-    };
-    let nominees = match state.store.nominees(facts.position_id).await {
-        Ok(nominees) => nominees,
-        Err(error) => return operator_error_response(error, &console),
-    };
-    let proposal = match parse_counts(&tally.counts_json)
-        .map_err(|error| ApproveError::BadTally(error.to_string()))
-        .and_then(|counts| {
-            let ids: Vec<NomineeId> = facts
-                .nominee_ids
-                .iter()
-                .filter_map(|id| u64::try_from(*id).ok().map(NomineeId))
-                .collect();
-            let tally = Stage1Tally::new(
-                registered,
-                ids.iter().copied(),
-                counts.votes,
-                counts.abstain,
-                counts.invalid,
-            )?;
-            Ok(tally.top3_proposal(&ids)?)
-        }) {
-        Ok(proposal) => proposal,
-        Err(error) => return refusal(StatusCode::CONFLICT, &error.to_string(), &console),
-    };
-    let precheck = if proposal.boundary_tie().is_empty() {
-        proposal.ranked().len().min(3)
-    } else {
-        3 - proposal.initial_slots()
-    };
-    let name = |id: NomineeId| {
-        nominees
-            .iter()
-            .find(|n| u64::try_from(n.id).ok() == Some(id.0))
-            .map_or_else(|| format!("nominee {}", id.0), |n| n.display_name.clone())
-    };
-    let table_rows: Vec<Vec<Markup>> = proposal
-        .ranked()
-        .iter()
-        .enumerate()
-        .map(|(rank, (id, votes))| {
-            let tied = proposal.boundary_tie().contains(id);
-            let nominee_name = name(*id);
-            let adv_name = format!("advance_{}", id.0);
-            let dq_name = format!("dq_{}", id.0);
-            vec![
-                html! { (rank + 1) },
-                html! { (nominee_name) " (id " (id.0) ")" },
-                html! { (votes) },
-                html! {
-                    @if tied {
-                        (ui::status_badge("Tied at cutoff", ui::Tone::Warn))
-                    }
-                },
-                html! {
-                    input type="checkbox" name=(adv_name) checked[rank < precheck]
-                        aria-label={ "Advance " (nominee_name) };
-                },
-                html! {
-                    input type="checkbox" name=(dq_name)
-                        aria-label={ "Disqualify " (nominee_name) };
-                },
-            ]
-        })
-        .collect();
-    let body = ui::card(
-        None,
-        html! {
-            p {
-                "No nominee reached two thirds of the roll. Choose the nominees that advance to \
-                 stage 2 (at most three). If you disqualify a nominee, the next rank takes the \
-                 seat. A tie at the third-place cutoff is your decision."
-            }
-            form method="post" action=(href(election_id, session_id)) {
-                (ui::data_table(
-                    &["Rank", "Nominee", "Votes", "Cutoff", "Advance", "Disqualify"],
-                    &table_rows,
-                    "No nominees.",
-                ))
-                div.actions {
-                    (ui::link_button("Cancel", &console))
-                    " "
-                    (ui::button("Approve", ui::ButtonKind::Primary))
-                }
-            }
-        },
-    );
-    let crumbs = [("Console", console.as_str())];
-    let mut shell = ui::Shell::for_election("Top-3 review", &election, ui::Tab::Results);
-    shell.breadcrumbs = &crumbs;
-    ui::operator_shell(shell, body).into_response()
-}
-
-/// `POST .../sessions/{session_id}/top3`.
-pub(crate) async fn submit(
-    _peer: LoopbackPeer,
-    State(state): State<AppState>,
-    Path((election_id, session_id)): Path<(i64, i64)>,
-    Form(form): Form<HashMap<String, String>>,
-) -> Response {
-    let back = href(election_id, session_id);
-    let console = console_href(election_id);
-    match state.store.session_election_id(session_id).await {
-        Ok(Some(id)) if id == election_id => {}
-        Ok(_) => return refusal(StatusCode::NOT_FOUND, "Not found.", &console),
-        Err(error) => return operator_error_response(error, &console),
-    }
-    let selection = parse_selection(&form);
-    match run_approval(&state.store, session_id, &selection).await {
-        Ok(()) => Redirect::to(&console).into_response(),
-        Err(ApproveError::Store(error)) => operator_error_response(error, &console),
-        Err(error @ (ApproveError::Rule(_) | ApproveError::Top3(_))) => {
-            refusal(StatusCode::BAD_REQUEST, &error.to_string(), &back)
-        }
-        Err(error) => refusal(StatusCode::CONFLICT, &error.to_string(), &back),
-    }
 }
 
 #[cfg(test)]

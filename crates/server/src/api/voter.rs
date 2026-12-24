@@ -138,7 +138,7 @@ async fn enroll_match(
         .map_err(|refusal| match refusal {
             MatchRefusal::Closed => enrollment_closed(),
             MatchRefusal::RateLimited(wait) => rate_limited(wait.as_secs()),
-            MatchRefusal::NoMatch { .. } => ApiError::new(
+            MatchRefusal::NoMatch => ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "no_match",
                 "We could not match those details. Check your license number and birthdate \

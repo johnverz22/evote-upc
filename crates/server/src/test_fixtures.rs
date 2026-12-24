@@ -8,16 +8,16 @@
 
 use axum::{
     Router,
-    body::Body,
-    http::{Request, StatusCode, header},
+    http::{Method, StatusCode},
     response::Response,
 };
 use crypto_box::{PublicKey, aead::OsRng};
 use election_core::ballot::{self, Choice, PADDING_LEN};
 use roll::Voter;
+use serde_json::{Value, json};
 use store::{ElectionScope, PositionInput, Store};
-use tower::ServiceExt;
 
+use crate::api::tests::{local, request, send};
 use crate::app_with_tally;
 use crate::operator;
 use crate::submit_tests::Harness;
@@ -90,7 +90,7 @@ async fn seed_fixture_store(voters: usize) -> (tempfile::TempDir, Store, i64, Ve
 
 /// Opens the election with one national position and two outside nominees.
 /// Mirrors `open_with_position`.
-async fn open_fixture_position(store: &Store, eid: i64) -> (i64, Vec<i64>) {
+async fn open_fixture_position(store: &Store, eid: i64) -> i64 {
     let position = store
         .create_position(
             eid,
@@ -115,14 +115,7 @@ async fn open_fixture_position(store: &Store, eid: i64) -> (i64, Vec<i64>) {
     }
     store.mark_position_ready(position).await.unwrap();
     store.open_election(eid, "start").await.unwrap();
-    let nominee_ids: Vec<i64> = store
-        .nominees(position)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|n| n.id)
-        .collect();
-    (position, nominee_ids)
+    position
 }
 
 /// Enrolls a device straight through the store for every roll voter who has no
@@ -153,6 +146,115 @@ pub(crate) async fn enroll_unenrolled(store: &Store, election: i64) {
     }
 }
 
+/// A small manual-clock election for tests that drive the controller
+/// directly: two contested positions and one unopposed one. The election is
+/// left in registration unless `open` is set.
+pub(crate) struct Fixture {
+    pub(crate) _dir: tempfile::TempDir,
+    pub(crate) store: Store,
+    pub(crate) controller: crate::controller::SessionController,
+    pub(crate) clock: std::sync::Arc<crate::clock::ManualClock>,
+    pub(crate) app: Router,
+    pub(crate) positions: [i64; 3],
+}
+
+pub(crate) async fn fixture(open: bool) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let account = operator::NewOperator::generate("admin", "correct horse battery").unwrap();
+    store
+        .create_operator(&account.username, &account.password_hash)
+        .await
+        .unwrap();
+    store.create_district("North").await.unwrap();
+    store.create_section("North", "Alpha").await.unwrap();
+    let election = store
+        .create_election("Test", "2026-12-06", ElectionScope::National)
+        .await
+        .unwrap();
+    store.start_registration(election).await.unwrap();
+    let mut positions = [0; 3];
+    for (index, nominees) in [2, 2, 1].into_iter().enumerate() {
+        let id = store
+            .create_position(
+                election,
+                PositionInput {
+                    title: format!("Position {index}"),
+                    scope: ElectionScope::National,
+                    min_license_rank: None,
+                    min_age: None,
+                    max_age: None,
+                    sex_rule: "any".into(),
+                    s1_seconds: 60,
+                    s2_seconds: 60,
+                },
+            )
+            .await
+            .unwrap();
+        for n in 0..nominees {
+            store
+                .add_outside_nominee(id, &format!("Nominee {n}"), None, "invited")
+                .await
+                .unwrap();
+        }
+        store.mark_position_ready(id).await.unwrap();
+        positions[index] = id;
+    }
+    store
+        .add_roll_voter(
+            election,
+            Voter {
+                first_name: "Ana".into(),
+                middle_name: None,
+                last_name: "Secretvoter".into(),
+                license_number: "L-1".into(),
+                birth_date: "1990-01-01".into(),
+                sex: "F".into(),
+                district: "North".into(),
+                section: "Alpha".into(),
+                license_level: None,
+            },
+        )
+        .await
+        .unwrap();
+    if open {
+        enroll_unenrolled(&store, election).await;
+        store.open_election(election, "start").await.unwrap();
+    }
+    let (clocks, clock) = crate::clock::Clocks::manual();
+    let controller = crate::controller::SessionController::new(store.clone(), clocks);
+    let app = app_with_tally(
+        controller.clone(),
+        TallyConfig {
+            binary_hash: "b1".repeat(32),
+        },
+    );
+    Fixture {
+        _dir: dir,
+        store,
+        controller,
+        clock,
+        app,
+        positions,
+    }
+}
+
+impl Fixture {
+    /// Passes the start-up gate for a rehearsal.
+    pub(crate) async fn pass_gate(&self) {
+        self.controller.confirm_clock("admin").await.unwrap();
+    }
+}
+
+pub(crate) async fn fetch_public(f: &Fixture, uri: &str) -> (StatusCode, String) {
+    let response = send(&f.app, local(request(Method::GET, uri, "", None))).await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 256)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
 /// A closed, tallied-inputs session: `choices.len()` voters each submitted one
 /// real ballot sealed to the session's ballot key, the session was closed and
 /// the final batch committed. Nothing is tallied or published yet.
@@ -164,14 +266,13 @@ pub(crate) struct VotedSession {
     pub(crate) election: i64,
     pub(crate) position_id: i64,
     pub(crate) session_id: i64,
-    pub(crate) nominee_ids: Vec<i64>,
     /// The inclusion code of each submit, in submit order.
     pub(crate) receipts: Vec<String>,
 }
 
 /// Builds a [`VotedSession`] with one real `POST /vote/submit` per choice.
-/// `Choice::Nominee` ids must come from the position's `nominee_ids`; the
-/// fixture position has exactly two nominees. Abstentions are `Choice::Abstain`.
+/// `Choice::Nominee` ids are `1` and `2` for the fixture position's two
+/// nominees. Abstentions are `Choice::Abstain`.
 pub(crate) async fn closed_voted_session(choices: &[Choice]) -> VotedSession {
     voted_session(choices, false, true).await
 }
@@ -227,7 +328,7 @@ async fn voted_session(choices: &[Choice], idle_voter: bool, close: bool) -> Vot
                 .await,
         );
     }
-    let (position_id, nominee_ids) = open_fixture_position(&harness.store, eid).await;
+    let position_id = open_fixture_position(&harness.store, eid).await;
     // Remove the idle voter's device so R4 flags them (they participated but
     // have no device record, triggering the out-of-scope check).
     if idle_voter {
@@ -348,64 +449,31 @@ async fn voted_session(choices: &[Choice], idle_voter: bool, close: bool) -> Vot
         election: eid,
         position_id,
         session_id,
-        nominee_ids,
         receipts,
     }
 }
 
 impl VotedSession {
-    /// Signs in as the fixture operator and returns the cookie header value
-    /// plus the CSRF token to send with forms.
-    pub(crate) async fn operator_login(&self) -> (String, String) {
-        let login = self
-            .app
-            .clone()
-            .oneshot(Request::get("/operator/login").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let csrf = cookie_pair(&login, "evote_csrf").unwrap();
-        let token = csrf.split_once('=').unwrap().1.to_owned();
-        let signed_in = self
-            .app
-            .clone()
-            .oneshot(
-                Request::post("/operator/login")
-                    .header(header::COOKIE, &csrf)
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(format!(
-                        "csrf={token}&username=admin&password=correct%20horse%20battery"
-                    )))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(signed_in.status(), StatusCode::SEE_OTHER);
-        let session = cookie_pair(&signed_in, "evote_session").unwrap();
-        (format!("{csrf}; {session}"), token)
+    /// Signs in as the fixture operator through the JSON API and returns the
+    /// session cookie header value.
+    pub(crate) async fn operator_login(&self) -> String {
+        let body = json!({ "username": "admin", "password": "correct horse battery" });
+        let request = request(Method::POST, "/api/auth/login", "", Some(&body));
+        let response = send(&self.app, local(request)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        cookie_pair(&response, "evote_session").unwrap()
     }
 
-    /// A form POST as the given cookie holder.
-    pub(crate) async fn post_form(&self, uri: &str, cookies: &str, body: String) -> Response {
-        self.app
-            .clone()
-            .oneshot(
-                Request::post(uri)
-                    .header(header::COOKIE, cookies)
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
+    /// A JSON POST to an operator API route, from the server laptop.
+    pub(crate) async fn operator_post(&self, uri: &str, cookies: &str, body: Value) -> Response {
+        let request = request(Method::POST, uri, cookies, Some(&body));
+        send(&self.app, local(request)).await
     }
 
-    /// A GET with no cookies (the public pages).
+    /// A GET with no cookies (the public API).
     pub(crate) async fn get_public(&self, uri: &str) -> Response {
-        self.app
-            .clone()
-            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
-            .await
-            .unwrap()
+        let request = request(Method::GET, uri, "", None);
+        send(&self.app, request).await
     }
 }
 

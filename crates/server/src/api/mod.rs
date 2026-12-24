@@ -12,7 +12,7 @@ mod operator_tests;
 mod public;
 mod setup;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod types;
 mod verify;
 mod voter;

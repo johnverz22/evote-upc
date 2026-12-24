@@ -12,18 +12,17 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::{
-    Router,
-    body::Body,
-    http::{Request, StatusCode, header},
+    http::{Method, StatusCode},
     response::Response,
 };
 use crypto_box::aead::OsRng;
 use election_core::ballot::{self, Choice, PADDING_LEN};
 use election_core::session::Stage;
 use roll::Voter;
+use serde_json::{Value, json};
 use store::{ElectionScope, PositionInput, SpoolState, Store};
-use tower::ServiceExt;
 
+use crate::api::tests::{json_of, local, request, send};
 use crate::app_with_tally;
 use crate::clock::Clocks;
 use crate::operator;
@@ -84,56 +83,70 @@ impl Election {
         &self.nominees[&position]
     }
 
-    /// Signs in as the operator once and returns `(cookies, csrf)`.
-    async fn operator_login(&self) -> (String, String) {
-        let login = self
-            .harness
-            .app
-            .clone()
-            .oneshot(Request::get("/operator/login").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let csrf = cookie_pair(&login, "evote_csrf").unwrap();
-        let token = csrf.split_once('=').unwrap().1.to_owned();
-        let signed_in = self
-            .harness
-            .app
-            .clone()
-            .oneshot(
-                Request::post("/operator/login")
-                    .header(header::COOKIE, &csrf)
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(format!(
-                        "csrf={token}&username=admin&password={}",
-                        OPERATOR_PASSWORD.replace(' ', "%20")
-                    )))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(signed_in.status(), StatusCode::SEE_OTHER);
-        let session = cookie_pair(&signed_in, "evote_session").unwrap();
-        (format!("{csrf}; {session}"), token)
+    /// Signs in as the operator through the JSON API.
+    async fn operator_login(&self) -> String {
+        let login = self.harness.app.clone();
+        let response = send(
+            &login,
+            local(request(
+                Method::POST,
+                "/api/auth/login",
+                "",
+                Some(&json!({ "username": "admin", "password": OPERATOR_PASSWORD })),
+            )),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        cookie_pair(&response, "evote_session").unwrap()
     }
 
-    /// A form POST as the operator, with the loopback peer the count pages need.
-    async fn operator_post(&self, uri: &str, cookies: &str, csrf: &str, form: &str) -> Response {
-        self.harness
-            .app
-            .clone()
-            .oneshot(
-                Request::post(uri)
-                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
-                        [127, 0, 0, 1],
-                        50_000,
-                    ))))
-                    .header(header::COOKIE, cookies)
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(format!("csrf={csrf}&{form}")))
-                    .unwrap(),
+    /// A JSON POST to an operator API route from the server laptop.
+    async fn operator_post(&self, uri: &str, cookies: &str, body: Value) -> Response {
+        send(
+            &self.harness.app,
+            local(request(Method::POST, uri, cookies, Some(&body))),
+        )
+        .await
+    }
+
+    /// A GET to an operator API route from the server laptop.
+    async fn operator_get(&self, uri: &str) -> Response {
+        let cookies = self.operator_login().await;
+        send(
+            &self.harness.app,
+            local(request(Method::GET, uri, &cookies, None)),
+        )
+        .await
+    }
+
+    /// Counts a closed session without releasing its result.
+    async fn count(&self, session_id: i64) {
+        let cookies = self.operator_login().await;
+        let response = self
+            .operator_post(
+                &format!(
+                    "/api/operator/elections/{}/sessions/{session_id}/count",
+                    self.election
+                ),
+                &cookies,
+                json!({}),
             )
-            .await
-            .unwrap()
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "count refused");
+    }
+
+    /// Releases a counted session's result.
+    async fn publish(&self, session_id: i64) -> Response {
+        let cookies = self.operator_login().await;
+        self.operator_post(
+            &format!(
+                "/api/operator/elections/{}/sessions/{session_id}/publish",
+                self.election
+            ),
+            &cookies,
+            json!({}),
+        )
+        .await
     }
 
     /// Opens a session on `position` and returns its id.
@@ -177,86 +190,72 @@ impl Election {
         self.harness.controller.tick().await.unwrap();
     }
 
-    /// Tallies through the loopback route.
+    /// Counts and publishes a session that has no unresolved tie.
     async fn tally(&self, session_id: i64) {
-        let (cookies, csrf) = self.operator_login().await;
-        let response = self
-            .operator_post(
-                &format!(
-                    "/operator/elections/{}/sessions/{session_id}/tally",
-                    self.election
-                ),
-                &cookies,
-                &csrf,
-                "",
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::SEE_OTHER, "tally refused");
+        self.count(session_id).await;
+        assert_eq!(
+            self.publish(session_id).await.status(),
+            StatusCode::OK,
+            "publish refused for session {session_id}"
+        );
     }
 
     /// Approves the top-3 list of a stage 1 session.
     async fn approve_top3(&self, session_id: i64, advance: &[i64]) {
-        let (cookies, csrf) = self.operator_login().await;
-        let mut form = String::new();
-        for id in advance {
-            form.push_str(&format!("&advance_{id}=on"));
-        }
+        let cookies = self.operator_login().await;
         let response = self
             .operator_post(
                 &format!(
-                    "/operator/elections/{}/sessions/{session_id}/top3",
+                    "/api/operator/elections/{}/sessions/{session_id}/top3",
                     self.election
                 ),
                 &cookies,
-                &csrf,
-                &form,
+                json!({ "advance": advance, "disqualify": [] }),
             )
             .await;
         assert_eq!(
             response.status(),
-            StatusCode::SEE_OTHER,
+            StatusCode::OK,
             "top-3 approval of session {session_id} refused"
         );
     }
 
     /// Records the stage 2 first-place tie decision.
     async fn decide_tie(&self, session_id: i64, winner: i64) {
-        let (cookies, csrf) = self.operator_login().await;
+        let cookies = self.operator_login().await;
         let response = self
             .operator_post(
                 &format!(
-                    "/operator/elections/{}/sessions/{session_id}/tie",
+                    "/api/operator/elections/{}/sessions/{session_id}/tie",
                     self.election
                 ),
                 &cookies,
-                &csrf,
-                &format!("winner={winner}"),
+                json!({ "winner": winner }),
             )
             .await;
         assert_eq!(
             response.status(),
-            StatusCode::SEE_OTHER,
+            StatusCode::OK,
             "tie decision of session {session_id} refused"
         );
     }
 
     /// Acknowledges the R4 flags of a session.
     async fn acknowledge_r4(&self, session_id: i64) {
-        let (cookies, csrf) = self.operator_login().await;
+        let cookies = self.operator_login().await;
         let response = self
             .operator_post(
                 &format!(
-                    "/operator/elections/{}/sessions/{session_id}/reconciliation/acknowledge",
+                    "/api/operator/elections/{}/sessions/{session_id}/reconciliation/acknowledge",
                     self.election
                 ),
                 &cookies,
-                &csrf,
-                "",
+                json!({}),
             )
             .await;
         assert_eq!(
             response.status(),
-            StatusCode::SEE_OTHER,
+            StatusCode::OK,
             "R4 acknowledgement of session {session_id} refused"
         );
     }
@@ -500,7 +499,7 @@ async fn run_all(e: &Election) -> Flow {
         e.vote(2 * i, section_s2, choice).await;
     }
     e.close(section_s2).await;
-    e.tally(section_s2).await;
+    e.count(section_s2).await;
     e.decide_tie(section_s2, s(1)).await;
 
     // CP3: the Beta position wins stage 1, is vacated, and the new round is
@@ -555,12 +554,8 @@ async fn run_all(e: &Election) -> Flow {
     }
 }
 
-async fn get_public(app: &Router, uri: &str) -> String {
-    let response = app
-        .clone()
-        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+async fn get_public(e: &Election, uri: &str) -> String {
+    let response = send(&e.harness.app, request(Method::GET, uri, "", None)).await;
     assert_eq!(response.status(), StatusCode::OK, "{uri}");
     let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await
@@ -569,19 +564,7 @@ async fn get_public(app: &Router, uri: &str) -> String {
 }
 
 async fn get_operator(e: &Election, uri: &str) -> String {
-    let (cookies, _) = e.operator_login().await;
-    let response = e
-        .harness
-        .app
-        .clone()
-        .oneshot(
-            Request::get(uri)
-                .header(header::COOKIE, &cookies)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = e.operator_get(uri).await;
     assert_eq!(response.status(), StatusCode::OK, "{uri}");
     let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await
@@ -620,7 +603,7 @@ async fn cp1_national_wins_stage_1() {
         .unwrap();
     assert_eq!(position.state, "elected");
 
-    let results = get_public(&e.harness.app, "/results").await;
+    let results = get_public(&e, "/api/results").await;
     assert!(results.contains("Nat One"), "{results}");
     assert!(results.contains("Checkpoint national"), "{results}");
 }
@@ -664,17 +647,9 @@ async fn cp2_section_runs_top3_review_stage2_and_a_decided_tie() {
             e.vote(2 * i, s2, choice).await;
         }
         e.close(s2).await;
-        e.tally(s2).await;
+        e.count(s2).await;
         // First place is tied: publishing waits for the decision.
-        let (cookies, csrf) = e.operator_login().await;
-        let blocked = e
-            .operator_post(
-                &format!("/operator/elections/{}/sessions/{s2}/publish", e.election),
-                &cookies,
-                &csrf,
-                "reason=counts%20match",
-            )
-            .await;
+        let blocked = e.publish(s2).await;
         assert_eq!(blocked.status(), StatusCode::CONFLICT);
         e.decide_tie(s2, s(1)).await;
     }
@@ -687,7 +662,7 @@ async fn cp2_section_runs_top3_review_stage2_and_a_decided_tie() {
         .find(|p| p.id == e.section)
         .unwrap();
     assert_eq!(position.state, "elected");
-    let results = get_public(&e.harness.app, "/results").await;
+    let results = get_public(&e, "/api/results").await;
     assert!(results.contains("Sec Two"), "{results}");
 }
 
@@ -743,7 +718,7 @@ async fn cp3_vacancy_runs_a_new_round_and_shows_on_the_printed_page() {
     let new_round = positions.iter().find(|p| p.id == replacement).unwrap();
     assert_eq!(new_round.state, "elected");
 
-    let printed = get_operator(&e, &format!("/operator/elections/{}/print", e.election)).await;
+    let printed = get_operator(&e, &format!("/api/operator/elections/{}/print", e.election)).await;
     assert!(printed.contains("vacated"), "{printed}");
     assert!(printed.contains("winner cannot serve"), "{printed}");
     assert!(printed.contains("Vac Two"), "{printed}");
@@ -759,51 +734,21 @@ async fn cp4_receipts_print_evidence_and_the_audit_chain_all_verify() {
     let flow = run_all(&e).await;
 
     // The receipt check: one code from the national session.
-    let code = &flow.national_receipt;
-    let check_get = e
-        .harness
-        .app
-        .clone()
-        .oneshot(
-            Request::get(format!("/results/{}/check", flow.national_s1))
-                .body(Body::empty())
-                .unwrap(),
+    let cookies = e.operator_login().await;
+    let checked = e
+        .operator_post(
+            "/api/verify",
+            &cookies,
+            json!({ "code": flow.national_receipt }),
         )
-        .await
-        .unwrap();
-    let csrf_cookie = check_get
-        .headers()
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .filter_map(|raw| raw.split(';').next())
-        .find(|pair| pair.starts_with("evote_csrf="))
-        .unwrap()
-        .to_owned();
-    let csrf = csrf_cookie.split_once('=').unwrap().1.to_owned();
-    let uri = format!("/results/{}/check/code", flow.national_s1);
-    let response = e
-        .harness
-        .app
-        .clone()
-        .oneshot(
-            Request::post(&uri)
-                .header(header::COOKIE, &csrf_cookie)
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!("csrf={csrf}&code={code}")))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK, "{uri}");
-    let body = axum::body::to_bytes(response.into_body(), 1024 * 256)
-        .await
-        .unwrap();
-    let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("is in the published ballot list"), "{body}");
+        .await;
+    assert_eq!(checked.status(), StatusCode::OK);
+    let checked = json_of(checked).await;
+    assert_eq!(checked["status"], "counted");
+    assert!(checked.get("choice").is_none());
 
     // The printed page: every published result and the binary hash.
-    let printed = get_operator(&e, &format!("/operator/elections/{}/print", e.election)).await;
+    let printed = get_operator(&e, &format!("/api/operator/elections/{}/print", e.election)).await;
     for name in ["Nat One", "Sec Two", "Vac Two"] {
         assert!(printed.contains(name), "printed page lacks {name}");
     }
@@ -891,24 +836,29 @@ async fn cp6a_a_tampered_ballot_fails_r3_and_blocks_the_tally() {
         .unwrap();
     }
 
-    let (cookies, csrf) = e.operator_login().await;
+    let cookies = e.operator_login().await;
     let response = e
         .operator_post(
             &format!(
-                "/operator/elections/{}/sessions/{session}/tally",
+                "/api/operator/elections/{}/sessions/{session}/count",
                 e.election
             ),
             &cookies,
-            &csrf,
-            "",
+            json!({}),
         )
         .await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
-    let body = axum::body::to_bytes(response.into_body(), 1024 * 256)
-        .await
-        .unwrap();
-    let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("R3 FAIL"), "{body}");
+    let body = json_of(response).await;
+    assert_eq!(body["code"], "count_failed", "{body}");
+    let reconciliation = json_of(
+        e.operator_get(&format!(
+            "/api/operator/elections/{}/sessions/{session}/reconciliation",
+            e.election
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(reconciliation["r3"]["pass"], false, "{reconciliation}");
     assert!(e.store().stored_tally(session).await.unwrap().is_none());
     assert!(
         !e.audit_actions()
@@ -993,21 +943,10 @@ async fn cp6b_an_out_of_scope_participant_blocks_publish_until_acknowledged() {
     }
 
     e.close(session).await;
-    e.tally(session).await;
+    e.count(session).await;
 
     // R4 flags the out-of-scope participant; publish is blocked.
-    let (cookies, csrf) = e.operator_login().await;
-    let blocked = e
-        .operator_post(
-            &format!(
-                "/operator/elections/{}/sessions/{session}/publish",
-                e.election
-            ),
-            &cookies,
-            &csrf,
-            "reason=counts%20match",
-        )
-        .await;
+    let blocked = e.publish(session).await;
     assert_eq!(blocked.status(), StatusCode::CONFLICT);
     let report = e
         .store()
@@ -1021,4 +960,12 @@ async fn cp6b_an_out_of_scope_participant_blocks_publish_until_acknowledged() {
 
     // The acknowledgement clears it and the publish goes through.
     e.acknowledge_r4(session).await;
+    assert!(
+        e.store()
+            .stored_tally(session)
+            .await
+            .unwrap()
+            .unwrap()
+            .published
+    );
 }

@@ -21,11 +21,10 @@ use axum::{
     },
 };
 use election_core::session::Stage;
-use maud::{PreEscaped, html};
 
 use crate::AppState;
 use crate::controller::{LiveSnapshot, PublicPhase};
-use crate::results::{PublicResult, result_html, result_json};
+use crate::results::{PublicResult, result_json};
 
 /// At most this many SSE streams at once; the next one gets 503 (decision 13).
 pub const MAX_SSE_STREAMS: usize = 1_500;
@@ -189,7 +188,7 @@ fn no_store<R: IntoResponse>(body: R) -> Response {
     response
 }
 
-/// `GET /session/state`: the current state as JSON, for polling.
+/// `GET /api/session/state`: the current state as JSON, for polling.
 pub(crate) async fn state_json_response(State(state): State<AppState>) -> Response {
     no_store((
         [(header::CONTENT_TYPE, "application/json")],
@@ -197,30 +196,7 @@ pub(crate) async fn state_json_response(State(state): State<AppState>) -> Respon
     ))
 }
 
-/// Large public venue display, using the same live state as voter pages.
-pub(crate) async fn display_page(State(state): State<AppState>) -> Response {
-    let snapshot = state.controller.live_snapshot();
-    let election = snapshot.info.as_ref().map_or("", |i| i.election.as_str());
-    let live = live_block(&snapshot, false);
-    // Server-rendered; the script reloads the page when this id changes.
-    let (result_id, result) = visible_result(&snapshot).map_or_else(
-        || (String::new(), String::new()),
-        |r| (r.session_id.to_string(), result_html(r)),
-    );
-    let body = html! {
-        link rel="stylesheet" href="/assets/display.css";
-        div.venue-display {
-            h1 data-field="election" { (election) }
-            (PreEscaped(live))
-            div #result-block data-result-id=(result_id) {
-                (PreEscaped(result))
-            }
-        }
-    };
-    no_store(crate::web::page("Venue display", &body.into_string()))
-}
-
-/// `GET /session/events`: the current state on connect, then every change.
+/// `GET /api/session/events`: the current state on connect, then every change.
 pub(crate) async fn events(State(state): State<AppState>) -> Response {
     let Some(slot) = state.sse_slots.try_acquire() else {
         return no_store((
@@ -248,97 +224,6 @@ pub(crate) async fn events(State(state): State<AppState>) -> Response {
     no_store(Sse::new(stream).keep_alive(KeepAlive::new().interval(KEEP_ALIVE)))
 }
 
-/// The announcement block of a voter page, driven by `session-live.js`.
-///
-/// Every phase is rendered and only the current one is shown, so the script
-/// only toggles blocks and sets text; it never builds markup. With
-/// `ballot_link` the block also holds the link to the ballot, hidden until the
-/// session is open.
-#[must_use]
-pub fn live_block(snapshot: &LiveSnapshot, ballot_link: bool) -> String {
-    live_block_inner(snapshot, ballot_link, true)
-}
-
-/// Live session status for the ballot page, which already displays the
-/// position title and stage label in its own heading.
-#[must_use]
-pub fn live_block_for_ballot(snapshot: &LiveSnapshot) -> String {
-    live_block_inner(snapshot, false, false)
-}
-
-fn live_block_inner(snapshot: &LiveSnapshot, ballot_link: bool, show_title: bool) -> String {
-    let phase = phase_name(snapshot.state.phase);
-    let (title, scope) = snapshot
-        .info
-        .as_ref()
-        .map_or(("", ""), |info| (info.title.as_str(), info.scope.as_str()));
-    let stage = match snapshot.state.stage {
-        Some(Stage::Two) => Stage::Two,
-        _ => Stage::One,
-    };
-    let stage_label = snapshot.info.as_ref().map_or_else(
-        || election_core::setup::StageNames::defaults().label_for(stage),
-        |info| info.stage_names.label_for(stage),
-    );
-    let announcement = html! {
-        @if show_title {
-            p {
-                strong data-field="title" { (title) }
-                ", "
-                span data-field="stage_label" { (stage_label) }
-            }
-        }
-        p {
-            "Who may vote: "
-            span data-field="scope" { (scope) }
-        }
-    };
-    html! {
-        div #session-live data-ballot=(u8::from(ballot_link)) data-version=(snapshot.state.version) aria-live="polite" {
-            section data-phase="waiting" hidden[phase != "waiting"] {
-                p { "No position is open." }
-            }
-            section data-phase="open" hidden[phase != "open"] {
-                (announcement)
-                p.timer {
-                    "Time left: "
-                    span data-field="countdown" aria-live="off" { "\u{00a0}" }
-                }
-            }
-            section data-phase="closing" hidden[phase != "closing"] {
-                (announcement)
-                p { "Voting is closing." }
-            }
-            section data-phase="paused" hidden[phase != "paused"] {
-                (announcement)
-                p { "Voting is paused. Please wait for the operator." }
-            }
-            section data-phase="closed" hidden[phase != "closed"] {
-                (announcement)
-                p { "Voting is closed." }
-            }
-            @if ballot_link {
-                p #ballot-link hidden {
-                    a.button href="/vote/ballot" { "Open the ballot" }
-                }
-            }
-        }
-        noscript {
-            p {
-                a.button href="/vote" { "Refresh this page" }
-                " to see changes."
-            }
-            @if ballot_link {
-                p {
-                    a.button href="/vote/ballot" { "Open the ballot" }
-                }
-            }
-        }
-        script src="/assets/session-live.js" defer {}
-    }
-    .into_string()
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -352,12 +237,16 @@ mod tests {
     use tower::ServiceExt;
 
     use super::{MAX_SSE_STREAMS, scope_text};
-    use crate::console::tests::{Fixture, fetch, fixture};
+    use crate::test_fixtures::{Fixture, fetch_public, fixture};
 
     async fn connect(f: &Fixture) -> axum::response::Response {
         f.app
             .clone()
-            .oneshot(Request::get("/session/events").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/api/session/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap()
     }
@@ -409,7 +298,7 @@ mod tests {
                        \"scope\":null,\"stage\":null,\"stage_label\":null,\"remaining_ms\":0,\"result\":null}";
         assert_eq!(first, waiting);
 
-        let (status, polled) = fetch(&f, "/session/state").await;
+        let (status, polled) = fetch_public(&f, "/api/session/state").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(polled, first);
 
@@ -423,7 +312,7 @@ mod tests {
         f.clock.advance_ms(1_000);
         let mut late = connect(&f).await.into_body().into_data_stream();
         let pushed = next_event(&mut late).await;
-        let (_, polled) = fetch(&f, "/session/state").await;
+        let (_, polled) = fetch_public(&f, "/api/session/state").await;
         assert_eq!(pushed, polled);
         let open = "{\"version\":1,\"phase\":\"open\",\"election\":\"Test\",\"position_title\":\"Position 0\",\
                     \"scope\":\"All registered voters\",\"stage\":1,\"stage_label\":\"Stage 1: Nomination\",\"remaining_ms\":59000,\
@@ -434,34 +323,15 @@ mod tests {
         let response = f
             .app
             .clone()
-            .oneshot(Request::get("/session/state").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/api/session/state")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
-    }
-
-    #[tokio::test]
-    async fn venue_display_is_public_no_store_and_contains_only_public_session_fields() {
-        let f = fixture(true).await;
-        let response = f
-            .app
-            .clone()
-            .oneshot(Request::get("/display").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-        let html = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let html = String::from_utf8(html.to_vec()).unwrap();
-        assert!(html.contains("Venue display"));
-        assert!(html.contains("No position is open"));
-        assert!(html.contains("display.css"));
-        assert!(!html.contains("turnout"));
-        assert!(!html.contains("nominee"));
-        assert!(!html.contains("registered_count"));
     }
 
     #[tokio::test]
@@ -547,7 +417,10 @@ mod tests {
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(refused.headers().contains_key(header::RETRY_AFTER));
         // The polling fallback is not limited.
-        assert_eq!(fetch(&f, "/session/state").await.0, StatusCode::OK);
+        assert_eq!(
+            fetch_public(&f, "/api/session/state").await.0,
+            StatusCode::OK
+        );
         // A closed stream frees its slot.
         held.pop();
         assert_eq!(connect(&f).await.status(), StatusCode::OK);
@@ -569,49 +442,5 @@ mod tests {
             assert!(receiver.has_changed().unwrap());
             assert_eq!(*receiver.borrow_and_update(), 1);
         }
-    }
-
-    #[tokio::test]
-    async fn the_page_block_shows_only_the_current_phase_and_loads_no_inline_script() {
-        let f = fixture(true).await;
-        f.pass_gate().await;
-        let visible = |html: &str| -> Vec<String> {
-            html.split("<section data-phase=\"")
-                .skip(1)
-                .filter(|part| {
-                    let end = part.find('>').unwrap();
-                    !part[..end].contains("hidden")
-                })
-                .map(|part| part[..part.find('"').unwrap()].to_owned())
-                .collect()
-        };
-        let waiting = super::live_block(&f.controller.live_snapshot(), true);
-        assert_eq!(visible(&waiting), ["waiting"]);
-        assert!(waiting.contains("id=\"ballot-link\" hidden"));
-        assert!(waiting.contains("<script src=\"/assets/session-live.js\" defer></script>"));
-        assert!(!waiting.contains("<script>"));
-        assert!(waiting.contains("<noscript>"));
-
-        let started = f
-            .controller
-            .start(f.positions[0], Stage::One, 60)
-            .await
-            .unwrap();
-        let open = super::live_block(&f.controller.live_snapshot(), false);
-        assert_eq!(visible(&open), ["open"]);
-        assert!(open.contains("Position 0"));
-        assert!(!open.contains("ballot-link"));
-
-        f.controller.recover().await.unwrap();
-        assert_eq!(
-            visible(&super::live_block(&f.controller.live_snapshot(), true)),
-            ["paused"]
-        );
-        f.controller.void(f.positions[0], "rerun").await.unwrap();
-        let _ = started;
-        assert_eq!(
-            visible(&super::live_block(&f.controller.live_snapshot(), true)),
-            ["waiting"]
-        );
     }
 }

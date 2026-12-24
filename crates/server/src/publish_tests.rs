@@ -1,52 +1,43 @@
 //! Automatic result release and visibility tests.
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
+use axum::http::StatusCode;
 use election_core::ballot::Choice;
-use tower::ServiceExt;
+use serde_json::json;
 
 use crate::test_fixtures::{
     VotedSession, closed_voted_session, closed_voted_session_flagged, open_voted_session,
 };
 
-/// Tallies through the loopback route.
+/// Counts and then releases the result through the loopback API.
 async fn tally(voted: &VotedSession) -> StatusCode {
-    let (cookies, csrf) = voted.operator_login().await;
-    let response = voted
-        .app
-        .clone()
-        .oneshot(
-            Request::post(format!(
-                "/operator/elections/{}/sessions/{}/tally",
-                voted.election, voted.session_id
-            ))
-            .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
-                [127, 0, 0, 1],
-                50_000,
-            ))))
-            .header(header::COOKIE, &cookies)
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from(format!("csrf={csrf}")))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    response.status()
+    let cookies = voted.operator_login().await;
+    let base = format!(
+        "/api/operator/elections/{}/sessions/{}",
+        voted.election, voted.session_id
+    );
+    let count = voted
+        .operator_post(&format!("{base}/count"), &cookies, json!({}))
+        .await;
+    if count.status() != StatusCode::OK {
+        return count.status();
+    }
+    let publish = voted
+        .operator_post(&format!("{base}/publish"), &cookies, json!({}))
+        .await;
+    publish.status()
 }
 
-/// Recovery action for a result that tallying left unreleased.
+/// Recovery action for a result that counting left unreleased.
 async fn publish_post(voted: &VotedSession) -> (StatusCode, String) {
-    let (cookies, token) = voted.operator_login().await;
+    let cookies = voted.operator_login().await;
     let response = voted
-        .post_form(
+        .operator_post(
             &format!(
-                "/operator/elections/{}/sessions/{}/publish",
+                "/api/operator/elections/{}/sessions/{}/publish",
                 voted.election, voted.session_id
             ),
             &cookies,
-            format!("csrf={token}"),
+            json!({}),
         )
         .await;
     let status = response.status();
@@ -122,7 +113,7 @@ async fn publish_is_refused_when_reconciliation_fails() {
 async fn publish_is_refused_while_an_r4_flag_is_not_acknowledged() {
     let voted = closed_voted_session_flagged(&[Choice::Nominee(1), Choice::Abstain]).await;
     let status = tally(&voted).await;
-    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(status, StatusCode::CONFLICT);
     // R1 to R3 pass; only the device-less voter is flagged.
     let check = voted
         .store
@@ -175,7 +166,7 @@ async fn a_published_result_shows_everywhere_and_elects_the_position() {
     // Two votes for nominee one of three voters: 3 * 2 >= 2 * 3, a stage 1 win.
     let voted =
         closed_voted_session(&[Choice::Nominee(1), Choice::Nominee(1), Choice::Abstain]).await;
-    assert_eq!(tally(&voted).await, StatusCode::SEE_OTHER);
+    assert_eq!(tally(&voted).await, StatusCode::OK);
     assert!(
         voted
             .store
@@ -186,7 +177,7 @@ async fn a_published_result_shows_everywhere_and_elects_the_position() {
             .published
     );
 
-    for uri in ["/results", "/session/state", "/display"] {
+    for uri in ["/api/results", "/api/session/state"] {
         let body = get_public(&voted, uri).await;
         assert!(body.contains("Fixture One"), "{uri} lacks the result");
     }

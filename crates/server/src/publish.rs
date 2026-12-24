@@ -6,18 +6,12 @@
 
 use std::collections::BTreeMap;
 
-use axum::{
-    extract::{Path, State},
-    http::StatusCode,
-    response::{IntoResponse, Redirect, Response},
-};
 use election_core::domain::NomineeId;
 use election_core::rules::{Stage1Decision, Stage1Tally, Stage2Decision, Stage2Tally, TallyError};
 use election_core::session::Stage;
-use maud::html;
 use store::{PublishCheck, PublishDecision, PublishResult, Store, StoreError};
 
-use crate::{AppState, operator_error_response, operator_message_response, ui};
+use crate::AppState;
 
 /// Why a session could not be published.
 #[derive(Debug, thiserror::Error)]
@@ -217,72 +211,6 @@ pub(crate) async fn release(
         tracing::warn!(%error, "released result, but public state could not be refreshed");
     }
     Ok(())
-}
-
-/// `POST /operator/elections/{id}/sessions/{session_id}/publish`.
-pub(crate) async fn publish_submit(
-    State(state): State<AppState>,
-    Path((election_id, session_id)): Path<(i64, i64)>,
-) -> Response {
-    let console = format!("/operator/elections/{election_id}/console");
-    match state.store.session_election_id(session_id).await {
-        Ok(Some(id)) if id == election_id => {}
-        Ok(_) => {
-            return operator_message_response(StatusCode::NOT_FOUND, "Not found.", &console);
-        }
-        Err(error) => return operator_error_response(error, &console),
-    }
-    match release(&state, session_id, "released after count").await {
-        Ok(()) => Redirect::to(&console).into_response(),
-        Err(PublishError::Blocked(_)) => {
-            let here =
-                format!("/operator/elections/{election_id}/sessions/{session_id}/reconciliation");
-            let body = html! {
-                (ui::alert(
-                    ui::Tone::Warn,
-                    "Reconciliation does not allow publishing yet: an R1 to R3 check failed, or \
-                     an R4 flag is not acknowledged.",
-                ))
-                p { (ui::link_button("Open the reconciliation page", &here)) }
-            };
-            (
-                StatusCode::CONFLICT,
-                ui::operator_shell(
-                    ui::Shell::new("Publishing blocked", ui::Section::Elections),
-                    body,
-                ),
-            )
-                .into_response()
-        }
-        Err(PublishError::TieDecisionNeeded) => {
-            let here = format!("/operator/elections/{election_id}/sessions/{session_id}/tie");
-            let body = html! {
-                (ui::alert(
-                    ui::Tone::Warn,
-                    "The operator decides a tie for first place and records a reason before this \
-                     result can be published.",
-                ))
-                p { (ui::link_button("Decide the tie", &here)) }
-            };
-            (
-                StatusCode::CONFLICT,
-                ui::operator_shell(
-                    ui::Shell::new("Tie for first place", ui::Section::Elections),
-                    body,
-                ),
-            )
-                .into_response()
-        }
-        Err(PublishError::Store(error)) => operator_error_response(error, &console),
-        Err(error @ (PublishError::BadTally(_) | PublishError::Rule(_))) => {
-            operator_message_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &error.to_string(),
-                &console,
-            )
-        }
-        Err(error) => operator_message_response(StatusCode::CONFLICT, &error.to_string(), &console),
-    }
 }
 
 #[cfg(test)]

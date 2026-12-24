@@ -1,5 +1,5 @@
 /* Palette tokens (docs/ui-revision-plan.md section 3). Hand-edited source:
-   crates/web-assets/tests/contrast.rs reads this file and fails the build when
+   crates/server/tests/contrast.rs reads this file and fails the build when
    a pair drops below WCAG AA (4.5:1 text, 3:1 control outlines and focus).
    Keep one declaration per line, hex values only. Dark values are derived from
    the same palette: the navy becomes the page, the light blues carry actions. */

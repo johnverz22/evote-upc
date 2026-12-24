@@ -1,14 +1,12 @@
 //! Contrast gate for the palette tokens (docs/ui-revision-plan.md, phase 2).
 //!
-//! Reads `styles/tokens.css`, the hand-edited source of the colours, builds the
+//! Reads `frontend/src/tokens.css`, the source of the colours, builds the
 //! light and the dark palette, and fails when a pair drops below WCAG AA:
-//! 4.5:1 for text and 3:1 for control outlines and the focus ring. The
-//! generated `assets/app.css` is held equal to its sources by the CSS
-//! regeneration check, so this covers what ships.
+//! 4.5:1 for text and 3:1 for control outlines and the focus ring.
 
 use std::collections::BTreeMap;
 
-const TOKENS: &str = include_str!("../styles/tokens.css");
+const TOKENS: &str = include_str!("../../../frontend/src/tokens.css");
 
 type Palette = BTreeMap<String, [u8; 3]>;
 

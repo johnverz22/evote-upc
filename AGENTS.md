@@ -4,9 +4,9 @@ Shared by Claude Code, Gemini CLI and opencode. Edit rules here, not in tool-spe
 
 ## Project
 
-Portable, offline-first election system for one venue (50 to 1,000 voters on their own phones). One Rust binary (`axum`, `sqlx`/SQLite). The election features exist with server-rendered `htmx` pages.
+Portable, offline-first election system for one venue (50 to 1,000 voters on their own phones). One Rust binary (`axum`, `sqlx`/SQLite). The UI is a React app (`frontend/`) served by the same binary through a JSON API.
 
-**Migration in progress:** the UI is moving to React (`frontend/`), served by the same binary through a JSON API, and the operator flow is being simplified. Read `docs/react-migration-plan.md` and work through `docs/react-migration-tasks.md` in order. Do not add new `htmx` pages. The venue server usually runs Windows; Linux must keep working.
+**Migration in progress:** finish the React cutover and operator-flow simplification. Read `docs/react-migration-plan.md` and work through `docs/react-migration-tasks.md` in order. The venue server usually runs Windows; Linux must keep working.
 
 ## Source of truth
 
@@ -21,8 +21,7 @@ Read the relevant sections before changing behavior. If the documents are unclea
 - Run Rust checks and release builds inside the pinned Rust 1.97.0 Docker toolchain; do not invoke these scripts directly on the host.
 - `./scripts/in-rust-container.sh ./scripts/check.sh`: format check, clippy with warnings denied, tests, cargo-deny and cargo-audit. Run before saying work is done.
 - `./scripts/in-rust-container.sh ./scripts/build-release.sh`: protected release build.
-- `./scripts/gen-css.sh`: regenerate `app.css` after changing `crates/web-assets/styles/`, templates or page markup classes.
-- `cd frontend && npm ci && npm run build`: type check and build the React app. The server embeds `frontend/dist` and serves it under `/app` until T7; a release build fails without it, a debug build does not. `npm run dev` proxies to the server on port 8080.
+- `cd frontend && npm ci && npm run build`: type check and build the React app. The server embeds `frontend/dist` and serves it at `/`; a release build fails without it, a debug build does not. `npm run dev` proxies `/api` to the server on port 8080.
 - `cargo run -p server`: serves on `127.0.0.1:8080` (override with `EVOTE_ADDR`).
 
 ## Architecture boundaries
@@ -34,7 +33,7 @@ Read the relevant sections before changing behavior. If the documents are unclea
 - `store`: the only crate that touches SQLite. All writes go through one writer task.
 - `server`: HTTP, auth, sessions. Rules belong in `election-core`, not in handlers or JavaScript.
 - `frontend`: React, TypeScript, Vite. No rules in the browser beyond ballot sealing; no CDNs or external fonts; must work over plain HTTP (no `crypto.subtle`, `crypto.randomUUID` or service workers).
-- `web-assets`: everything is embedded; no CDNs or external fonts. `assets/app.css` is generated from `styles/` by `./scripts/gen-css.sh` (committed; `check.sh` fails if stale).
+- `web-assets`: embeds the built React app (`frontend/dist`); no CDNs or external fonts.
 
 ## Invariants (never break these)
 

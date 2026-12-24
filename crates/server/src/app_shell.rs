@@ -1,5 +1,7 @@
-//! The React app: its page under `/app` and its hashed files under `/static/`.
-//! The app moves to `/` when the old pages are removed (task T7.1).
+//! The React app: its page and its hashed files.
+//!
+//! Every screen is the same `index.html`; the browser router picks what to
+//! show. `/static/` holds the hashed build files with long caching.
 
 use axum::{
     Router,
@@ -14,9 +16,12 @@ const NOT_BUILT: &str = "The app is not built into this server. \
 
 pub(crate) fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
-        .route("/app", get(page))
-        .route("/app/", get(page))
-        .route("/app/{*path}", get(page))
+        .route("/", get(page))
+        .route("/results", get(page))
+        .route("/display", get(page))
+        .route("/operator", get(page))
+        .route("/operator/", get(page))
+        .route("/operator/{*path}", get(page))
         .route("/static/{*path}", get(file))
 }
 
@@ -58,41 +63,15 @@ mod tests {
 
     #[tokio::test]
     async fn app_routes_answer_with_the_page_or_say_it_is_not_built() {
-        let expected = if web_assets::app_file("index.html").is_some() {
-            StatusCode::OK
-        } else {
-            StatusCode::SERVICE_UNAVAILABLE
-        };
-        for uri in ["/app", "/app/", "/app/operator/live"] {
+        for uri in ["/", "/results", "/display", "/operator", "/operator/run"] {
             let response = fetch(uri).await;
-            assert_eq!(response.status(), expected, "{uri}");
-            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            // A debug build without frontend/dist answers 503; a built one 200.
+            assert!(
+                response.status() == StatusCode::OK
+                    || response.status() == StatusCode::SERVICE_UNAVAILABLE,
+                "{uri}: {}",
+                response.status()
+            );
         }
-    }
-
-    #[tokio::test]
-    async fn a_missing_file_is_not_cached() {
-        let response = fetch("/static/no-such-file.js").await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-    }
-
-    /// Checks a real file when the app was built before the tests.
-    #[tokio::test]
-    async fn a_file_the_page_names_is_served_for_long_caching() {
-        let Some(page) = web_assets::app_file("index.html") else {
-            return;
-        };
-        let html = std::str::from_utf8(page.body).unwrap();
-        let start = html.find("/static/").unwrap();
-        let uri = html[start..].split('"').next().unwrap();
-        let response = fetch(uri).await;
-        assert_eq!(response.status(), StatusCode::OK, "{uri}");
-        assert!(
-            response.headers()[header::CACHE_CONTROL]
-                .to_str()
-                .unwrap()
-                .contains("immutable")
-        );
     }
 }

@@ -2,7 +2,7 @@
 
 use axum::{
     Router,
-    http::{Method, StatusCode},
+    http::{Method, StatusCode, header},
     response::Response,
 };
 use election_core::ballot::Choice;
@@ -134,6 +134,21 @@ async fn verify_says_recorded_while_the_position_is_open() {
 
     let response = laptop.post("/api/verify", json!({ "code": "nope" })).await;
     assert_error(response, StatusCode::BAD_REQUEST, "invalid_code").await;
+}
+
+#[tokio::test]
+async fn receipt_checks_are_rate_limited() {
+    let (_dir, store, _eid) = seed_store_with_voter().await;
+    let app = app_with_controller(SessionController::new(store, Clocks::system()));
+    let laptop = Laptop::sign_in(app, "correct-horse-battery-staple").await;
+
+    for _ in 0..crate::limits::RECEIPT_CHECK_MAX {
+        let response = laptop.post("/api/verify", json!({ "code": "nope" })).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let response = laptop.post("/api/verify", json!({ "code": "nope" })).await;
+    assert!(response.headers().contains_key(header::RETRY_AFTER));
+    assert_error(response, StatusCode::TOO_MANY_REQUESTS, "rate_limited").await;
 }
 
 #[tokio::test]

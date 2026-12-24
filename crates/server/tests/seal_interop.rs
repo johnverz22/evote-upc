@@ -1,21 +1,14 @@
-//! M6.2 interop: ballots sealed by the browser code (the old pages and the
-//! React app) open with
-//! `crypto_box`, the library the tally uses (M7.1), and decode with
+//! M6.2 interop: ballots sealed by the browser code open with `crypto_box`,
+//! the library the tally uses (M7.1), and decode with
 //! `election_core::ballot`.
 //!
-//! `fixtures/sealed_ballots.txt` is made by
-//! `crates/web-assets/vendor/make-seal-fixture.js`, and
-//! `fixtures/sealed_ballots_react.txt` by `npm run seal-fixture` in
-//! `frontend/`, both from invented keys. Remake the matching one if the
-//! sealing code changes.
+//! `fixtures/sealed_ballots_react.txt` is made by `npm run seal-fixture` in
+//! `frontend/` from invented keys. Remake it if the sealing code changes.
 
 use crypto_box::{PublicKey, SecretKey, aead::OsRng};
 use election_core::ballot::{self, Choice, PADDING_LEN, SEALED_LEN};
 
-const FIXTURES: [&str; 2] = [
-    include_str!("fixtures/sealed_ballots.txt"),
-    include_str!("fixtures/sealed_ballots_react.txt"),
-];
+const FIXTURE: &str = include_str!("fixtures/sealed_ballots_react.txt");
 
 struct Case {
     name: String,
@@ -54,71 +47,59 @@ fn cases(fixture: &str) -> Vec<Case> {
 
 #[test]
 fn the_fixture_has_the_cases_the_test_expects() {
-    for fixture in FIXTURES {
-        let names: Vec<String> = cases(fixture).into_iter().map(|c| c.name).collect();
-        assert_eq!(
-            names,
-            ["abstain", "nominee_one", "nominee_seven", "large_ids"]
-        );
-    }
+    let names: Vec<String> = cases(FIXTURE).into_iter().map(|c| c.name).collect();
+    assert_eq!(
+        names,
+        ["abstain", "nominee_one", "nominee_seven", "large_ids"]
+    );
 }
 
 #[test]
 fn the_secret_and_public_fixture_keys_belong_together() {
-    for fixture in FIXTURES {
-        let secret = SecretKey::from_bytes(key_line(fixture, "secret_key "));
-        assert_eq!(
-            secret.public_key().to_bytes(),
-            key_line(fixture, "public_key ")
-        );
-    }
+    let secret = SecretKey::from_bytes(key_line(FIXTURE, "secret_key "));
+    assert_eq!(
+        secret.public_key().to_bytes(),
+        key_line(FIXTURE, "public_key ")
+    );
 }
 
 #[test]
 fn every_browser_sealed_payload_is_the_fixed_size() {
-    for fixture in FIXTURES {
-        for case in cases(fixture) {
-            assert_eq!(case.sealed.len(), SEALED_LEN, "{}", case.name);
-        }
+    for case in cases(FIXTURE) {
+        assert_eq!(case.sealed.len(), SEALED_LEN, "{}", case.name);
     }
 }
 
 #[test]
 fn crypto_box_opens_what_the_browser_sealed_and_the_decoder_reads_it() {
-    for fixture in FIXTURES {
-        let secret = SecretKey::from_bytes(key_line(fixture, "secret_key "));
-        for case in cases(fixture) {
-            let plaintext = secret
-                .unseal(&case.sealed)
-                .unwrap_or_else(|_| panic!("{} did not open", case.name));
-            assert_eq!(plaintext.len(), ballot::PLAINTEXT_LEN, "{}", case.name);
-            let read = ballot::decode(&plaintext).expect("decodes");
-            assert_eq!(read.position_session_id, case.session, "{}", case.name);
-            assert_eq!(read.choice.to_wire(), case.choice, "{}", case.name);
-        }
+    let secret = SecretKey::from_bytes(key_line(FIXTURE, "secret_key "));
+    for case in cases(FIXTURE) {
+        let plaintext = secret
+            .unseal(&case.sealed)
+            .unwrap_or_else(|_| panic!("{} did not open", case.name));
+        assert_eq!(plaintext.len(), ballot::PLAINTEXT_LEN, "{}", case.name);
+        let read = ballot::decode(&plaintext).expect("decodes");
+        assert_eq!(read.position_session_id, case.session, "{}", case.name);
+        assert_eq!(read.choice.to_wire(), case.choice, "{}", case.name);
     }
 }
 
 #[test]
 fn a_payload_for_another_election_key_does_not_open() {
-    for fixture in FIXTURES {
-        let other = SecretKey::generate(&mut OsRng);
-        for case in cases(fixture) {
-            assert!(other.unseal(&case.sealed).is_err(), "{}", case.name);
-        }
+    let other = SecretKey::generate(&mut OsRng);
+    for case in cases(FIXTURE) {
+        assert!(other.unseal(&case.sealed).is_err(), "{}", case.name);
     }
 }
 
 #[test]
 fn a_tampered_payload_does_not_open() {
-    for fixture in FIXTURES {
-        let secret = SecretKey::from_bytes(key_line(fixture, "secret_key "));
-        for case in cases(fixture) {
-            let mut bad = case.sealed.clone();
-            let last = bad.len() - 1;
-            bad[last] ^= 1;
-            assert!(secret.unseal(&bad).is_err(), "{}", case.name);
-        }
+    let secret = SecretKey::from_bytes(key_line(FIXTURE, "secret_key "));
+    for case in cases(FIXTURE) {
+        let mut bad = case.sealed.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert!(secret.unseal(&bad).is_err(), "{}", case.name);
     }
 }
 

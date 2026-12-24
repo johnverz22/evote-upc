@@ -1,6 +1,8 @@
 //! The operator's receipt check: whether a ballot was counted, never the
 //! choice. It writes nothing and logs nothing.
 
+use std::time::Instant;
+
 use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 
 use crate::AppState;
@@ -19,6 +21,17 @@ async fn verify(
     State(state): State<AppState>,
     ApiJson(body): ApiJson<VerifyBody>,
 ) -> Result<Json<Verification>, ApiError> {
+    state
+        .receipt_check_limiter
+        .hit(Instant::now())
+        .map_err(|wait| {
+            ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "Too many checks. Please wait and try again.",
+            )
+            .retry_after(wait.as_secs().saturating_add(1))
+        })?;
     let code = body.code.trim();
     let code = code.strip_prefix(QR_PREFIX).unwrap_or(code);
     let code = parse_hex::<16>(code).ok_or_else(|| {

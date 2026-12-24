@@ -68,6 +68,6 @@ Each task removes its code, routes, tests and docs together and leaves `check.sh
 
 ## Phase 7: cutover
 
-- [ ] T7.1 Delete maud, htmx, `web-assets` old files and Tailwind CLI scripts (move `tokens.css` and its contrast test first).
+- [x] T7.1 Delete maud, htmx, `web-assets` old files and Tailwind CLI scripts (move `tokens.css` and its contrast test first).
 - [ ] T7.2 Update Playwright tests, user guides, release build.
 - [ ] T7.3 Load test (1,000 voters) and a full mock election on the Windows laptop, including forced shutdown.

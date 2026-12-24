@@ -7,10 +7,9 @@ FROM rust:1.97.0-slim AS rust-tools
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# curl and ca-certificates let scripts/fetch-tailwind.sh download the pinned
-# Tailwind CLI; libstdc++6 is needed by that standalone binary.
+# curl and ca-certificates are needed by cargo-deny/cargo-audit's downloads.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git curl ca-certificates libstdc++6 \
+    && apt-get install -y --no-install-recommends git curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
@@ -39,7 +38,6 @@ FROM node AS frontend
 
 WORKDIR /app
 COPY frontend ./frontend
-COPY crates/web-assets/styles ./crates/web-assets/styles
 RUN cd frontend && npm ci && npm run build
 
 FROM rust:1.97.0-slim AS builder

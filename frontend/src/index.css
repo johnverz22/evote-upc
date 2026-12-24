@@ -1,5 +1,5 @@
 @import "tailwindcss";
-@import "../../crates/web-assets/styles/tokens.css";
+@import "./tokens.css";
 
 /* Color names match the mockups (docs/mockups). */
 @theme inline {

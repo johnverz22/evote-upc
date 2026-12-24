@@ -4,7 +4,7 @@
  * A libsodium `crypto_box_seal` sealed box, which the tally opens with
  * `crypto_box`: ephemeral X25519 public key, then the NaCl box, with the nonce
  * BLAKE2b-24(ephemeral public key || recipient public key). The bytes match
- * `web-assets/assets/seal.js` (M6 decisions 1 to 3). Only
+ * the tally and the M6 sealing format (decisions 1 to 3). Only
  * `crypto.getRandomValues` is used, so it works over plain HTTP. With no random
  * source this throws; there is no weaker fallback.
  *

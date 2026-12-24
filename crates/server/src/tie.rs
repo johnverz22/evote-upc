@@ -1,32 +1,24 @@
-//! The stage 2 first-place tie decision (`docs/implementation-tasks.md` M7.4,
-//! decisions 10 and 11).
+//! The stage 2 first-place tie decision rules (`docs/implementation-tasks.md`
+//! M7.4, decisions 10 and 11).
 //!
 //! When the stage 2 count has several leaders, `Stage2Tally::decision` says
 //! `Tie` and publishing waits. The operator picks one of the tied candidates
 //! and types a reason; `Stage2Tally::resolve_tie` in `election-core` checks the
-//! choice and this file hands the record to the store. The page is loopback
-//! only for the same reason as the tally page. Publishing then applies the
-//! recorded winner with the rule `stage2_tie_decision`.
+//! choice and this file hands the record to the store. The operator API calls
+//! [`run_tie_decision`]. Publishing then applies the recorded winner with the
+//! rule `stage2_tie_decision`.
 
-use std::collections::HashMap;
-
-use axum::{
-    Form,
-    extract::{Path, State},
-    http::StatusCode,
-    response::{IntoResponse, Redirect, Response},
-};
 use election_core::domain::NomineeId;
 use election_core::rules::{PositionState, Stage2Decision, Stage2Tally, TieResolution};
 use election_core::session::Stage;
 use evidence_format::{Candidate, TieDecision};
-use maud::{Markup, html};
 use store::{Store, StoreError, TieDecisionWrite};
 
 use crate::approve::{ApproveError, id_i64};
 use crate::publish::parse_counts;
-use crate::tally_route::LoopbackPeer;
-use crate::{AppState, operator_error_response, operator_message_response, ui};
+
+/// What the decision record says; the operator confirms instead of typing.
+pub(crate) const TIE_DECIDED: &str = "winner chosen by the operator";
 
 /// What the decision record holds besides the resolution.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -187,181 +179,6 @@ pub async fn run_tie_decision(
 
     let write = compute_tie_decision(&tie_facts, &resolution)?;
     store.decide_tie(session_id, write).await.map_err(not_ready)
-}
-
-fn href(election_id: i64, session_id: i64) -> String {
-    format!("/operator/elections/{election_id}/sessions/{session_id}/tie")
-}
-
-fn console_href(election_id: i64) -> String {
-    format!("/operator/elections/{election_id}/console")
-}
-
-fn refusal(status: StatusCode, message: &str, back: &str) -> Response {
-    operator_message_response(status, message, back)
-}
-
-/// `GET .../sessions/{session_id}/tie`.
-pub(crate) async fn page(
-    _peer: LoopbackPeer,
-    State(state): State<AppState>,
-    Path((election_id, session_id)): Path<(i64, i64)>,
-) -> Response {
-    let console = console_href(election_id);
-    let election = match state.store.elections().await {
-        Ok(rows) => rows.into_iter().find(|e| e.id == election_id),
-        Err(error) => return operator_error_response(error, &console),
-    };
-    let Some(election) = election else {
-        return refusal(StatusCode::NOT_FOUND, "Not found.", "/operator/elections");
-    };
-    match state.store.session_election_id(session_id).await {
-        Ok(Some(id)) if id == election_id => {}
-        Ok(_) => return refusal(StatusCode::NOT_FOUND, "Not found.", &console),
-        Err(error) => return operator_error_response(error, &console),
-    }
-    let facts = match state.store.session_facts(session_id).await {
-        Ok(facts) => facts,
-        Err(StoreError::InvalidReference(reason)) => {
-            return refusal(StatusCode::CONFLICT, &reason, &console);
-        }
-        Err(error) => return operator_error_response(error, &console),
-    };
-    if facts.stage != Stage::Two || facts.position_state != PositionState::Stage2Closed {
-        return refusal(
-            StatusCode::CONFLICT,
-            "This position has no stage 2 result waiting for a decision.",
-            &console,
-        );
-    }
-    let tally = match state.store.stored_tally(session_id).await {
-        Ok(tally) => tally.filter(|tally| !tally.published),
-        Err(error) => return operator_error_response(error, &console),
-    };
-    let (Some(tally), Some(registered)) = (tally, facts.registered_count) else {
-        return refusal(
-            StatusCode::CONFLICT,
-            "The stage 2 tally is missing or already published.",
-            &console,
-        );
-    };
-    let approved = match state.store.stage2_candidates(facts.position_id).await {
-        Ok(Some(approved)) => approved,
-        Ok(None) => {
-            return refusal(
-                StatusCode::CONFLICT,
-                "The position has no top-3 approval.",
-                &console,
-            );
-        }
-        Err(error) => return operator_error_response(error, &console),
-    };
-    let stage2 = match stage2_tally(&tally.counts_json, registered, &approved) {
-        Ok(stage2) => stage2,
-        Err(error) => return refusal(StatusCode::CONFLICT, &error.to_string(), &console),
-    };
-    let Stage2Decision::Tie(tied) = stage2.decision() else {
-        return refusal(
-            StatusCode::CONFLICT,
-            "First place is not tied, so there is nothing to decide.",
-            &console,
-        );
-    };
-    match state.store.tie_decision(session_id).await {
-        Ok(None) => {}
-        Ok(Some(_)) => {
-            return refusal(
-                StatusCode::CONFLICT,
-                "The tie is already decided.",
-                &console,
-            );
-        }
-        Err(error) => return operator_error_response(error, &console),
-    }
-    let nominees = match state.store.nominees(facts.position_id).await {
-        Ok(nominees) => nominees,
-        Err(error) => return operator_error_response(error, &console),
-    };
-    let table_rows: Vec<Vec<Markup>> = tied
-        .iter()
-        .map(|id| {
-            let name = nominees
-                .iter()
-                .find(|n| u64::try_from(n.id).ok() == Some(id.0))
-                .map_or_else(|| format!("nominee {}", id.0), |n| n.display_name.clone());
-            let votes = stage2.votes().get(id).copied().unwrap_or_default();
-            vec![
-                html! {
-                    input type="radio" name="winner" value=(id.0) required
-                        aria-label={ "Choose " (name) };
-                },
-                html! { (name) " (id " (id.0) ")" },
-                html! { (votes) },
-            ]
-        })
-        .collect();
-    let body = ui::card(
-        None,
-        html! {
-            p {
-                "These candidates received the same highest number of votes. Choose the winner \
-                 and confirm. The decision cannot be changed."
-            }
-            form method="post" action=(href(election_id, session_id)) {
-                (ui::data_table(
-                    &["Pick", "Candidate", "Votes"],
-                    &table_rows,
-                    "No tied candidates.",
-                ))
-                div.actions {
-                    (ui::link_button("Cancel", &console))
-                    " "
-                    (ui::button("Decide", ui::ButtonKind::Primary))
-                }
-            }
-        },
-    );
-    let crumbs = [("Console", console.as_str())];
-    let mut shell = ui::Shell::for_election("Tie for first place", &election, ui::Tab::Results);
-    shell.breadcrumbs = &crumbs;
-    ui::operator_shell(shell, body).into_response()
-}
-
-/// What the decision record says; the operator confirms instead of typing.
-pub(crate) const TIE_DECIDED: &str = "winner chosen by the operator";
-
-/// `POST .../sessions/{session_id}/tie`.
-pub(crate) async fn submit(
-    _peer: LoopbackPeer,
-    State(state): State<AppState>,
-    Path((election_id, session_id)): Path<(i64, i64)>,
-    Form(form): Form<HashMap<String, String>>,
-) -> Response {
-    let back = href(election_id, session_id);
-    let console = console_href(election_id);
-    match state.store.session_election_id(session_id).await {
-        Ok(Some(id)) if id == election_id => {}
-        Ok(_) => return refusal(StatusCode::NOT_FOUND, "Not found.", &console),
-        Err(error) => return operator_error_response(error, &console),
-    }
-    let Some(winner) = form.get("winner").and_then(|raw| raw.trim().parse().ok()) else {
-        return refusal(StatusCode::BAD_REQUEST, "Choose the winner.", &back);
-    };
-    match run_tie_decision(&state.store, session_id, NomineeId(winner), TIE_DECIDED).await {
-        Ok(()) => {
-            match crate::publish::release(&state, session_id, "released after tie decision").await {
-                Ok(()) => Redirect::to(&console).into_response(),
-                Err(error) => {
-                    operator_message_response(StatusCode::CONFLICT, &error.to_string(), &console)
-                }
-            }
-        }
-        Err(ApproveError::Store(error)) => operator_error_response(error, &console),
-        Err(error @ ApproveError::Rule(_)) => {
-            refusal(StatusCode::BAD_REQUEST, &error.to_string(), &back)
-        }
-        Err(error) => refusal(StatusCode::CONFLICT, &error.to_string(), &back),
-    }
 }
 
 #[cfg(test)]
