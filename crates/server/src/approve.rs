@@ -26,20 +26,24 @@ use crate::publish::parse_counts;
 use crate::tally_route::LoopbackPeer;
 use crate::{AppState, operator_error_response, operator_message_response, ui};
 
+/// The rules record why a nominee was disqualified or how a tie was settled.
+/// The operator confirms instead of typing, so these fixed words are stored.
+const DISQUALIFIED: &str = "disqualified by the operator";
+const TIE_CHOSEN: &str = "third place chosen by the operator";
+
 /// What the operator chose on the form.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Selection {
     /// Nominees that advance, in id order.
     pub advance: Vec<NomineeId>,
-    /// Disqualified nominees with their typed reasons.
+    /// Disqualified nominees with the recorded wording.
     pub disqualifications: BTreeMap<NomineeId, String>,
     /// The reason for a third-place tie decision.
     pub tie_break_reason: Option<String>,
 }
 
-/// Reads the form: `advance_<id>`, `dq_<id>`, `dqreason_<id>`, `tie_reason`.
-/// A nominee is disqualified when `dq_<id>` is present; the rule then needs a
-/// non-empty `dqreason_<id>`.
+/// Reads the form: `advance_<id>` and `dq_<id>`.
+/// A nominee is disqualified when `dq_<id>` is present.
 #[must_use]
 pub fn parse_selection(form: &HashMap<String, String>) -> Selection {
     let mut selection = Selection::default();
@@ -48,18 +52,12 @@ pub fn parse_selection(form: &HashMap<String, String>) -> Selection {
             selection.advance.push(NomineeId(id));
         }
         if let Some(id) = key.strip_prefix("dq_").and_then(|n| n.parse::<u64>().ok()) {
-            let reason = form
-                .get(&format!("dqreason_{id}"))
-                .cloned()
-                .unwrap_or_default();
-            selection.disqualifications.insert(NomineeId(id), reason);
+            selection
+                .disqualifications
+                .insert(NomineeId(id), DISQUALIFIED.to_owned());
         }
     }
     selection.advance.sort();
-    selection.tie_break_reason = form
-        .get("tie_reason")
-        .map(|reason| reason.trim().to_owned())
-        .filter(|reason| !reason.is_empty());
     selection
 }
 
@@ -104,11 +102,20 @@ pub fn review_of(
         counts.invalid,
     )?;
     let proposal = tally.top3_proposal(&ids)?;
-    Ok(proposal.finalize(
+    let review = proposal.finalize(
         &selection.advance,
         &selection.disqualifications,
         selection.tie_break_reason.as_deref(),
-    )?)
+    );
+    match review {
+        // Submitting the list is the operator's decision on the tie.
+        Err(Top3Error::MissingTieBreakReason) => Ok(proposal.finalize(
+            &selection.advance,
+            &selection.disqualifications,
+            Some(TIE_CHOSEN),
+        )?),
+        other => Ok(other?),
+    }
 }
 
 /// What the approval record holds besides the review.
@@ -347,7 +354,6 @@ pub(crate) async fn page(
             let nominee_name = name(*id);
             let adv_name = format!("advance_{}", id.0);
             let dq_name = format!("dq_{}", id.0);
-            let dq_reason_name = format!("dqreason_{}", id.0);
             vec![
                 html! { (rank + 1) },
                 html! { (nominee_name) " (id " (id.0) ")" },
@@ -362,13 +368,8 @@ pub(crate) async fn page(
                         aria-label={ "Advance " (nominee_name) };
                 },
                 html! {
-                    div {
-                        input type="checkbox" name=(dq_name)
-                            aria-label={ "Disqualify " (nominee_name) };
-                        " "
-                        input name=(dq_reason_name) placeholder="reason"
-                            aria-label={ "Disqualification reason for " (nominee_name) };
-                    }
+                    input type="checkbox" name=(dq_name)
+                        aria-label={ "Disqualify " (nominee_name) };
                 },
             ]
         })
@@ -378,9 +379,8 @@ pub(crate) async fn page(
         html! {
             p {
                 "No nominee reached two thirds of the roll. Choose the nominees that advance to \
-                 stage 2 (at most three). A disqualification needs a typed reason; the next rank \
-                 then takes the seat. A tie at the third-place cutoff is your decision and needs \
-                 a reason."
+                 stage 2 (at most three). If you disqualify a nominee, the next rank takes the \
+                 seat. A tie at the third-place cutoff is your decision."
             }
             form method="post" action=(href(election_id, session_id)) {
                 (ui::data_table(
@@ -388,11 +388,6 @@ pub(crate) async fn page(
                     &table_rows,
                     "No nominees.",
                 ))
-                (ui::field(ui::Field {
-                    label: "Tie decision reason",
-                    name: "tie_reason",
-                    ..ui::Field::default()
-                }))
                 div.actions {
                     (ui::link_button("Cancel", &console))
                     " "
@@ -463,9 +458,7 @@ mod tests {
             ("advance_3", "on"),
             ("advance_1", "on"),
             ("dq_2", "on"),
-            ("dqreason_2", "left the college"),
             ("dq_4", "on"),
-            ("tie_reason", "  drew lots  "),
             ("unrelated", "x"),
         ]
         .into_iter()
@@ -475,10 +468,13 @@ mod tests {
         assert_eq!(got.advance, vec![NomineeId(1), NomineeId(3)]);
         assert_eq!(
             got.disqualifications.get(&NomineeId(2)).unwrap(),
-            "left the college"
+            DISQUALIFIED
         );
-        assert_eq!(got.disqualifications.get(&NomineeId(4)).unwrap(), "");
-        assert_eq!(got.tie_break_reason.as_deref(), Some("drew lots"));
+        assert_eq!(
+            got.disqualifications.get(&NomineeId(4)).unwrap(),
+            DISQUALIFIED
+        );
+        assert_eq!(got.tie_break_reason, None);
         assert_eq!(parse_selection(&HashMap::new()), Selection::default());
     }
 
@@ -499,19 +495,10 @@ mod tests {
     }
 
     #[test]
-    fn a_third_place_tie_needs_the_operators_reason() {
+    fn a_third_place_tie_is_settled_by_the_submitted_list() {
         let counts = r#"{"1":4,"2":3,"3":2,"4":2,"abstain":0,"invalid":0}"#;
-        assert!(matches!(
-            review(counts, &FOUR, &selection(&[1, 2, 3], &[], None)),
-            Err(ApproveError::Top3(Top3Error::MissingTieBreakReason))
-        ));
-        let got = review(
-            counts,
-            &FOUR,
-            &selection(&[1, 2, 4], &[], Some("drew lots")),
-        )
-        .unwrap();
-        assert_eq!(got.tie_break_reason(), Some("drew lots"));
+        let got = review(counts, &FOUR, &selection(&[1, 2, 4], &[], None)).unwrap();
+        assert_eq!(got.tie_break_reason(), Some(TIE_CHOSEN));
     }
 
     #[test]

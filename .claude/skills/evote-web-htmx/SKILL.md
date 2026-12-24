@@ -39,7 +39,7 @@ Source: `docs/software-plan.md` sections 5, 7, 10, 11 and `docs/design-specifica
 
 ## Operator pages
 
-- Sign-in uses username and password; TOTP is deferred (plan section 2). Sensitive actions (void, extend, close now, vacate, nomination exceptions, revoke) need a typed reason and an audit entry, all in one writer command. Handlers call `require_reason`, the single seam where a step-up would return.
+- Sign-in uses username and password; TOTP is deferred (plan section 2). Void, vacate and roll corrections need a typed reason; other actions are a confirm button. All need an audit entry, all in one writer command. Handlers call `require_reason`, the single seam where a step-up would return.
 - The console is one page: positions on the left, the active session in the middle, recent audit events below. Start is disabled while another session is unfinished (server-enforced, not only in the UI).
 - Excel/CSV import shows a preview, then commits atomically. Bad rows show clear reasons. The roll is frozen when the election opens.
 

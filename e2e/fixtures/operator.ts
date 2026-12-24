@@ -207,7 +207,7 @@ export async function seedElection(
         baseUrl,
         `/operator/elections/${electionId}/positions/${positionId}/nominees/roll`,
         csrf,
-        { voter_id: voterId, exception_reason: 'e2e seed' }
+        { voter_id: voterId, confirm_exception: 'yes' }
       );
       expect([200, 302, 303]).toContain(nRes.status());
     }

@@ -110,7 +110,6 @@ test.describe('Operator setup flows', () => {
     await operatorPage.locator('a[href*="/nominees"]').last().click();
     await operatorPage.locator('form[action$="/nominees/roll"] button').click();
     await operatorPage.locator('form[action$="/nominees/outside"] input[name="name"]').fill('Guest Nominee');
-    await operatorPage.locator('form[action$="/nominees/outside"] input[name="exception_reason"]').fill('Board invite');
     await operatorPage.locator('form[action$="/nominees/outside"] button').click();
     await expect(operatorPage.locator('body')).toContainText('Guest Nominee');
     await operatorPage.getByRole('button', { name: 'Mark position ready' }).click();

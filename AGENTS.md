@@ -45,7 +45,7 @@ Read the relevant sections before changing behavior. If the documents are unclea
 - Issue a receipt only after the spool entry and participation row are durable.
 - Stage 1 win: `3 * N >= 2 * R` in integer arithmetic, with `R` fixed at election opening. `R` counts only roll voters in the position's scope who enrolled an active device; enrollment closes at open, and opening is refused with no enrolled voter or any enrollment pending approval.
 - Only one position session is open at a time. Deadlines use the server's monotonic clock.
-- Sensitive operator actions need a typed reason and an audit entry. Fresh TOTP is deferred (plan section 2): operators sign in with username and password only, and `require_reason` is the one place a step-up check would be added back.
+- Void, vacate and roll corrections need a typed reason; other actions are a confirm button. All are audited. Fresh TOTP is deferred (plan section 2): operators sign in with username and password only, and `require_reason` is the one place a step-up check would be added back.
 - One ballot key per position session, made by the server, its private half deleted in the same transaction that saves the count or voids the round. Never log or export it. Never commit a key.
 - Nothing is signed: no signing keys, operator key import or passphrase. The evidence export keeps ballot hashes and the Merkle root.
 - The operator's receipt check says only whether a ballot was counted, never the choice, and logs nothing about it.

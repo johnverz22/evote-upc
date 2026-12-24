@@ -23,7 +23,7 @@ These rules must never be broken. Check them before every commit.
 
 ## Operator actions
 
-- Sensitive operator actions need a typed reason and an audit entry. Fresh TOTP is deferred (plan section 2): operators sign in with username and password only, and `require_reason` is the one place a step-up check would be added back.
+- Void, vacate and roll corrections need a typed reason; other actions are a confirm button. All are audited. Fresh TOTP is deferred (plan section 2): operators sign in with username and password only, and `require_reason` is the one place a step-up check would be added back.
 
 ## Keys and cryptography
 

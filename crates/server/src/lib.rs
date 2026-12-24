@@ -859,7 +859,9 @@ struct ReasonForm {
     setup: Option<String>,
 }
 
-/// The one gate every sensitive operator action passes: a typed reason.
+/// The gate for the actions that need a typed reason: void, vacate and roll
+/// corrections. Every other action is a confirm button with a fixed wording in
+/// the audit log.
 ///
 /// Trims the reason and returns it, or a 400 response when it is empty. TOTP and
 /// the step-up step are deferred (plan section 2, M5 decision 19), so there is no
@@ -921,11 +923,16 @@ async fn close_election(State(state): State<AppState>, Path(id): Path<i64>) -> R
 async fn approve_correction(
     State(state): State<AppState>,
     Path((election_id, correction_id)): Path<(i64, i64)>,
+    Form(form): Form<ReasonForm>,
 ) -> Response {
+    let reason = match require_reason(&form.reason) {
+        Ok(reason) => reason,
+        Err(response) => return response,
+    };
     let next = format!("/operator/elections/{election_id}/corrections");
     match state
         .store
-        .decide_correction(correction_id, true, "approved by operator")
+        .decide_correction(correction_id, true, reason)
         .await
     {
         Ok(()) => Redirect::to(&next).into_response(),
@@ -936,11 +943,16 @@ async fn approve_correction(
 async fn reject_correction(
     State(state): State<AppState>,
     Path((election_id, correction_id)): Path<(i64, i64)>,
+    Form(form): Form<ReasonForm>,
 ) -> Response {
+    let reason = match require_reason(&form.reason) {
+        Ok(reason) => reason,
+        Err(response) => return response,
+    };
     let next = format!("/operator/elections/{election_id}/corrections");
     match state
         .store
-        .decide_correction(correction_id, false, "rejected by operator")
+        .decide_correction(correction_id, false, reason)
         .await
     {
         Ok(()) => Redirect::to(&next).into_response(),
@@ -1138,7 +1150,8 @@ async fn reorder_positions(
 #[derive(Deserialize)]
 struct RollNomineeForm {
     voter_id: i64,
-    exception_reason: Option<String>,
+    /// Present when the operator confirmed adding an unqualified voter.
+    confirm_exception: Option<String>,
     next: Option<String>,
 }
 
@@ -1169,7 +1182,13 @@ async fn add_roll_nominee(
 ) -> Response {
     let back = nominee_back(election_id, position_id, form.next.as_deref());
     match store
-        .add_roll_nominee(position_id, form.voter_id, form.exception_reason.as_deref())
+        .add_roll_nominee(
+            position_id,
+            form.voter_id,
+            form.confirm_exception
+                .as_ref()
+                .map(|_| "added despite the eligibility rules"),
+        )
         .await
     {
         Ok(_) => Redirect::to(&back).into_response(),

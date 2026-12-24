@@ -344,9 +344,15 @@ pub(crate) async fn corrections_page(State(store): State<Store>, Path(id): Path<
             let decision = if c.status == "pending" {
                 html! {
                     form method="post" action={ (base) "/" (c.id) "/approve" } {
+                        input name="reason" placeholder="Reason" required
+                            aria-label={ "Reason to approve the correction for " (c.voter_name) };
+                        " "
                         (ui::button("Approve", ButtonKind::Primary))
                     }
                     form method="post" action={ (base) "/" (c.id) "/reject" } {
+                        input name="reason" placeholder="Reason" required
+                            aria-label={ "Reason to reject the correction for " (c.voter_name) };
+                        " "
                         (ui::button("Reject", ButtonKind::Secondary))
                     }
                 }

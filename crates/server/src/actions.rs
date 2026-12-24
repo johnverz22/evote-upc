@@ -206,8 +206,7 @@ pub(crate) async fn start_page(
                         form method="post" action={ (pos_base) "/nominees/roll" } {
                             input type="hidden" name="voter_id" value=(v.id);
                             input type="hidden" name="next" value="start";
-                            input type="text" name="exception_reason" placeholder="Exception reason" required;
-                            " "
+                            input type="hidden" name="confirm_exception" value="yes";
                             (ui::button("Add with exception", ButtonKind::Secondary))
                         }
                     }
@@ -1156,7 +1155,7 @@ mod tests {
         let (status, loc, _) = f
             .post(
                 &format!("{}/nominees/outside", base(&f, draft.id)),
-                "name=Guest%20Candidate&exception_reason=invited&next=start",
+                "name=Guest%20Candidate&next=start",
             )
             .await;
         assert_eq!(status, StatusCode::SEE_OTHER);

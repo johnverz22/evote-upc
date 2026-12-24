@@ -341,11 +341,10 @@ pub(crate) async fn nominees_page(
         (ui::card(Some("Add roll voter"), html! {
             form method="post" action={ (base) "/nominees/roll" } {
                 (ui::select_field("Voter", "voter_id", &options, "", None))
-                (ui::field(Field {
-                    label: "Exception reason (required if not qualified)",
-                    name: "exception_reason",
-                    ..Field::default()
-                }))
+                label.check {
+                    input type="checkbox" name="confirm_exception" value="yes";
+                    span { "Add even if not qualified" }
+                }
                 (ui::button("Add nominee", ButtonKind::Secondary))
             }
         }))
@@ -353,12 +352,6 @@ pub(crate) async fn nominees_page(
             form method="post" action={ (base) "/nominees/outside" } {
                 (ui::field(Field { label: "Name", name: "name", required: true, ..Field::default() }))
                 (ui::field(Field { label: "Note (optional)", name: "note", ..Field::default() }))
-                (ui::field(Field {
-                    label: "Reason",
-                    name: "exception_reason",
-                    required: true,
-                    ..Field::default()
-                }))
                 (ui::button("Add outside nominee", ButtonKind::Secondary))
             }
         }))

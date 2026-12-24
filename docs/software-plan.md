@@ -27,7 +27,7 @@ These override the sections below until those are rewritten. Details: `react-mig
 | Voter fields | First name, middle name (optional), last name, license number, birthdate, sex, district, section, license level (optional) |
 | Voter registration | Voters do not self-register. They match against the roll, confirm their record, set a PIN, and receive a phone credential |
 | Credential | Bound to one voter and one election event. Valid for all sessions of that event and useless for any other |
-| Nominees | A roll voter or an outside person entered by name. A rule override needs a reason; an outside nominee may have an optional note |
+| Nominees | A roll voter or an outside person entered by name. A rule override needs a confirmation; an outside nominee may have an optional note |
 | Stage 1 rule | Elected when the top nominee has 2/3 of all registered voters in the position's scope. Abstentions and non-voters stay in the base |
 | Vacancy | A vacated position becomes a new position that is voted on again |
 | License levels | Managed on a page by the operator |
@@ -37,8 +37,8 @@ These override the sections below until those are rewritten. Details: `react-mig
 
 One signed-in person holds all duties. The app compensates for the missing separation:
 
-- **Second factor for sensitive actions: deferred.** TOTP and fresh-code step-up are not built. Operators sign in with username and password. Voiding a session, vacating a result, deciding a tie, disqualifying a top-three nominee, overriding nominee eligibility, acknowledging R4 flags require a typed reason and an audit entry. Routine actions such as opening, closing, extending or resuming sessions, corrections, enrollment approval, device revocation and counting are audited with fixed action wording.
-- **Everything is audited.** Sensitive decisions retain typed reasons; routine actions retain an audit entry without asking the operator to write a reason.
+- **Second factor for sensitive actions: deferred.** TOTP and fresh-code step-up are not built. Operators sign in with username and password. Voiding a session, vacating a result and approving or rejecting a roll correction require a typed reason and an audit entry. Every other action, including deciding a tie, disqualifying a top-three nominee, overriding nominee eligibility and acknowledging R4 flags, is a confirm button audited with fixed wording.
+- **Everything is audited.** The three actions above keep the typed reason; all others keep an audit entry with fixed wording.
 - **Keys.** The server holds each position session's private ballot key only until its count is saved or its round is voided (section 9.1). There are no signing keys, key imports or passphrases.
 - **No voter self-service.** Voters cannot revoke or re-enroll a phone. Only the operator can.
 
@@ -73,7 +73,7 @@ One signed-in person holds all duties. The app compensates for the missing separ
 
 - A nominee is either a **roll voter** or an **outside person** entered by name, for example a non-licensed minister standing for a ministry office. Outside nominees have a name, an optional note and no roll record.
 - For a roll voter, the app computes qualification from the rules and shows the reason. For an outside person, the rules are not computed.
-- The operator can nominate anyone. If a roll voter does not meet the rules, or the nominee is an outside person, the operator types a reason and the app stores it as an exception in the audit log.
+- The operator can nominate anyone. If a roll voter does not meet the rules, or the nominee is an outside person, the operator confirms and the app stores it as an exception in the audit log.
 - Nominees do not have to belong to the position's scope.
 - Only roll voters inside the position's scope vote. Outside nominees never vote.
 
@@ -173,13 +173,13 @@ The credential is a record of `(election_id, voter_id, device_key)`.
 ### 6.2 Top-3 review (manual)
 
 - The app ranks nominees by stage 1 votes and proposes the top 3.
-- A tie for 3rd place is decided by the operator. The operator may disqualify a candidate with a written reason and choose a replacement from the next rank.
+- A tie for 3rd place is decided by the operator. The operator may disqualify a candidate and choose a replacement from the next rank.
 - The list is frozen. With fewer than 3 nominees, all advance.
 - If no nominee received a vote, the app cannot rank, and the operator voids and re-runs.
 
 ### 6.3 Stage 2 (election)
 
-- Voters in scope choose one approved candidate or abstain. The most votes wins. A tie for first is decided by the operator with a recorded reason.
+- Voters in scope choose one approved candidate or abstain. The most votes wins. A tie for first is decided by the operator, and the decision is recorded.
 - If every ballot abstains, the operator voids and re-runs.
 
 ### 6.4 Unopposed and empty positions
@@ -205,7 +205,7 @@ The operator orders the positions before the election opens, and may reorder or 
 2. The start dialog shows the stage and the duration pre-filled from the position's default. The operator sets the system-wide default on the admin settings page (initially 60 seconds); a position may override it. The operator can edit it for this session.
 3. The session opens. Phones are notified by push (SSE), with jittered polling as a fallback (section 7.6). A voter who unlocks with the PIN gets the ballot link at once.
 4. A countdown runs on the server's monotonic clock, held in memory only. At zero, or on **Close now**, new submits are refused at once and the session drains for at most 10 seconds: submits admitted before the deadline may finish committing, and the session closes when they finish or the grace ends. The operator can add 30 seconds from the console; the action is audited without a typed reason. Extend is refused after the deadline, while draining and while suspended. Durations are 10 to 3,600 seconds.
-5. At close, reconciliation runs, then the tally is counted and released automatically. R1-R3 failures block counting; R4 flags require a reasoned acknowledgement before release. A stage-two tie requires a reasoned decision. No-vote tallies require voiding and rerunning.
+5. At close, reconciliation runs, then the tally is counted automatically and the operator publishes it. R1-R3 failures block counting; R4 flags require an acknowledgement before release. A stage-two tie requires a reasoned decision. No-vote tallies require voiding and rerunning.
 6. A stage 2 session follows the same loop after top-3 review.
 
 ### 7.3 Sequential rule, enforced by the server
@@ -391,7 +391,7 @@ A closed binary is harder for others to audit. To keep the election checkable:
 | License number and birthdate are guessable | Rate limits, PIN, enrollment list with revoke, optional approval mode |
 | 2/3 of all registered voters is hard to reach | Stated in 6.1. Positions with low turnout go to stage 2 |
 | Voter corrections could change scope or qualification | Corrections apply only when approved, and scope and `R` are fixed at opening |
-| Open nominations (outside people, rule exceptions) | Optional outside-person note; typed reason for a rule override; audit log |
+| Open nominations (outside people, rule exceptions) | Optional outside-person note; confirmation for a rule override; audit log |
 | Single operator can act alone | Reasons for destructive decisions and rule overrides, audit log (TOTP deferred) |
 | Closed binary reduces auditability | Binary hash recorded, open evidence format, verifier |
 | Storage cannot be shared between hosts | Credential trait now, same-hostname plan later |

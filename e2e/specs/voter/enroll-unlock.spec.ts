@@ -141,6 +141,7 @@ test.describe('Voter enrollment and unlock', () => {
     // Operator sees correction and approves
     await operatorPage.goto(`${server.baseUrl}/operator/elections/${seeded.electionId}/corrections`);
     await expect(operatorPage.locator('body')).toContainText('CorrectedName');
+    await operatorPage.locator('form[action$="/approve"] input[name="reason"]').first().fill('Checked the ID');
     await operatorPage.locator('form[action$="/approve"] button').first().click();
     await expect(operatorPage.locator('body')).toContainText(/approved/i);
   });

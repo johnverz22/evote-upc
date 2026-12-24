@@ -305,7 +305,7 @@ pub(crate) async fn page(
         html! {
             p {
                 "These candidates received the same highest number of votes. Choose the winner \
-                 and type the reason. The decision cannot be changed."
+                 and confirm. The decision cannot be changed."
             }
             form method="post" action=(href(election_id, session_id)) {
                 (ui::data_table(
@@ -313,12 +313,6 @@ pub(crate) async fn page(
                     &table_rows,
                     "No tied candidates.",
                 ))
-                (ui::field(ui::Field {
-                    label: "Reason",
-                    name: "reason",
-                    required: true,
-                    ..ui::Field::default()
-                }))
                 div.actions {
                     (ui::link_button("Cancel", &console))
                     " "
@@ -332,6 +326,9 @@ pub(crate) async fn page(
     shell.breadcrumbs = &crumbs;
     ui::operator_shell(shell, body).into_response()
 }
+
+/// What the decision record says; the operator confirms instead of typing.
+const TIE_DECIDED: &str = "winner chosen by the operator";
 
 /// `POST .../sessions/{session_id}/tie`.
 pub(crate) async fn submit(
@@ -350,8 +347,7 @@ pub(crate) async fn submit(
     let Some(winner) = form.get("winner").and_then(|raw| raw.trim().parse().ok()) else {
         return refusal(StatusCode::BAD_REQUEST, "Choose the winner.", &back);
     };
-    let reason = form.get("reason").cloned().unwrap_or_default();
-    match run_tie_decision(&state.store, session_id, NomineeId(winner), &reason).await {
+    match run_tie_decision(&state.store, session_id, NomineeId(winner), TIE_DECIDED).await {
         Ok(()) => {
             match crate::publish::release(&state, session_id, "released after tie decision").await {
                 Ok(()) => Redirect::to(&console).into_response(),

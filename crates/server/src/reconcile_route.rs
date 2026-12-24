@@ -3,7 +3,7 @@
 //!
 //! `GET` is read-only: it shows R1 to R4 as they stand now, with their
 //! numbers, and writes nothing. **Run again** records one `reconciliation`
-//! audit entry. An R4 flag is acknowledged with a typed reason, and an
+//! audit entry. An R4 flag is acknowledged with a button, and an
 //! optional R5 note can be recorded after the event. No page here shows a
 //! ballot, a ballot hash or a choice; R4 names voters only by roll id, as the
 //! operator's review needs, and a voter id is never tied to a ballot.
@@ -19,7 +19,7 @@ use maud::html;
 use serde::Deserialize;
 use store::SpoolState;
 
-use crate::{AppState, operator_error_response, operator_message_response, require_reason, ui};
+use crate::{AppState, operator_error_response, operator_message_response, ui};
 
 /// The spool state R2 uses. The page only displays it (`rerun` false, nothing
 /// is written); **Run again**, an acknowledgement and the tally re-run the
@@ -153,7 +153,7 @@ pub(crate) async fn page(
             let ack_text = if acknowledged {
                 "acknowledged"
             } else {
-                "needs a typed acknowledgement before publishing"
+                "needs an acknowledgement before publishing"
             };
             html! {
                 (ui::status_badge("Flagged", ui::Tone::Warn))
@@ -219,12 +219,11 @@ pub(crate) async fn page(
             }
         }))
         @if flags > 0 && !acknowledged {
-            (ui::card(Some("Acknowledge the R4 flags"), ui::reason_form(
-                &ack_action,
-                "Reason",
-                &ack_submit,
-                ui::ButtonKind::Primary,
-            )))
+            (ui::card(Some("Acknowledge the R4 flags"), html! {
+                form method="post" action=(ack_action) {
+                    (ui::button(&ack_submit, ui::ButtonKind::Primary))
+                }
+            }))
         }
         (ui::card(Some("R5 manual check"), html! {
             p {
@@ -277,31 +276,21 @@ pub(crate) async fn run(
     }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct AcknowledgeForm {
-    reason: String,
-}
-
 /// `POST .../reconciliation/acknowledge`.
 pub(crate) async fn acknowledge(
     State(state): State<AppState>,
     Path((election_id, session_id)): Path<(i64, i64)>,
-    Form(form): Form<AcknowledgeForm>,
 ) -> Response {
     if let Err(response) = belongs(&state, election_id, session_id).await {
         return response;
     }
-    let reason = match require_reason(&form.reason) {
-        Ok(reason) => reason,
-        Err(response) => return response,
-    };
     let spool = match spool_state(&state, session_id, true).await {
         Ok(spool) => spool,
         Err(error) => return operator_error_response(error, &href(election_id, session_id)),
     };
     match state
         .store
-        .acknowledge_r4(session_id, ACTOR, reason, spool)
+        .acknowledge_r4(session_id, ACTOR, "acknowledged by operator", spool)
         .await
     {
         Ok(_) => {
@@ -524,11 +513,7 @@ mod tests {
     #[tokio::test]
     async fn nothing_flagged_means_nothing_to_acknowledge() {
         let (f, session) = closed_session().await;
-        let (status, _, _) = f
-            .post(&uri(&f, session, "/acknowledge"), "reason=looks+fine")
-            .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        let (status, _, _) = f.post(&uri(&f, session, "/acknowledge"), "reason=").await;
+        let (status, _, _) = f.post(&uri(&f, session, "/acknowledge"), "").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(entries(&f, "r4_acknowledged").await.is_empty());
     }

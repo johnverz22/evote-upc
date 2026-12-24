@@ -194,10 +194,10 @@ impl Election {
         assert_eq!(response.status(), StatusCode::SEE_OTHER, "tally refused");
     }
 
-    /// Approves the top-3 list of a stage 1 session (typed tie reason).
-    async fn approve_top3(&self, session_id: i64, advance: &[i64], tie_reason: &str) {
+    /// Approves the top-3 list of a stage 1 session.
+    async fn approve_top3(&self, session_id: i64, advance: &[i64]) {
         let (cookies, csrf) = self.operator_login().await;
-        let mut form = format!("tie_reason={}", tie_reason.replace(' ', "%20"));
+        let mut form = String::new();
         for id in advance {
             form.push_str(&format!("&advance_{id}=on"));
         }
@@ -219,8 +219,8 @@ impl Election {
         );
     }
 
-    /// Records the stage 2 first-place tie decision with a typed reason.
-    async fn decide_tie(&self, session_id: i64, winner: i64, reason: &str) {
+    /// Records the stage 2 first-place tie decision.
+    async fn decide_tie(&self, session_id: i64, winner: i64) {
         let (cookies, csrf) = self.operator_login().await;
         let response = self
             .operator_post(
@@ -230,7 +230,7 @@ impl Election {
                 ),
                 &cookies,
                 &csrf,
-                &format!("winner={winner}&reason={}", reason.replace(' ', "%20")),
+                &format!("winner={winner}"),
             )
             .await;
         assert_eq!(
@@ -240,8 +240,8 @@ impl Election {
         );
     }
 
-    /// Acknowledges the R4 flags of a session with a typed reason.
-    async fn acknowledge_r4(&self, session_id: i64, reason: &str) {
+    /// Acknowledges the R4 flags of a session.
+    async fn acknowledge_r4(&self, session_id: i64) {
         let (cookies, csrf) = self.operator_login().await;
         let response = self
             .operator_post(
@@ -251,7 +251,7 @@ impl Election {
                 ),
                 &cookies,
                 &csrf,
-                &format!("reason={}", reason.replace(' ', "%20")),
+                "",
             )
             .await;
         assert_eq!(
@@ -482,13 +482,8 @@ async fn run_all(e: &Election) -> Flow {
     e.tally(section_s1).await;
 
     // Top-3 review: advance the top three; the cutoff tie between Sec Three
-    // and Sec Four is the operator's decision and needs a reason.
-    e.approve_top3(
-        section_s1,
-        &[s(0), s(1), s(2)],
-        "the seat went to the earlier nominee",
-    )
-    .await;
+    // and Sec Four is the operator's decision.
+    e.approve_top3(section_s1, &[s(0), s(1), s(2)]).await;
 
     // Stage 2: Sec One and Sec Two tie for first; the operator decides.
     let section_s2 = e.open(e.section, Stage::Two).await;
@@ -506,8 +501,7 @@ async fn run_all(e: &Election) -> Flow {
     }
     e.close(section_s2).await;
     e.tally(section_s2).await;
-    e.decide_tie(section_s2, s(1), "drew lots, the seat goes to Sec Two")
-        .await;
+    e.decide_tie(section_s2, s(1)).await;
 
     // CP3: the Beta position wins stage 1, is vacated, and the new round is
     // elected.
@@ -632,8 +626,8 @@ async fn cp1_national_wins_stage_1() {
 }
 
 // CP2. The section position goes to top-3 review with a third-place tie;
-// the operator approves with a typed reason, stage 2 runs, a first-place
-// tie is decided with a reason, and the result publishes.
+// the operator approves, stage 2 runs, a first-place
+// tie is decided, and the result publishes.
 #[tokio::test]
 async fn cp2_section_runs_top3_review_stage2_and_a_decided_tie() {
     let e = checkpoint_election().await;
@@ -655,12 +649,7 @@ async fn cp2_section_runs_top3_review_stage2_and_a_decided_tie() {
         }
         e.close(s1).await;
         e.tally(s1).await;
-        e.approve_top3(
-            s1,
-            &[s(0), s(1), s(2)],
-            "the seat went to the earlier nominee",
-        )
-        .await;
+        e.approve_top3(s1, &[s(0), s(1), s(2)]).await;
         let s2 = e.open(e.section, Stage::Two).await;
         for (i, choice) in [
             Choice::Nominee(s(0) as u32),
@@ -687,8 +676,7 @@ async fn cp2_section_runs_top3_review_stage2_and_a_decided_tie() {
             )
             .await;
         assert_eq!(blocked.status(), StatusCode::CONFLICT);
-        e.decide_tie(s2, s(1), "drew lots, the seat goes to Sec Two")
-            .await;
+        e.decide_tie(s2, s(1)).await;
     }
     let position = e
         .store()
@@ -1031,7 +1019,6 @@ async fn cp6b_an_out_of_scope_participant_blocks_publish_until_acknowledged() {
         election_core::reconcile::R4::Flagged(_)
     ));
 
-    // The typed acknowledgement clears it and the publish goes through.
-    e.acknowledge_r4(session, "reviewed the flagged participant")
-        .await;
+    // The acknowledgement clears it and the publish goes through.
+    e.acknowledge_r4(session).await;
 }
