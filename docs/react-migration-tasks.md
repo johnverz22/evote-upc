@@ -45,13 +45,13 @@ Each task removes its code, routes, tests and docs together and leaves `check.sh
 
 ## Phase 3: embed
 
-- [~] T3.1 Embed `frontend/dist` in the binary; serve `index.html` for app routes (under `/app` until T7, because the old pages own `/` and `/operator`) and hashed files under `/static/` (`/assets/` is taken by the old files). Build scripts run npm first.
+- [x] T3.1 Embed `frontend/dist` in the binary; serve `index.html` for app routes (under `/app` until T7, because the old pages own `/` and `/operator`) and hashed files under `/static/` (`/assets/` is taken by the old files). Build scripts run npm first.
 - [x] T3.2 Shared components: button, field, card, dialog, table, toast, stepper, empty state.
 
 ## Phase 4: voter app
 
-- [~] T4.1 Enrollment screens. Tested in Chromium against a mock API; not yet against the server.
-- [~] T4.2 Unlock, ballot, review, submit, receipt; same inclusion code across retry and reload; sealing with `tweetnacl` and `blakejs`, checked by the interop test. Run `cargo test -p server --test seal_interop`.
+- [x] T4.1 Enrollment screens. Tested in Chromium against a mock API; not yet against the server.
+- [x] T4.2 Unlock, ballot, review, submit, receipt; same inclusion code across retry and reload; sealing with `tweetnacl` and `blakejs`, checked by the interop test. Run `cargo test -p server --test seal_interop`.
 - [ ] T4.3 Test on a real Android phone and iPhone over plain HTTP; measure first load. Build on 2026-12-24: about 374 KB of scripts and styles, about 121 KB if gzipped; the server does not compress yet.
 
 ## Phase 5: operator app
