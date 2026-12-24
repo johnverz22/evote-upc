@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes } from "react";
+import type { ComponentProps } from "react";
 
 /** One `primary` action per screen; everything else is `secondary`. */
 export function Button({
@@ -6,7 +6,7 @@ export function Button({
   type = "button",
   className = "",
   ...props
-}: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "primary" | "secondary" }) {
+}: ComponentProps<"button"> & { variant?: "primary" | "secondary" }) {
   const look = variant === "primary" ? "border-primary bg-primary text-on" : "border-line";
   return (
     <button

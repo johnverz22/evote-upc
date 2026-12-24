@@ -16,6 +16,9 @@ export interface LiveState {
   result: unknown;
 }
 
+/** A state and when it arrived (`performance.now()`), for the countdown. */
+export type ReceivedState = LiveState & { received_at: number };
+
 const STATE_URL = "/api/session/state";
 const EVENTS_URL = "/api/session/events";
 
@@ -23,8 +26,8 @@ const EVENTS_URL = "/api/session/events";
  * Live session state over SSE. While the stream is down it polls every 5 to 15
  * seconds and reconnects with a growing wait. A hidden tab holds no stream.
  */
-export function useLiveState(): LiveState | null {
-  const [state, setState] = useState<LiveState | null>(null);
+export function useLiveState(): ReceivedState | null {
+  const [state, setState] = useState<ReceivedState | null>(null);
 
   useEffect(() => {
     let stream: EventSource | null = null;
@@ -37,7 +40,9 @@ export function useLiveState(): LiveState | null {
     // number, so a new stream's first message is always taken.
     const apply = (next: LiveState, fresh = false) =>
       setState((current) =>
-        !fresh && current && next.version < current.version ? current : next,
+        !fresh && current && next.version < current.version
+          ? current
+          : { ...next, received_at: performance.now() },
       );
 
     const stopPolling = () => {
@@ -46,14 +51,17 @@ export function useLiveState(): LiveState | null {
     };
 
     const poll = () => {
-      pollTimer = window.setTimeout(async () => {
-        try {
-          apply(await api<LiveState>(STATE_URL), true);
-        } catch {
-          // Try again on the next round.
-        }
-        if (!stopped && pollTimer !== undefined) poll();
-      }, 5000 + Math.random() * 10000);
+      pollTimer = window.setTimeout(
+        async () => {
+          try {
+            apply(await api<LiveState>(STATE_URL), true);
+          } catch {
+            // Try again on the next round.
+          }
+          if (!stopped && pollTimer !== undefined) poll();
+        },
+        5000 + Math.random() * 10000,
+      );
     };
 
     const close = () => {

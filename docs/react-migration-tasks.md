@@ -50,9 +50,9 @@ Each task removes its code, routes, tests and docs together and leaves `check.sh
 
 ## Phase 4: voter app
 
-- [ ] T4.1 Enrollment screens.
-- [ ] T4.2 Unlock, ballot, review, submit, receipt; same inclusion code across retry and reload; sealing with `tweetnacl` and `blakejs`, checked by the interop test.
-- [ ] T4.3 Test on a real Android phone and iPhone over plain HTTP; measure first load.
+- [~] T4.1 Enrollment screens. Tested in Chromium against a mock API; not yet against the server.
+- [~] T4.2 Unlock, ballot, review, submit, receipt; same inclusion code across retry and reload; sealing with `tweetnacl` and `blakejs`, checked by the interop test. Run `cargo test -p server --test seal_interop`.
+- [ ] T4.3 Test on a real Android phone and iPhone over plain HTTP; measure first load. Build on 2026-12-24: about 374 KB of scripts and styles, about 121 KB if gzipped; the server does not compress yet.
 
 ## Phase 5: operator app
 
