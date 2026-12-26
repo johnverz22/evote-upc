@@ -1,6 +1,7 @@
 import { test, expect } from '../../fixtures/test.js';
 import { DEFAULT_OPERATOR } from '../../fixtures/server.js';
-import { getCsrfToken, openElectionNow, seedElection } from '../../fixtures/operator.js';
+import { openElectionNow, seedElection, startSession } from '../../fixtures/operator.js';
+import { OperatorLoginPage } from '../../pages/operator-login.page.js';
 import { VoterPage } from '../../pages/voter.page.js';
 
 test.describe('Journey J-04: Restart mid-session @p0', () => {
@@ -8,23 +9,23 @@ test.describe('Journey J-04: Restart mid-session @p0', () => {
   test.use({
     guardOptions: {
       allowConsoleErrors: [
-        /status of 409|ERR_CONNECTION_REFUSED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_EMPTY_RESPONSE|EventSource/i,
+        /status of 4(01|09)|ERR_CONNECTION_REFUSED|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_EMPTY_RESPONSE|EventSource/i,
       ],
     },
   });
 
-  test('J-04: Server restart suspends session, voter sees paused, operator resumes, no double vote', async ({
+  test('J-04: Restart suspends the round, operator resumes, no double vote', async ({
     operatorPage,
     createPhone,
     server,
   }) => {
+    test.setTimeout(180_000);
     const seeded = await seedElection(operatorPage, server, {
       voterCount: 10,
       nomineeCount: 3,
-      s1Seconds: 60,
+      s1Seconds: 120,
     });
 
-    // Both phones enroll first: enrollment closes when voting opens.
     const phone0 = await createPhone();
     const voter0 = new VoterPage(phone0.page, server.baseUrl);
     await voter0.enroll(seeded.voters[0], '7391');
@@ -32,49 +33,55 @@ test.describe('Journey J-04: Restart mid-session @p0', () => {
     const voter1 = new VoterPage(phone1.page, server.baseUrl);
     await voter1.enroll(seeded.voters[1], '7391');
     await openElectionNow(operatorPage, server, seeded.electionId);
+    await startSession(operatorPage, server, seeded.electionId, seeded.positionId, 120);
 
-    const csrf = await getCsrfToken(operatorPage);
-    await operatorPage.request.post(
-      `${server.baseUrl}/operator/elections/${seeded.electionId}/positions/${seeded.positionId}/start`,
-      { headers: { origin: server.baseUrl }, form: { seconds: '60', csrf }, maxRedirects: 0 }
-    );
-
-    // Voter 0 casts a ballot before restart
+    // Voter 0 votes before the restart; voter 1 is on the ballot.
     await voter0.unlock('7391');
-    const receipt0 = await voter0.castBallot(0);
-    expect(receipt0.inclusionCode.length).toBeGreaterThan(4);
-
-    // Voter 1 unlocks and goes straight to the ballot
+    await voter0.castBallot(0);
+    await voter0.dismissReceipt();
     await voter1.unlock('7391');
-    await expect(phone1.page).toHaveURL(/\/vote\/ballot$/);
+    await voter1.waitForBallot();
 
-    // Restart server mid-session
     await server.restart();
 
-    // Operator logs back in, confirms startup clock, and resumes suspended session
-    await operatorPage.goto(`${server.baseUrl}/operator/login`);
-    await operatorPage.getByLabel('Username').fill(DEFAULT_OPERATOR.username);
-    await operatorPage.getByLabel('Password').fill(DEFAULT_OPERATOR.password);
-    await operatorPage.getByRole('button', { name: 'Sign in' }).click();
-    await operatorPage.waitForURL('**/operator/elections');
+    // The restart ends the unlock and the operator's sign-in.
+    await expect(phone1.page.getByRole('heading', { name: 'Voting is paused' })).toBeVisible({
+      timeout: 30_000,
+    });
 
-    await operatorPage.goto(`${server.baseUrl}/operator/startup`);
-    await operatorPage.getByRole('button', { name: 'Time is correct' }).click();
+    // Phone 0 must see the pause too, or it stays on "You have voted".
+    await expect(phone0.page.getByRole('heading', { name: 'Voting is paused' })).toBeVisible({
+      timeout: 30_000,
+    });
 
-    await operatorPage.goto(`${server.baseUrl}/operator/elections/${seeded.electionId}/console`);
-    await expect(operatorPage.locator('body')).toContainText(/suspended/i);
-    await operatorPage.locator('a[href*="/resume"]').click();
-    await operatorPage.locator('input[name="seconds"]').fill('60');
-    await operatorPage.getByRole('button', { name: /resume/i }).click();
+    await operatorPage.goto(`${server.baseUrl}/operator`);
+    await new OperatorLoginPage(operatorPage, server.baseUrl).signIn(
+      DEFAULT_OPERATOR.username,
+      DEFAULT_OPERATOR.password,
+    );
+    await operatorPage.waitForURL('**/operator/run');
+    await expect(operatorPage.getByText(/suspended/)).toBeVisible();
+    const clock = operatorPage.getByRole('button', { name: 'Time is correct', exact: true });
+    await clock.click();
+    await expect(clock).toBeHidden();
+    await operatorPage.getByRole('button', { name: 'Resume with 1 minute' }).click();
+    await expect(operatorPage.getByRole('button', { name: 'Close voting' })).toBeVisible();
 
-    // Voter 1 re-unlocks and casts ballot
+    await expect(phone1.page.getByRole('heading', { name: 'Enter your PIN' })).toBeVisible({
+      timeout: 30_000,
+    });
     await voter1.unlock('7391');
-    const receipt1 = await voter1.castBallot(1);
-    expect(receipt1.inclusionCode.length).toBeGreaterThan(4);
+    await voter1.castBallot(1);
 
-    // Voter 0 cannot vote twice after restart
+    // Voter 0 cannot vote twice.
+    await expect(phone0.page.getByRole('heading', { name: 'Enter your PIN' })).toBeVisible({
+      timeout: 30_000,
+    });
     await voter0.unlock('7391');
-    await phone0.page.goto(`${server.baseUrl}/vote/ballot`);
-    await expect(phone0.page.locator('body')).toContainText(/already|recorded/i);
+    await voter0.waitForBallot();
+    await voter0.choose(0);
+    await voter0.review();
+    await phone0.page.getByRole('dialog').getByRole('button', { name: 'Send my vote' }).click();
+    await expect(phone0.page.getByRole('alert')).toContainText(/already been recorded/i);
   });
 });

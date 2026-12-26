@@ -1,14 +1,12 @@
 import { test, expect } from '../../fixtures/test.js';
-import { getCsrfToken, openCountedTally, openElectionNow, seedElection } from '../../fixtures/operator.js';
+import { openElectionNow, seedElection, startSession } from '../../fixtures/operator.js';
 import { VoterPage } from '../../pages/voter.page.js';
 
 test.describe('Live Watchable Demo', () => {
   test.describe.configure({ mode: 'serial' });
-  test.use({
-    guardOptions: { allowConsoleErrors: [/status of 4(00|01|03|04|22)/] },
-  });
+  test.use({ guardOptions: { allowConsoleErrors: [/status of 401/] } });
 
-  test('Full election demo: operator setup, voters cast ballots, tally, publish & venue display', async ({
+  test('Full election demo: setup, voting, count, publish and venue display', async ({
     operatorPage,
     createPhone,
     server,
@@ -23,61 +21,41 @@ test.describe('Live Watchable Demo', () => {
       s1Seconds: 120,
     });
 
-    // Voters enroll on their phones first: enrollment closes when voting opens
-    // and R counts enrolled voters.
     const phones = [];
-    const voterPages: VoterPage[] = [];
     for (let i = 0; i < voterCount; i++) {
       const phone = await createPhone();
       const voter = new VoterPage(phone.page, server.baseUrl);
       await voter.enroll(seeded.voters[i], '7391');
-      phones.push(phone);
-      voterPages.push(voter);
+      phones.push({ ...phone, voter });
     }
     await openElectionNow(operatorPage, server, seeded.electionId);
-
-    // Operator starts the voting session and opens the live console
-    const csrf = await getCsrfToken(operatorPage);
-    await operatorPage.request.post(
-      `${server.baseUrl}/operator/elections/${seeded.electionId}/positions/${seeded.positionId}/start`,
-      { headers: { origin: server.baseUrl }, form: { seconds: '120', csrf }, maxRedirects: 0 }
-    );
-    await operatorPage.goto(`${server.baseUrl}/operator/elections/${seeded.electionId}/console`);
-    await expect(operatorPage.locator('body')).toContainText(/open|turnout/i);
+    await startSession(operatorPage, server, seeded.electionId, seeded.positionId, 120);
+    await operatorPage.goto(`${server.baseUrl}/operator/run`);
+    await expect(operatorPage.getByText(`0 of ${voterCount} have voted`)).toBeVisible();
     await operatorPage.waitForTimeout(pauseMs);
 
-    // Voters unlock and cast ballots on their phones
+    // Two thirds or more for the first row, so stage 1 has a winner.
     for (let i = 0; i < voterCount; i++) {
-      const choice = i < Math.ceil((voterCount * 2) / 3) ? 0 : i % 2 === 0 ? 1 : 2;
-      const phone = phones[i];
-      const voter = voterPages[i];
+      const { page, context, voter } = phones[i];
       await voter.unlock('7391');
-      const receipt = await voter.castBallot(choice);
-      expect(receipt.inclusionCode.length).toBeGreaterThan(4);
-      await phone.page.waitForTimeout(pauseMs);
-      await phone.page.locator('#receipt-done').click();
-      await phone.context.close();
+      await voter.castBallot(i < Math.ceil((voterCount * 2) / 3) ? 0 : 1);
+      await page.waitForTimeout(pauseMs);
+      await voter.dismissReceipt();
+      await context.close();
     }
 
-    // Operator closes session, reconciles, tallies, and publishes
-    await operatorPage.goto(`${server.baseUrl}/operator/elections/${seeded.electionId}/console`);
+    await expect(operatorPage.getByText(`${voterCount} of ${voterCount} have voted`)).toBeVisible();
+    await operatorPage.getByRole('button', { name: 'Close voting' }).click();
+    const publish = operatorPage.getByRole('button', { name: 'Publish', exact: true });
+    await expect(publish).toBeEnabled({ timeout: 30_000 });
     await operatorPage.waitForTimeout(pauseMs);
-    await operatorPage.locator('form[action$="/close"] button').click();
+    await publish.click();
+    await expect(operatorPage.getByRole('heading', { name: 'All positions done' })).toBeVisible();
 
-    const recHref = await operatorPage.locator('a[href*="/reconciliation"]').first().getAttribute('href');
-    const sessionId = Number(recHref?.match(/\/sessions\/(\d+)\/reconciliation/)?.[1]);
-    expect(sessionId).toBeGreaterThan(0);
-
-    await openCountedTally(operatorPage, server.baseUrl, seeded.electionId, sessionId);
-    await operatorPage.getByRole('button', { name: 'Show result' }).click();
-    await operatorPage.waitForTimeout(pauseMs);
-
-    // Show venue display & public results
-    await operatorPage.goto(`${server.baseUrl}/display`);
-    await expect(operatorPage.locator('body')).toContainText(seeded.nomineeNames[0]);
-    await operatorPage.waitForTimeout(pauseMs * 2);
-    await operatorPage.goto(`${server.baseUrl}/results`);
-    await expect(operatorPage.locator('body')).toContainText(seeded.nomineeNames[0]);
-    await operatorPage.waitForTimeout(pauseMs * 2);
+    for (const name of ['display', 'results']) {
+      await operatorPage.goto(`${server.baseUrl}/${name}`);
+      await expect(operatorPage.getByText(/is elected/)).toBeVisible();
+      await operatorPage.waitForTimeout(pauseMs * 2);
+    }
   });
 });

@@ -42,7 +42,12 @@ export default function Live() {
     </p>
   );
   if (list.data && !election) {
-    return <EmptyState title="No election yet">Create one under Prepare.</EmptyState>;
+    return (
+      <>
+        <h1 className="text-2xl font-bold">Run the election</h1>
+        <EmptyState title="No election yet">Create one under Prepare.</EmptyState>
+      </>
+    );
   }
   const data = console.data;
   if (!data || !detail.data) return failed || <p>Loading…</p>;

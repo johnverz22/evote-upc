@@ -74,7 +74,7 @@ export default function Voters({ base, count }: { base: string; count: number })
       {preview && (
         <>
           <p>{tally("new")} new, {tally("changed")} changed, {tally("unchanged")} unchanged, {tally("rejected")} rejected</p>
-          <ul className="max-h-60 overflow-y-auto text-err">
+          <ul className="max-h-60 overflow-y-auto text-err" tabIndex={0}>
             {preview.rows.filter((r) => r.status === "rejected").map((r) => (
               <li key={r.row}>Row {r.row}: {r.reasons.join(", ")}</li>
             ))}

@@ -5,7 +5,7 @@ import { VoterPage } from '../../pages/voter.page.js';
 test.describe('Voter ballot & live console', () => {
   test.describe('Ballot interactions & error paths', () => {
     test.use({
-      guardOptions: { allowConsoleErrors: [/status of 4(03|09|10)/] },
+      guardOptions: { allowConsoleErrors: [/status of 4(01|03|09|10)/] },
     });
 
     test('VO-19, VO-20, VO-21, VO-22, VO-24, VO-29 & OP-21: Ballot flow, change, double-vote block, receipt, live console @p0', async ({
@@ -34,7 +34,7 @@ test.describe('Voter ballot & live console', () => {
       await expect(phone.page.getByRole('dialog')).toBeHidden();
 
       // VO-21: Pick first nominee, review, then change back before sending.
-      const radios = phone.page.locator('input[name="choice"]:not([value="0"])');
+      const radios = phone.page.locator('input[name="choice"]');
       await voter.choose(0);
       await voter.review();
       await phone.page.getByRole('dialog').getByRole('button', { name: 'Change', exact: true }).click();
@@ -56,7 +56,7 @@ test.describe('Voter ballot & live console', () => {
 
       // VO-29: Done closes the receipt and returns to unlock for the same session.
       await voter.dismissReceipt();
-      await voter.waitForUnlock();
+      await voter.voteAgain();
 
       // VO-24: A second attempt for the same position is refused and says it was recorded.
       await voter.unlock('7391');
@@ -94,9 +94,10 @@ test.describe('Voter ballot & live console', () => {
       await expect(operatorPage.locator('body')).toContainText('0 of 1 have voted');
       await operatorPage.getByRole('button', { name: 'Close voting', exact: true }).click();
 
-      await expect(phone.page.getByRole('button', { name: 'Continue', exact: true })).toBeDisabled();
+      // Closing ends the unlock, so the ballot and its dialog leave the screen.
+      await expect(phone.page.getByRole('heading', { name: 'You are signed up' })).toBeVisible();
       await expect(phone.page.getByRole('dialog')).toBeHidden();
-      await expect(phone.page.getByRole('alert')).toContainText(/paused/i);
+      await expect(phone.page.getByRole('button', { name: 'Send my vote' })).toBeHidden();
     });
   });
 });

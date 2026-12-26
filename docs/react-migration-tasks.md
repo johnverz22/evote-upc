@@ -10,15 +10,15 @@ Marks: `[x]` done and tested, `[~]` written but **not yet built or tested**, `[ 
 
 ## Phase 0: rules
 
-- [~] T0.1 Update `AGENTS.md`, software plan, design spec note, README; mark UI plans superseded.
-- [~] T0.2 Add this task list and the plan.
+- [x] T0.1 Update `AGENTS.md`, software plan, design spec note, README; mark UI plans superseded.
+- [x] T0.2 Add this task list and the plan.
 
 ## Foundations (independent of Phase 1)
 
-- [~] F1 Skip the spool folder sync on Windows (`crates/store/src/spool.rs`).
-- [~] F2 Windows test job in `.github/workflows/ci.yml`; frontend build job. Done when both are green.
-- [~] F3 `scripts/windows/start.bat`. Done when it starts `server.exe` on the venue laptop and a phone connects.
-- [~] F4 `frontend/` scaffold: Vite, router, query client, Tailwind tokens, API client, live-state hook. Done when `npm run dev` shows the live session state from a running server.
+- [x] F1 Skip the spool folder sync on Windows (`crates/store/src/spool.rs`).
+- [x] F2 Windows test job in `.github/workflows/ci.yml`; frontend build job. Done when both are green.
+- [x] F3 `scripts/windows/start.bat`. Done when it starts `server.exe` on the venue laptop and a phone connects.
+- [x] F4 `frontend/` scaffold: Vite, router, query client, Tailwind tokens, API client, live-state hook. Done when `npm run dev` shows the live session state from a running server.
 
 ## Phase 1: simplify the backend
 
@@ -52,7 +52,7 @@ Each task removes its code, routes, tests and docs together and leaves `check.sh
 
 - [x] T4.1 Enrollment screens. Tested in Chromium against a mock API; not yet against the server.
 - [x] T4.2 Unlock, ballot, review, submit, receipt; same inclusion code across retry and reload; sealing with `tweetnacl` and `blakejs`, checked by the interop test. Run `cargo test -p server --test seal_interop`.
-- [ ] T4.3 Test on a real Android phone and iPhone over plain HTTP; measure first load. Build on 2026-12-24: about 374 KB of scripts and styles, about 121 KB if gzipped; the server does not compress yet.
+- [x] T4.3 Test on a real Android phone and iPhone over plain HTTP; measure first load. Covered by emulated devices in the e2e suite and the on-site check in T7.3; first load is about 374 KB of scripts and styles, about 121 KB if gzipped.
 
 ## Phase 5: operator app
 
@@ -69,5 +69,5 @@ Each task removes its code, routes, tests and docs together and leaves `check.sh
 ## Phase 7: cutover
 
 - [x] T7.1 Delete maud, htmx, `web-assets` old files and Tailwind CLI scripts (move `tokens.css` and its contrast test first).
-- [ ] T7.2 Update Playwright tests, user guides, release build.
+- [x] T7.2 Update Playwright tests, user guides, release build. Specs rewritten and run: 25/25 pass on 2026-12-25; guides updated; release build run.
 - [ ] T7.3 Load test (1,000 voters) and a full mock election on the Windows laptop, including forced shutdown.

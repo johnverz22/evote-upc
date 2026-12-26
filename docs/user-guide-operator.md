@@ -1,65 +1,56 @@
 # Operator Guide
 
-This guide covers setting up an election, enrolling voters, running live voting sessions, tallying, and publishing results from the desktop operator console.
+Setting up an election, signing phones up, running voting and publishing results. Use the browser on the server laptop.
 
-## 1. Sign In and Start-Up Checks
+## 1. Sign in
 
-1. Open `/operator/login` and sign in with your operator username and password.
-2. Go to **Start-up checks** (`/operator/startup`) in the top bar:
-   - Verify the displayed UTC time and click **Time is correct** (required once after every server start).
-3. Optional global configuration:
-   - **Settings** (`/operator/settings`): set default Stage 1 and Stage 2 durations (`10–3600` seconds), **Voter address** (the URL encoded in the enrollment QR code), and **Require operator approval for enrollments**.
-   - **Audit log** (`/operator/audit`): inspect the hash-chained audit trail and download `chain.json`.
-   - **Districts, sections and license levels** (`/operator/roll/references`, linked from **Roll**): `Local`, `General`, and `Ordained` license levels are preloaded automatically when the list is empty; add, rename, or reorder levels as needed.
+Open `http://localhost:8080/operator`. The first time, the screen is **Create the operator account**; after that, **Operator sign in**. A server restart signs you out.
 
-## 2. Guided Setup Wizard
+The tabs are **Prepare**, **Run**, **Check receipt** and **Audit**. You land on **Run**.
 
-Click **Elections** in the top bar, then **New election** (`/operator/elections/new`) to walk through the 6-step setup wizard. Every step saves on submit, so you can reload or return later using **Continue setup** on the Elections list.
+## 2. Prepare
 
-### Step 1: Event
-Enter the election **Name**, **Date**, and **Scope** (`National`, `District`, or `Section`, plus District/Section names as needed), then click **Save and continue**.
+The sections open and close with a click. One data folder holds one election.
 
-### Step 2: Positions
-- Tick the preset **Common positions** offered for the event's scope (district/section titles are prefilled with the scope name). Presets already added are removed from the list.
-- Click **Add positions**, use **Up**, **Down**, and **Remove** to adjust the running order, then click **Continue**.
+1. **Event:** enter **Event name**, **Voting date** and **Who votes** (everyone, one district or one section), then **Save event**. After adding positions, set the two stage names and **Minutes per round**, then **Save rounds**.
+2. **Positions and nominees:** add a common position with its **Add ...** button, or use **Other position**. Open a position to add nominees from the voter list (import the list first) or a person not on it, then **Mark ready**. **Move up**, **Edit** and **Remove position** are there too.
+3. **Voter list:** download the template, choose the `.xlsx` file and click **Check file**. Tick **Accept new districts, sections and license levels** if the file has new ones. Read the rejected rows, then **Import**. **Add one voter** adds a single record.
+4. **Districts, sections and license levels:** add, rename or reorder them.
+5. **Phone sign-ups:** set **Voter address** (what phones type to reach the laptop) and, if wanted, **Approve each sign-up**, then **Save**.
 
-### Step 3: Requirements
-Review or edit the optional, advisory nominee requirements for each position: **Scope**, **Minimum license level**, **Minimum age**, **Maximum age**, and **Sex**. Use **Same as previous** to copy the previous card's rules, then click **Save and continue**.
+Click **Start phone sign-ups**. **Show the QR code** gives the page voters scan.
 
-### Step 4: Voters
-- Upload an Excel workbook (`.xlsx`) via **Preview workbook** → **Commit valid rows atomically** (a template is linked on the card), or add individual voters with **Add one voter**.
-- Full CSV import and export are also available anytime on the **Roll** tab.
-- Click **Continue** (or **Skip for now** to return later).
+In **Phone sign-ups** you can **Approve** or **Revoke** a phone, **Unlock** one locked by wrong PINs, and **approve** or **reject** a voter's correction. A correction needs a typed reason.
 
-### Step 5: Enrollment
-1. Click **Start enrollment** to move the election from `draft` to `registration`.
-2. Show the **Scan to enroll** QR code (or open **Printable QR page**) so voters can enroll on their phones using their license number and birthdate without dashes.
-3. Monitor **Enrolled** vs. **Waiting for approval**. If approval is required or a voter locks their PIN, open **Enrollment list** (`/operator/elections/{id}/enrollments`) to **Approve**, **Revoke**, or **Clear lockout**.
-4. Review any voter-submitted profile edits on the **Corrections** tab.
-5. Click **Continue** when enrollment is ready.
+**Open voting** is enabled once nothing is listed above it. It closes sign-ups and fixes the voter list and the registered count (`R`). Only voters in a position's scope with an active phone count toward `R`.
 
-### Step 6: Launch
-1. **Stage names and duration:** Customize **Stage 1 name** (default `Nomination`) and **Stage 2 name** (default `Election`, `1–40` characters) and set **Duration of each stage (seconds)** (`10–3600`). Click **Save**. Stage names lock once voting opens.
-2. **Session plan:** Review the running order and **Registered so far** (`R`) per position. `R` counts only voters in the position's scope who have an active enrolled device when voting opens.
-3. **Keys:** Nothing to do. The server makes a ballot key when each position starts and deletes its private half once the count is saved or the round is voided.
-4. **Readiness:** Confirm the checklist is empty (each remaining item links directly to where it is fixed). Note that nominees are confirmed on the console before each position starts.
-5. Click **Open voting** once the checklist is clear. This closes enrollment, freezes `R` and the roll, and takes you to the **Console**.
+## 3. Run
 
-## 3. Running Voting on the Console
+1. If a time banner shows, check it and click **Time is correct** (once after every server start).
+2. Pick a position in the list and click **Start voting**. A position with one nominee is declared elected unopposed instead.
+3. While voting is open you see the time left and turnout only, never votes.
+4. Use **Close voting**, **Add 1 minute** or **Void round** (needs a reason). After a restart the round is paused: **Resume with 1 minute**.
+5. **Vacate**, beside an elected position, needs a reason.
 
-Inside an open election, the election tab bar gives access to **Console**, **Positions**, **Roll**, **Enrollment**, **Corrections**, **Results**, and **Print**.
+**Venue display** opens the projector screen.
 
-1. **Start a position:** On **Console**, click **Start** next to a position.
-2. **Confirm nominees:** Add nominees from the eligible roll pool or add an outside person, confirm the session duration, and click **Confirm nominees and start**.
-3. **Monitor live turnout:** While a session is open, the console displays turnout counts and remaining time only — candidate tallies are never shown during voting.
-4. **End or adjust a session:** Let the timer expire or click **Close now**. You can also **Extend** an open session or **Resume** a session that was paused by a server restart.
-5. **Special actions:** **Void** a session and **Vacate** a position (to run a vacancy round using the frozen `R`) need a typed reason, as does approving or rejecting a roll correction. **Elect unopposed**, when only one nominee exists, is a single button.
+## 4. Count and publish
 
-## 4. Reconciliation, Tally, and Publishing
+Counting runs when a round closes. If a check fails, it is named on the screen. If the count did not run, click **Check and count again**.
 
-1. **Reconciliation:** After closing a session, open **Reconciliation** and click **Run again** to verify checks `r1` through `r4` pass.
-2. **Count:** The ballots are counted automatically when a session closes. On the server machine, choose **Counts and publish** on the console. If the automatic count failed, the session stays closed and the page offers **Count the ballots** to try again, naming the check that failed.
-   - Stage 1 elects a nominee outright when integer `3 * N >= 2 * R`.
-   - If Stage 1 elects nobody, open **Top 3** to select the Stage 2 finalists (or **Tie** if tied) and start Stage 2 from the console.
-3. **Publish:** On the same page, click **Show result**. Published results appear immediately on `/results` and the projector screen `/display`.
-4. **Print & Audit:** Open the **Print** tab for a paper tally sheet with Merkle roots, the audit head hash, and the binary hash. Visit **Audit log** to confirm `Audit chain verified`.
+- A nominee wins stage 1 outright when `3 * votes >= 2 * R`.
+- Otherwise choose who goes to the next stage (the top 3 are preselected), then **Approve**.
+- On a tie, choose the winner and click **Record winner and publish**.
+- Otherwise click **Publish**. Results then show on `/results` and `/display`.
+
+**Download evidence (JSON)** saves the record of that round. **Print sheet** gives the paper tally to sign.
+
+## 5. Check a receipt
+
+On **Check receipt**, type the voter's code. It answers **Counted**, **Recorded, position still open** or **Not found**. It never shows the choice.
+
+## 6. Audit and safekeeping
+
+**Audit** must say **Audit chain verified**; the chain can be downloaded there.
+
+There are no backups. Between positions, stop the server and copy the data folder.

@@ -10,6 +10,7 @@
     "test:voter": "playwright test --project=voter-phone",
     "test:quality": "playwright test --project=voter-small --project=display-tv",
     "demo": "playwright test --project=demo --workers=1",
+    "demo:record": "playwright test recording-demo --project=demo --workers=1",
     "report": "playwright show-report"
   },
   "devDependencies": {

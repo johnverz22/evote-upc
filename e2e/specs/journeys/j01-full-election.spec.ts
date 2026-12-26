@@ -1,17 +1,21 @@
 import { test, expect } from '../../fixtures/test.js';
-import { getCsrfToken, openCountedTally, openElectionNow, seedElection } from '../../fixtures/operator.js';
+import {
+  consoleState,
+  openElectionNow,
+  reviewSession,
+  seedElection,
+  startSession,
+} from '../../fixtures/operator.js';
 import { VoterPage } from '../../pages/voter.page.js';
 import { assertSecrecyInvariants } from '../../helpers/secrecy.js';
 
 test.describe('Golden journey J-01 @p0', () => {
   test.describe.configure({ mode: 'serial' });
-  test.use({
-    guardOptions: { allowConsoleErrors: [/status of 4(00|01|03|22)/] },
-  });
 
-  test('J-01: Full small election (60 voters, 25 ballots, tally, publish, display, secrecy)', async ({
+  test('J-01: Full small election (60 voters, 25 ballots, count, publish, display, secrecy)', async ({
     operatorPage,
     createPhone,
+    page,
     server,
   }) => {
     test.setTimeout(240_000);
@@ -21,95 +25,89 @@ test.describe('Golden journey J-01 @p0', () => {
       nomineeCount: 3,
       s1Seconds: 120,
     });
+    const { electionId, positionId } = seeded;
 
-    // Enrollment closes when voting opens and R counts enrolled voters, so the
-    // 25 voters enroll first, then voting opens.
-    const voterPages: VoterPage[] = [];
+    // Sign-ups close when voting opens and R counts enrolled voters.
     const phones = [];
     for (let i = 0; i < 25; i++) {
       const phone = await createPhone();
       const voter = new VoterPage(phone.page, server.baseUrl);
       await voter.enroll(seeded.voters[i], '7391');
-      phones.push(phone);
-      voterPages.push(voter);
+      phones.push({ context: phone.context, voter });
     }
-    await openElectionNow(operatorPage, server, seeded.electionId);
+    await openElectionNow(operatorPage, server, electionId);
+    const started = await startSession(operatorPage, server, electionId, positionId, 120);
+    const sessionId = started.session_id!;
+    expect((await consoleState(operatorPage, server, electionId)).session?.id).toBe(sessionId);
 
-    const csrf = await getCsrfToken(operatorPage);
-    const startRes = await operatorPage.request.post(
-      `${server.baseUrl}/operator/elections/${seeded.electionId}/positions/${seeded.positionId}/start`,
-      { headers: { origin: server.baseUrl }, form: { seconds: '120', csrf }, maxRedirects: 0 }
-    );
-    expect([200, 302, 303]).toContain(startRes.status());
+    // Nothing is public while voting is open.
+    await page.goto(`${server.baseUrl}/results`);
+    await expect(page.getByText('No results published yet')).toBeVisible();
 
-    // 25 voters enroll and cast ballots (above 20-ballot batch threshold):
-    // 17 for nominee 0 (3*17 = 51 >= 2*25 = 50 -> Stage 1 direct win!), 5 for nominee 1, 3 for nominee 2
-    const receipts: { inclusionCode: string }[] = [];
+    // 17 for the first row (3*17 >= 2*25, a stage 1 win), 5 and 3 for the others.
+    const codes: string[] = [];
     for (let i = 0; i < 25; i++) {
-      const choice = i < 17 ? 0 : i < 22 ? 1 : 2;
-      const phone = phones[i];
-      const voter = voterPages[i];
+      const { context, voter } = phones[i];
       await voter.unlock('7391');
-      const receipt = await voter.castBallot(choice);
-      expect(receipt.inclusionCode.length).toBeGreaterThan(4);
-      receipts.push(receipt);
-      // Close context immediately so we don't hold 25 contexts open
-      await phone.context.close();
+      const receipt = await voter.castBallot(i < 17 ? 0 : i < 22 ? 1 : 2);
+      codes.push(receipt.inclusionCode);
+      await context.close();
     }
 
-    // Operator closes session
-    await operatorPage.goto(`${server.baseUrl}/operator/elections/${seeded.electionId}/console`);
-    await operatorPage.locator('form[action$="/close"] button').click();
+    await operatorPage.goto(`${server.baseUrl}/operator/run`);
+    await expect(operatorPage.getByText('25 of 25 have voted')).toBeVisible();
+    await operatorPage.getByRole('button', { name: 'Close voting', exact: true }).click();
 
-    // Find session ID from console or tally link
-    const recHref = await operatorPage.locator('a[href*="/reconciliation"]').first().getAttribute('href');
-    const sessionId = Number(recHref?.match(/\/sessions\/(\d+)\/reconciliation/)?.[1]);
-    expect(sessionId).toBeGreaterThan(0);
-
-    // OP-25: Reconciliation passes
-    await operatorPage.goto(
-      `${server.baseUrl}/operator/elections/${seeded.electionId}/sessions/${sessionId}/reconciliation`
+    // OP-25 and OP-30: checks pass and the count runs by itself; publishing is manual.
+    const publish = operatorPage.getByRole('button', { name: 'Publish', exact: true });
+    await expect(publish).toBeEnabled({ timeout: 30_000 });
+    const checks = await operatorPage.request.get(
+      `${server.baseUrl}/api/operator/elections/${electionId}/sessions/${sessionId}/reconciliation`,
     );
-    await operatorPage.getByRole('button', { name: 'Run again' }).click();
-    await expect(operatorPage.locator('body')).toContainText(/25/);
-
-    // OP-30: Before counting, /results shows nothing; after Show result, it is published to /results & /display
-    await operatorPage.goto(`${server.baseUrl}/results`);
-    await expect(operatorPage.locator('body')).not.toContainText(seeded.nomineeNames[0]);
-
-    await openCountedTally(operatorPage, server.baseUrl, seeded.electionId, sessionId);
-    await operatorPage.getByRole('button', { name: 'Show result' }).click();
-
-    // VO-34: Public results & display show the auto-released result with 17, 5, 3 votes
-    await operatorPage.goto(`${server.baseUrl}/results`);
-    const winnerName =
-      (await operatorPage.locator('.result-winner strong').first().textContent())?.trim() || '';
-    expect(winnerName.length).toBeGreaterThan(0);
-    await expect(operatorPage.locator('article.result').first()).toContainText('17');
-    await expect(operatorPage.locator('article.result').first()).toContainText('5');
-    await expect(operatorPage.locator('article.result').first()).toContainText('3');
-    await operatorPage.goto(`${server.baseUrl}/display`);
-    await expect(operatorPage.locator('body')).toContainText(winnerName);
-
-    // VO-33: Receipt check
-    await operatorPage.goto(`${server.baseUrl}/results/${sessionId}/check`);
-    await operatorPage.locator('form[action$="/check/code"] input[name="code"]').fill(receipts[0].inclusionCode);
-    await operatorPage.locator('form[action$="/check/code"] button').click();
-    await expect(operatorPage.locator('body')).toContainText(/published ballot list|counted/i);
-
-    // OP-33: Audit chain intact
-    await operatorPage.goto(`${server.baseUrl}/operator/audit`);
-    await expect(operatorPage.locator('body')).toContainText(/Audit chain verified/i);
-    const chainRes = await operatorPage.request.get(`${server.baseUrl}/operator/audit/chain.json`);
-    expect(chainRes.status()).toBe(200);
-    const chain = await chainRes.json();
-    expect(Array.isArray(chain)).toBe(true);
-    expect(chain.length).toBeGreaterThan(5);
-
-    // 6.4: Secrecy & integrity DB/log checks
-    assertSecrecyInvariants(server, {
-      inclusionCodes: receipts.map((r) => r.inclusionCode),
-      nomineeNames: seeded.nomineeNames,
+    expect(await checks.json()).toMatchObject({
+      r1: { pass: true },
+      r2: { pass: true },
+      r3: { pass: true },
+      flags: [],
     });
+    const review = await reviewSession(operatorPage, server, electionId, sessionId);
+    expect(review.counts.map((c) => c.votes).sort((a, b) => b - a)).toEqual([17, 5, 3]);
+    await page.reload();
+    await expect(page.getByText('No results published yet')).toBeVisible();
+
+    await publish.click();
+    await expect(operatorPage.getByRole('heading', { name: 'All positions done' })).toBeVisible();
+
+    // VO-34: public results and venue display.
+    const winner = review.counts.find((c) => c.votes === 17)!.name;
+    await page.reload();
+    await expect(page.getByText(`${winner} is elected`)).toBeVisible();
+    for (const count of review.counts) {
+      await expect(page.getByRole('row').filter({ hasText: count.name })).toContainText(
+        String(count.votes),
+      );
+    }
+    await page.goto(`${server.baseUrl}/display`);
+    await expect(page.getByText(`${winner} is elected`)).toBeVisible();
+
+    // VO-33: the operator checks a receipt; the choice is never shown.
+    await operatorPage.goto(`${server.baseUrl}/operator/verify`);
+    await operatorPage.getByLabel('Type the code').fill(codes[0]);
+    await operatorPage.getByRole('button', { name: 'Check', exact: true }).click();
+    await expect(operatorPage.getByRole('status')).toContainText('Counted: Test Position');
+    for (const name of seeded.nomineeNames) {
+      await expect(operatorPage.locator('body')).not.toContainText(name);
+    }
+
+    // OP-33: audit chain.
+    await operatorPage.goto(`${server.baseUrl}/operator/audit`);
+    await expect(operatorPage.getByText(/Audit chain verified/)).toBeVisible();
+    const chainRes = await operatorPage.request.get(
+      `${server.baseUrl}/api/operator/audit/chain.json`,
+    );
+    expect(chainRes.status()).toBe(200);
+    expect((await chainRes.json()).length).toBeGreaterThan(5);
+
+    assertSecrecyInvariants(server, { inclusionCodes: codes });
   });
 });

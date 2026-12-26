@@ -22,7 +22,7 @@ export function Table<T>({
 }) {
   const align = (column: Column<T>) => (column.numeric ? "text-right tabular-nums" : "text-left");
   return (
-    <div className="overflow-x-auto rounded-xl border border-divider">
+    <div className="overflow-x-auto rounded-xl border border-divider" tabIndex={0}>
       <table className="w-full border-collapse">
         <caption className="sr-only">{caption}</caption>
         <thead className="bg-surface text-sm">

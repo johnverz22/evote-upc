@@ -5,6 +5,8 @@ import { assertAxeClean } from '../../helpers/a11y.js';
 import { assertNoHorizontalOverflow, assertNoInlineStyles } from '../../helpers/guards.js';
 
 test.describe('Display & Results TV screens', () => {
+  test.use({ guardOptions: { allowConsoleErrors: [/status of 401/] } });
+
   test('Venue /display and /results render cleanly at 1920x1080', async ({
     operatorPage,
     createPhone,
@@ -18,6 +20,7 @@ test.describe('Display & Results TV screens', () => {
     await openElectionNow(operatorPage, server, seeded.electionId);
 
     await page.goto(`${server.baseUrl}/display`);
+    await expect(page.getByRole('heading', { name: 'Waiting for the next position' })).toBeVisible();
     await assertAxeClean(page, 'display-tv');
     await assertNoInlineStyles(page);
     await assertNoHorizontalOverflow(page);
@@ -25,7 +28,7 @@ test.describe('Display & Results TV screens', () => {
     await page.goto(`${server.baseUrl}/results`);
     await assertNoInlineStyles(page);
     await assertNoHorizontalOverflow(page);
-    await expect(page.locator('body')).toBeVisible();
+    await expect(page.getByText('No results published yet')).toBeVisible();
   });
 
   test('Results page passes axe-core color-contrast on empty state', async ({
@@ -35,6 +38,7 @@ test.describe('Display & Results TV screens', () => {
   }) => {
     await seedElection(operatorPage, server, { voterCount: 10, nomineeCount: 3 });
     await page.goto(`${server.baseUrl}/results`);
+    await expect(page.getByText('No results published yet')).toBeVisible();
     await assertAxeClean(page, 'results-tv');
   });
 });

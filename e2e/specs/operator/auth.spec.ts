@@ -14,29 +14,38 @@ test.describe('Operator authentication & security @p0', () => {
     assertSecurityHeaders(loginRes!.headers());
   });
 
-  test('OP-01: Sign in and sign out; back button does not restore session', async ({
-    page,
-    server,
-  }) => {
-    const login = new OperatorLoginPage(page, server.baseUrl);
-    await login.goto();
-    await login.signIn(DEFAULT_OPERATOR.username, DEFAULT_OPERATOR.password);
+  test.describe('Sign in and out', () => {
+    // Signing out makes the mounted queries refetch once and collect 401s.
+    test.use({ guardOptions: { allowConsoleErrors: [/status of 401/] } });
 
-    await expect(page).toHaveURL(/\/operator\/run$/);
-    await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+    test('OP-01: Sign in and sign out; back button does not restore session', async ({
+      page,
+      server,
+    }) => {
+      const login = new OperatorLoginPage(page, server.baseUrl);
+      await login.goto();
+      await login.signIn(DEFAULT_OPERATOR.username, DEFAULT_OPERATOR.password);
 
-    await page.getByRole('button', { name: 'Sign out', exact: true }).click();
-    await expect(page.getByRole('heading', { name: 'Operator sign in' })).toBeVisible();
+      await expect(page).toHaveURL(/\/operator\/run$/);
+      await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
 
-    // The session cookie is cleared on the server, so leaving and returning
-    // or using browser history cannot restore authenticated content.
-    const me = await page.request.get(`${server.baseUrl}/api/auth/me`);
-    expect(me.status()).toBe(401);
-    expect((await me.json()).code).toBe('not_signed_in');
-    await page.goBack();
-    await expect(page.getByRole('heading', { name: 'Operator sign in' })).toBeVisible();
-    await page.goto(`${server.baseUrl}/operator/run`);
-    await expect(page.getByRole('heading', { name: 'Operator sign in' })).toBeVisible();
+      // Visit another screen so history has an in-app entry to go back to.
+      await page.getByRole('link', { name: 'Prepare', exact: true }).click();
+      await expect(page).toHaveURL(/\/operator\/prepare$/);
+
+      await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+      await expect(page.getByRole('heading', { name: 'Operator sign in' })).toBeVisible();
+
+      // The session cookie is cleared on the server, so leaving and returning
+      // or using browser history cannot restore authenticated content.
+      const me = await page.request.get(`${server.baseUrl}/api/auth/me`);
+      expect(me.status()).toBe(401);
+      expect((await me.json()).code).toBe('not_signed_in');
+      await page.goBack();
+      await expect(page.getByRole('heading', { name: 'Operator sign in' })).toBeVisible();
+      await page.goto(`${server.baseUrl}/operator/run`);
+      await expect(page.getByRole('heading', { name: 'Operator sign in' })).toBeVisible();
+    });
   });
 
   test.describe('Wrong credentials', () => {

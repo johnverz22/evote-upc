@@ -5,6 +5,12 @@ export interface GuardOptions {
   allowFailedRequests?: boolean;
 }
 
+/**
+ * The app asks these before anyone is signed in or enrolling; a 401 is the
+ * normal answer, and Chromium still logs it as a console error.
+ */
+const SIGNED_OUT_PROBES = ['/api/auth/me', '/api/voter/enroll/confirm'];
+
 export interface PageGuards {
   violations: string[];
   externalRequests: string[];
@@ -42,7 +48,12 @@ export function attachPageGuards(page: Page, baseUrl: string, opts: GuardOptions
   page.on('console', (msg) => {
     if (msg.type() === 'error') {
       const text = msg.text();
-      const allowed = opts.allowConsoleErrors?.some((re) => re.test(text)) ?? false;
+      const url = msg.location().url;
+      const expectedProbe =
+        /status of 401/.test(text) &&
+        SIGNED_OUT_PROBES.some((path) => url === `${allowedOrigin}${path}`);
+      const allowed =
+        expectedProbe || (opts.allowConsoleErrors?.some((re) => re.test(text)) ?? false);
       if (!allowed) {
         consoleErrors.push(text);
       }

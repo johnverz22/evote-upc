@@ -189,11 +189,15 @@ test.describe('Voter enrollment and unlock', () => {
       await phone.page.reload();
       await expect(phone.page.getByRole('heading', { name: 'Waiting for approval' })).toBeVisible();
 
-      // Operator approves (OP-18).
+      // Operator approves (OP-18). Scope to section 4: the same voter can also
+      // appear as a nominee under section 2.
       await operatorPage.goto(`${server.baseUrl}/operator/prepare`);
       const summary = operatorPage.locator('details > summary').filter({ hasText: '4. Phone sign-ups' }).first();
       if ((await summary.locator('..').getAttribute('open')) === null) await summary.click();
-      const row = operatorPage.locator('li').filter({ hasText: voterName }).first();
+      const signUps = operatorPage
+        .locator('details')
+        .filter({ has: operatorPage.locator('summary').filter({ hasText: '4. Phone sign-ups' }) });
+      const row = signUps.locator('li').filter({ hasText: voterName }).first();
       await row.getByRole('button', { name: 'Approve', exact: true }).click();
       await expect
         .poll(async () => {
@@ -207,11 +211,13 @@ test.describe('Voter enrollment and unlock', () => {
 
       // Opening is refused while an enrollment waits, and enrollment closes at open.
       await openElectionNow(operatorPage, server, seeded.electionId);
-      await startSession(operatorPage, server, seeded.electionId, seeded.positionId, 30);
+      await startSession(operatorPage, server, seeded.electionId, seeded.positionId, 180);
 
       // VO-15: 5 wrong PINs lock the device.
       for (let i = 0; i < 5; i++) {
         await voter.unlock('9999');
+        // The app clears the field once a PIN is refused. The fifth locks the phone.
+        if (i < 4) await expect(phone.page.getByLabel('PIN', { exact: true })).toHaveValue('');
       }
       await expect(phone.page.getByRole('heading', { name: 'Phone locked' })).toBeVisible();
       await phone.page.reload();
@@ -222,7 +228,7 @@ test.describe('Voter enrollment and unlock', () => {
       await operatorPage.goto(`${server.baseUrl}/operator/prepare`);
       const lockSummary = operatorPage.locator('details > summary').filter({ hasText: '4. Phone sign-ups' }).first();
       if ((await lockSummary.locator('..').getAttribute('open')) === null) await lockSummary.click();
-      const lockedRow = operatorPage.locator('li').filter({ hasText: voterName }).first();
+      const lockedRow = signUps.locator('li').filter({ hasText: voterName }).first();
       await lockedRow.getByRole('button', { name: 'Unlock', exact: true }).click();
       await expect
         .poll(async () => {
@@ -243,7 +249,7 @@ test.describe('Voter enrollment and unlock', () => {
       await operatorPage.goto(`${server.baseUrl}/operator/prepare`);
       const revokeSummary = operatorPage.locator('details > summary').filter({ hasText: '4. Phone sign-ups' }).first();
       if ((await revokeSummary.locator('..').getAttribute('open')) === null) await revokeSummary.click();
-      const activeRow = operatorPage.locator('li').filter({ hasText: voterName }).first();
+      const activeRow = signUps.locator('li').filter({ hasText: voterName }).first();
       await activeRow.getByRole('button', { name: 'Revoke', exact: true }).click();
       await expect
         .poll(async () => {

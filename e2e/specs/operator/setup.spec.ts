@@ -4,8 +4,6 @@ import { generateRoll, rollToXlsx } from '../../fixtures/roll.js';
 import { confirmClockNow, seedElection } from '../../fixtures/operator.js';
 import { VoterPage } from '../../pages/voter.page.js';
 
-const test = base;
-
 async function openSection(page: Page, title: string): Promise<void> {
   const summary = page.locator('details > summary').filter({ hasText: title }).first();
   const details = summary.locator('..');
@@ -17,7 +15,12 @@ async function addReference(page: Page, label: string, name: string): Promise<vo
     .locator('form')
     .filter({ has: page.getByRole('button', { name: label, exact: true }) });
   await form.locator('input[name="name"]').fill(name);
-  await form.getByRole('button', { name: label, exact: true }).click();
+  await Promise.all([
+    page.waitForResponse(
+      (res) => res.url().endsWith('/api/operator/references') && res.request().method() === 'POST',
+    ),
+    form.getByRole('button', { name: label, exact: true }).click(),
+  ]);
 }
 
 async function listElection(operatorPage: Page, baseUrl: string, electionId: number) {
@@ -89,12 +92,16 @@ test.describe('Operator setup flows', () => {
     await operatorPage.getByLabel('Who votes').selectOption('national');
     await operatorPage.getByRole('button', { name: 'Save event', exact: true }).click();
 
-    const electionsRes = await operatorPage.request.get(`${server.baseUrl}/api/operator/elections`);
-    await expect.poll(async () => ((await electionsRes.json()).elections as unknown[]).length).toBe(1);
+    await expect
+      .poll(async () => {
+        const res = await operatorPage.request.get(`${server.baseUrl}/api/operator/elections`);
+        return ((await res.json()).elections as unknown[]).length;
+      })
+      .toBe(1);
     const created = await (await operatorPage.request.get(`${server.baseUrl}/api/operator/elections`)).json();
     const electionId = Number(created.elections[0].id);
     expect(electionId).toBeGreaterThan(0);
-    await expect(operatorPage.locator('body')).toContainText('2026 Assembly');
+    await expect(operatorPage.getByLabel('Event name')).toHaveValue('2026 Assembly');
 
     // Add license levels needed by the workbook.
     await openSection(operatorPage, 'Districts, sections and license levels');

@@ -38,7 +38,7 @@ async function initializeOperator(baseUrl: string, username: string, password: s
     body: JSON.stringify({ username, password }),
   });
   if (!res.ok) {
-    throw new Error(`operator setup failed: HTTP ${res.status()} ${await res.text()}`);
+    throw new Error(`operator setup failed: HTTP ${res.status} ${await res.text()}`);
   }
 }
 

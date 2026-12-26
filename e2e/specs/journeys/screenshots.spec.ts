@@ -3,100 +3,51 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Page } from '@playwright/test';
 import { test, expect } from '../../fixtures/test.js';
-import { DEFAULT_OPERATOR, EvoteServer } from '../../fixtures/server.js';
-import { getCsrfToken, openCountedTally, openElectionNow, seedElection } from '../../fixtures/operator.js';
+import { DEFAULT_OPERATOR } from '../../fixtures/server.js';
+import { openElectionNow, seedElection, startSession } from '../../fixtures/operator.js';
+import { OperatorLoginPage } from '../../pages/operator-login.page.js';
 import { VoterPage } from '../../pages/voter.page.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SHOT_DIR = path.resolve(__dirname, '../../screenshots');
 
 /**
- * Walks every operator, voter and public page of a full election and saves a
- * labeled screenshot of each to e2e/screenshots/. Run with:
+ * Saves a labeled screenshot of each screen of one election to e2e/screenshots/:
  *   npx playwright test screenshots --project=voter-phone
  */
-test.describe('Screenshot tour of every page', () => {
-  test('captures all pages in order', async ({ server, browser }) => {
-    test.setTimeout(300_000);
+test.describe('Screenshot tour of every screen', () => {
+  test('captures all screens in order', async ({ server, browser }) => {
+    test.setTimeout(180_000);
     fs.mkdirSync(SHOT_DIR, { recursive: true });
-
+    const base = server.baseUrl;
     let n = 0;
     const shot = async (page: Page, label: string) => {
+      // Waits out the loading state before the picture.
+      await expect(page.getByText(/^(Loading|Connecting)…$/)).toHaveCount(0);
       n += 1;
       const file = `${String(n).padStart(2, '0')}-${label}.png`;
       await page.screenshot({ path: path.join(SHOT_DIR, file), fullPage: true });
     };
-    const shotIfOk = async (page: Page, url: string, label: string) => {
-      const res = await page.goto(url);
-      if (res && res.status() === 200) await shot(page, label);
-    };
 
-    // ---- Operator desktop context ----
     const opCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     const op = await opCtx.newPage();
-    const base = server.baseUrl;
+    await op.goto(`${base}/operator`);
+    await expect(op.getByRole('heading', { name: 'Operator sign in' })).toBeVisible();
+    await shot(op, 'operator-sign-in');
+    await new OperatorLoginPage(op, base).signIn(DEFAULT_OPERATOR.username, DEFAULT_OPERATOR.password);
+    await op.waitForURL('**/operator/run');
+    await shot(op, 'operator-run-empty');
 
-    await op.goto(`${base}/operator/login`);
-    await shot(op, 'operator-login');
-    await op.getByLabel('Username').fill(DEFAULT_OPERATOR.username);
-    await op.getByLabel('Password').fill(DEFAULT_OPERATOR.password);
-    await op.getByRole('button', { name: 'Sign in' }).click();
-    await op.waitForURL('**/operator/elections');
-    await shot(op, 'operator-elections-list');
+    const seeded = await seedElection(op, server, { voterCount: 8, nomineeCount: 3, s1Seconds: 120 });
+    const tabs = async (stage: string, names: string[]) => {
+      for (const name of names) {
+        await op.goto(`${base}/operator/${name}`);
+        await expect(op.getByRole('navigation')).toBeVisible();
+        await shot(op, `operator-${name}-${stage}`);
+      }
+    };
+    await tabs('signups', ['prepare', 'qr', 'run']);
 
-    await op.goto(`${base}/operator/startup`);
-    await shot(op, 'operator-startup');
-    await op.getByRole('button', { name: 'Time is correct' }).click();
-
-    await op.goto(`${base}/operator/settings`);
-    await shot(op, 'operator-settings');
-    await op.goto(`${base}/operator/audit`);
-    await shot(op, 'operator-audit-early');
-    await op.goto(`${base}/operator/elections/new`);
-    await shot(op, 'operator-setup-new');
-
-    // Full seeded election (roll, position, nominees, enrollment, keys, launch).
-    const seeded = await seedElection(op, server, {
-      voterCount: 8,
-      nomineeCount: 3,
-      s1Seconds: 120,
-      confirmStartup: false,
-    });
-    const { electionId, positionId } = seeded;
-
-    // Setup wizard step pages (election is in "registration", so all 4 render).
-    for (const [step, label] of [
-      ['details', 'operator-setup-details'],
-      ['positions', 'operator-setup-positions'],
-      ['voters', 'operator-setup-voters'],
-      ['launch', 'operator-setup-launch'],
-    ] as const) {
-      await op.goto(`${base}/operator/elections/${electionId}/setup/${step}`);
-      await shot(op, label);
-    }
-    await op.goto(`${base}/operator/elections/${electionId}/setup/qr`);
-    await shot(op, 'operator-setup-qr');
-
-    await op.goto(`${base}/operator/elections/${electionId}/positions`);
-    await shot(op, 'operator-positions');
-    await op.goto(`${base}/operator/elections/${electionId}/positions/${positionId}/nominees`);
-    await shot(op, 'operator-position-nominees');
-    await op.goto(`${base}/operator/elections/${electionId}/roll`);
-    await shot(op, 'operator-roll');
-    await op.goto(`${base}/operator/roll/references`);
-    await shot(op, 'operator-roll-references');
-    await op.goto(`${base}/operator/elections/${electionId}/corrections`);
-    await shot(op, 'operator-corrections');
-    await op.goto(`${base}/operator/elections/${electionId}/enrollments`);
-    await shot(op, 'operator-enrollments');
-    await op.goto(`${base}/operator/elections/${electionId}/console`);
-    await shot(op, 'operator-console');
-    await op.goto(`${base}/operator/elections/${electionId}/print`);
-    await shot(op, 'operator-print');
-    await op.goto(`${base}/operator/elections/${electionId}/results`);
-    await shot(op, 'operator-results-overview');
-
-    // ---- Voter phone context ----
     const phoneCtx = await browser.newContext({
       viewport: { width: 412, height: 915 },
       hasTouch: true,
@@ -105,108 +56,51 @@ test.describe('Screenshot tour of every page', () => {
     const phone = await phoneCtx.newPage();
     const voter = new VoterPage(phone, base);
     const v0 = seeded.voters[0];
-
-    await phone.goto(`${base}/`);
-    await expect(phone).toHaveURL(/\/enroll$/);
-    await shot(phone, 'voter-enroll-match');
+    await voter.gotoHome();
+    await expect(phone.getByRole('heading', { name: 'Sign up to vote' })).toBeVisible();
+    await shot(phone, 'voter-sign-up');
     await voter.match(v0.licenseNumber, v0.birthdate);
-    await expect(phone).toHaveURL(/\/enroll\/confirm$/);
-    await shot(phone, 'voter-enroll-confirm');
     await voter.confirmUnchanged();
-    await shot(phone, 'voter-enroll-pin');
+    await shot(phone, 'voter-confirm-and-pin');
     await voter.setPin('7391');
-    await expect(phone).toHaveURL(/\/enroll\/done$/);
-    await shot(phone, 'voter-enroll-done');
+    await voter.waitUntilSignedUp();
+    await shot(phone, 'voter-signed-up');
 
-    // ---- Open election and start the voting session ----
-    await openElectionNow(op, server, electionId);
-    await op.goto(
-      `${base}/operator/elections/${electionId}/positions/${positionId}/start`
-    );
-    await shot(op, 'operator-session-start');
-    const csrf = await getCsrfToken(op);
-    const startRes = await op.request.post(
-      `${base}/operator/elections/${electionId}/positions/${positionId}/start`,
-      {
-        headers: { origin: base },
-        form: { seconds: '120', csrf },
-        maxRedirects: 0,
-      }
-    );
-    expect([200, 302, 303]).toContain(startRes.status());
-
-    // ---- Voter unlocks and votes ----
-    await phone.goto(`${base}/vote/unlock`);
+    await openElectionNow(op, server, seeded.electionId);
+    await startSession(op, server, seeded.electionId, seeded.positionId, 120);
+    await voter.waitForUnlock();
     await shot(phone, 'voter-unlock');
     await voter.unlock('7391');
-    await expect(phone).toHaveURL(/\/vote\/ballot$/);
+    await voter.waitForBallot();
     await shot(phone, 'voter-ballot');
-    await phone.locator('input[name="choice"]:not([value="0"])').nth(0).check({ force: true });
-    await phone.getByRole('button', { name: 'Review my choice' }).click();
-    await expect(
-      phone.getByRole('button', { name: 'Yes, submit my ballot' })
-    ).toBeVisible();
-    await shot(phone, 'voter-ballot-review');
-    await phone.getByRole('button', { name: 'Yes, submit my ballot' }).click();
-    await expect(phone.locator('#receipt-done')).toBeVisible();
+    await voter.choose(0);
+    await voter.review();
+    await shot(phone, 'voter-review');
+    await phone.getByRole('button', { name: 'Send my vote' }).click();
+    await expect(phone.getByRole('heading', { name: 'Your vote is in' })).toBeVisible();
     await shot(phone, 'voter-receipt');
 
-    // ---- Operator: live console, close, reconcile, tally, publish ----
-    await op.goto(`${base}/operator/elections/${electionId}/console`);
-    await shot(op, 'operator-console-live');
-    await op.locator('form[action$="/close"] button').click();
-
-    const recHref = await op
-      .locator('a[href*="/reconciliation"]')
-      .first()
-      .getAttribute('href');
-    const sessionId = Number(recHref?.match(/\/sessions\/(\d+)\/reconciliation/)?.[1]);
-    expect(sessionId).toBeGreaterThan(0);
-
-    await shotIfOk(
-      op,
-      `${base}/operator/elections/${electionId}/sessions/${sessionId}/extend`,
-      'operator-session-extend'
-    );
-    await shotIfOk(
-      op,
-      `${base}/operator/elections/${electionId}/sessions/${sessionId}/resume`,
-      'operator-session-resume'
-    );
-
-    await op.goto(
-      `${base}/operator/elections/${electionId}/sessions/${sessionId}/reconciliation`
-    );
-    await shot(op, 'operator-reconciliation');
-    await op.getByRole('button', { name: 'Run again' }).click();
-
-    await openCountedTally(op, base, electionId, sessionId);
-    await shot(op, 'operator-tally');
-    await op.getByRole('button', { name: 'Show result' }).click();
-
-    await op.goto(`${base}/operator/audit`);
-    await shot(op, 'operator-audit-final');
-
-    // ---- Public pages ----
-    const pubCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-    const pub = await pubCtx.newPage();
-    await pub.goto(`${base}/results`);
-    await shot(pub, 'public-results');
-    await pub.goto(`${base}/results/${sessionId}/ballots`);
-    await shot(pub, 'public-published-ballots');
-    await pub.goto(`${base}/results/${sessionId}/check`);
-    await shot(pub, 'public-receipt-check');
+    await op.goto(`${base}/operator/run`);
+    await expect(op.getByText('1 of 1 have voted')).toBeVisible();
+    await shot(op, 'operator-run-open');
+    await op.getByRole('button', { name: 'Close voting' }).click();
+    const publish = op.getByRole('button', { name: 'Publish', exact: true });
+    await expect(publish).toBeEnabled({ timeout: 30_000 });
+    await shot(op, 'operator-run-counted');
+    await publish.click();
+    await expect(op.getByRole('heading', { name: 'All positions done' })).toBeVisible();
+    await tabs('published', ['run', 'verify', 'audit', 'print']);
 
     const tvCtx = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
     const tv = await tvCtx.newPage();
-    await tv.goto(`${base}/display`);
-    await shot(tv, 'venue-display');
-    await tv.goto(`${base}/results`);
-    await shot(tv, 'venue-results');
+    for (const name of ['results', 'display']) {
+      await tv.goto(`${base}/${name}`);
+      await expect(tv.getByText(/is elected/)).toBeVisible();
+      await shot(tv, `public-${name}`);
+    }
 
     await opCtx.close();
     await phoneCtx.close();
-    await pubCtx.close();
     await tvCtx.close();
   });
 });

@@ -56,15 +56,24 @@ export class VoterPage {
     await expect(this.page.getByRole('button', { name: 'Continue', exact: true })).toBeVisible();
   }
 
+  /** The ballot rows: nominees first, Abstain last. The radios are visually hidden. */
+  private rows() {
+    return this.page.locator('label:has(input[name="choice"])');
+  }
+
   async choose(choiceIndexOrAbstain: number | 'abstain'): Promise<void> {
-    if (choiceIndexOrAbstain === 'abstain') {
-      await this.page.locator('input[name="choice"][value="0"]').check({ force: true });
-    } else {
-      await this.page
-        .locator('input[name="choice"]:not([value="0"])')
-        .nth(choiceIndexOrAbstain)
-        .check({ force: true });
-    }
+    const row =
+      choiceIndexOrAbstain === 'abstain'
+        ? this.rows().filter({ hasText: 'Choose nobody' })
+        : this.rows().nth(choiceIndexOrAbstain);
+    await row.click();
+    await expect(row.locator('input')).toBeChecked();
+  }
+
+  async chooseNamed(name: string): Promise<void> {
+    const row = this.rows().filter({ hasText: name });
+    await row.click();
+    await expect(row.locator('input')).toBeChecked();
   }
 
   async review(): Promise<void> {
@@ -74,6 +83,11 @@ export class VoterPage {
 
   async castBallot(choiceIndexOrAbstain: number | 'abstain'): Promise<{ inclusionCode: string }> {
     await this.choose(choiceIndexOrAbstain);
+    return this.send();
+  }
+
+  /** Reviews and sends the choice already made. */
+  async send(): Promise<{ inclusionCode: string }> {
     await this.review();
     await this.page.getByRole('button', { name: 'Send my vote' }).click();
     await expect(this.page.getByRole('heading', { name: 'Your vote is in' })).toBeVisible();
@@ -87,5 +101,11 @@ export class VoterPage {
   async dismissReceipt(): Promise<void> {
     await this.page.getByRole('button', { name: 'Done', exact: true }).click();
     await expect(this.page.getByRole('heading', { name: 'Your vote is in' })).toBeHidden();
+  }
+
+  /** After the receipt, the same round needs the PIN again. */
+  async voteAgain(): Promise<void> {
+    await expect(this.page.getByRole('heading', { name: 'You have voted' })).toBeVisible();
+    await this.page.getByRole('button', { name: 'Enter PIN again' }).click();
   }
 }
